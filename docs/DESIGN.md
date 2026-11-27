@@ -417,7 +417,8 @@ semantic collection's HNSW, quantization, optimizer-thread and segment-size-cap 
 * **A settings change that rebuilds waits** until the collection's embedding run is complete (the embed stage keeps
   HNSW off during the load on purpose), the collection is not `red`, the build lock is free and free disk is at
   least `min_free_disk_gb` plus the room the merges need while they write (25 GB for the 10 GB cap and two merges
-  at once, D9). The lock is probed and never held. A different segment cap is a rebuild too, because the merges
+  at once, D9). For this the lock is probed, not held; the job holds it only to mark a killed build `failed`, and
+  only while the build state is stuck in progress (ARCHITECTURE.md, the maintenance job). A different segment cap is a rebuild too, because the merges
   rewrite every segment.
 * **Nothing stops the record.** Qdrant not answering, `systemctl` failing or an unreadable cgroup file become empty
   fields and a problem sentence. The job exits 1 only when it cannot write the record.

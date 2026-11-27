@@ -65,8 +65,11 @@ command too, for resuming a failed one by hand.
 * **A damaged chunk is deleted**, with its `.etag`, so the next run downloads it again.
 * **Disk floor.** Before creating a store or a collection, the build checks free space against
   `min_free_disk_gb` (20).
-* **Cleanup.** After the alias swap, article stores and index states older than the serving snapshot and the one
-  kept as the way back are deleted, and so are Qdrant's superseded collections.
+* **Cleanup.** Before a build creates its collection, it deletes Qdrant's other keyword collections that are not
+  serving (the debris of a failed build, and the previous way back), so Qdrant holds at most two keyword indexes
+  ([D11](DECISIONS.md#d11)). It does so only when the alias target is one the API can serve; with the alias missing
+  or its target not servable it deletes nothing. After the alias swap, article stores and index states older than
+  the serving snapshot and the one kept as the way back are deleted, and so are Qdrant's superseded collections.
 
 ### The embedding run
 
@@ -98,7 +101,7 @@ no `Restart=`: the timer is the retry). It was added with [D8](DECISIONS.md#d8),
 out-of-memory kill and its semantic collection sat paused unnoticed.
 
 * **What a run does.** Reads the previous record and Qdrant's unit (`systemctl show`, and `anon` and `max` from the
-  unit's cgroup `memory.stat` and `memory.max`); lists the `wikipedia_lexical_*` and `wikipedia_semantic_*`
+  unit's cgroup `memory.stat` and `memory.max`); marks a killed build `failed` (below); lists the `wikipedia_lexical_*` and `wikipedia_semantic_*`
   collections; resumes any that is `grey` with an empty optimizers update; reconciles the collection behind the
   `wikipedia_semantic` alias to `embed`'s constants, sending only what differs; writes the record.
 * **The record.** `state/maintenance.json` (`maintenance_record.py`, schema 1), written atomically, group-readable.
@@ -108,11 +111,19 @@ out-of-memory kill and its semantic collection sat paused unnoticed.
 * **Settings wait for a safe moment.** A graph or binary-copy placement change makes Qdrant rebuild every segment's
   graph, and a change of the segment size cap ([D9](DECISIONS.md#d9)) makes it merge and rewrite them, so either is
   sent only when the collection's embedding run is complete, the collection is not `red`, the build lock is free
-  (probed, never held) and the disk has its floor plus the room the merges need. Otherwise the record's problems say
+  (probed, not held) and the disk has its floor plus the room the merges need. Otherwise the record's problems say
   what it waits for.
+* **A killed build is marked `failed`.** A build killed by a signal never writes its own failure, so `build.json`
+  would say `downloading`, `parsing` or `indexing` for ever (on 2026-11-02 that hid a dead build for 25 days). Only
+  in those phases, the job tries the build lock without waiting; if it is free, it rewrites the state as `failed`
+  while holding the lock, so a build cannot start between the check and the write. Every other phase costs one file
+  read and never touches the lock. A kill in the instant between the alias swap and the `serving` write is marked
+  `failed` too, with the new index already serving; the next build's resume clears it. Accepted: that window is a
+  few milliseconds.
 * **The code is the truth** for the semantic settings: a hand change is put back on the next run.
 * **It never stops the record.** A source it cannot read becomes an empty field and a problem sentence; exit 1 only
-  when the record cannot be written. It starts no embedding run, build or update.
+  when the record cannot be written. It starts no embedding run, build or update; the only build file it writes is
+  the state of a killed build.
 
 The operator's view is in [OPERATIONS.md](OPERATIONS.md#the-maintenance-job); the design in
 [DESIGN.md §12.5](DESIGN.md#125-first-semantic-build-w2).

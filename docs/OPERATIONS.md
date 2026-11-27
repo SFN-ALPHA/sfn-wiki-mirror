@@ -27,7 +27,7 @@ The reference deployment, with the example addresses above:
 | | |
 |---|---|
 | Container | an LXC, hostname `wikipedia-mirror`, 192.168.1.50 (a DHCP reservation), Debian 12 |
-| Size | 6 vCPU, 32 GB RAM (8 GB is the minimum), local NVMe disk |
+| Size | 32 GB RAM (8 GB is enough for keyword search alone; with the semantic index, a monthly build was killed for memory at 16 GB on 2026-11-02, see [The monthly build](#the-monthly-build)), local NVMe disk. The maintainer's box has 24 vCPU on a host it shares with other containers. |
 | Snapshots | NFS dataset `192.168.1.40:/mnt/tank/wikipedia-mirror` (a NAS), mounted on the Proxmox host and bind-mounted at `/mnt/wikipedia` |
 | Python | 3.13, built from source by the installer (Debian 12 ships 3.11) |
 | Users | `wikimirror` (API), `wikimirror-sync` (download, parse, index), `qdrant`, `root` |
@@ -740,18 +740,27 @@ and records the fact when Qdrant is down. It is safe on every box and takes seco
 1. Reads Qdrant's systemd unit (`systemctl show`: whether it is installed and running, how
    many times systemd restarted it after a failure, when the running process started) and its memory (`anon` in the
    unit's `memory.stat`, and `memory.max`, its cap).
-2. Lists the mirror's collections in Qdrant (`wikipedia_lexical_*`, `wikipedia_semantic_*`).
-3. **Resumes** a collection whose status is `grey`, unless it is held ([below](#the-crash-loop-guard)). Qdrant 1.12
+2. **Marks a killed build `failed`.** A build that dies from a signal (the out-of-memory killer, a power cut) never
+   writes its own failure, so `state/build.json` would say `downloading`, `parsing` or `indexing` for ever. When it
+   says one of those, the job tries the build lock without waiting: held means a build or an embedding run is really
+   going; free means none is, and the job rewrites the state as `failed` ("the build was interrupted during ..."),
+   keeping its counts, while still holding the lock. Health then says "the last build failed" and `wiki-mirror
+   status` shows the build line red. The next start resumes from the checkpoints as after any failure. In any other
+   phase the job only reads the file and never touches the lock. This step exists because of
+   [the incident of 2026-11-02](#the-monthly-build).
+3. Lists the mirror's collections in Qdrant (`wikipedia_lexical_*`, `wikipedia_semantic_*`).
+4. **Resumes** a collection whose status is `grey`, unless it is held ([below](#the-crash-loop-guard)). Qdrant 1.12
    does not restart pending optimizations after it restarts until some update operation arrives; the job sends the
    empty update that starts them (`PATCH /collections/<name>` with `{"optimizers_config": {}}`).
-4. **Reconciles** the semantic collection behind the `wikipedia_semantic` alias with the code: the graph's `m`,
+5. **Reconciles** the semantic collection behind the `wikipedia_semantic` alias with the code: the graph's `m`,
    `ef_construct` and `on_disk`, the binary copy's `always_ram`, the optimizer thread count and the segment size cap
    must equal the constants `SEMANTIC_HNSW`, `SEMANTIC_QUANTIZATION`, `SEMANTIC_OPTIMIZATION_THREADS` and
    `SEMANTIC_MAX_SEGMENT_KB` in `src/wiki_mirror/embed.py`. Only the parts that differ are sent, in one update.
-5. Writes the record, `state/maintenance.json`, which `/v1/wiki/health` and `wiki-mirror status` show
+6. Writes the record, `state/maintenance.json`, which `/v1/wiki/health` and `wiki-mirror status` show
    ([API.md](API.md#get-v1wikihealth)).
 
-It never starts or retries an embedding run, a build or an update, and it leaves the keyword collection's settings
+It never starts or retries an embedding run, a build or an update (marking a killed build `failed` changes only
+its state file), and it leaves the keyword collection's settings
 and every segment size except the semantic collection's cap alone. Nothing pushes a notification; health and
 `wiki-mirror status` are where a problem shows.
 
@@ -934,9 +943,25 @@ delay). Wikimedia Enterprise publishes on the 1st at 00:00 UTC and recommends co
 UTC; the 2nd gives a day of margin. `Persistent=true` runs a missed build at the next boot. Check it with
 `wiki-mirror status` (Schedule) or `systemctl list-timers wiki-mirror-build.timer`.
 
-**Not yet proven unattended.** The first build, in October 2026, was started by hand with `wiki-mirror build-now`.
-The timer is scheduled, and its first unattended run is due on 2026-11-02. Until that has run, treat the monthly
-rebuild as designed and tested, not as demonstrated: check `wiki-mirror status` after the 2nd.
+**Check `wiki-mirror status` after the 2nd.** Nothing pushes a notification when a build fails.
+
+**The first unattended run, 2026-11-02, failed, and nobody saw it for 25 days.** It ran 17.7 hours and had indexed
+31.1M of 41.6M passages when Qdrant was killed for memory: the container then had 16 GB, and Qdrant held the serving
+keyword index, the semantic index and the new keyword index at once. The build unit had `Requires=` on Qdrant, so
+each automatic Qdrant restart stopped the build and started it again at once, skipping `RestartSec`; six crashes in
+nine minutes spent the day's six starts and systemd gave up. Killed by a signal, the build never wrote `failed`; after
+a reboot systemd's `Result` read `success`, so `status` said `idle, last run ok` while health only turned `degraded`
+when the snapshot passed 40 days. The half-built collection stayed loaded in Qdrant (about 4.7 GB). It was found on
+2026-11-27 and resumed by hand to completion on the container, now at 32 GB. What changed because of it:
+
+* The build and embed units have `Wants=` on Qdrant, not `Requires=`: a Qdrant crash fails the build once, and it
+  resumes an hour later.
+* The maintenance job marks a killed build `failed` ([What each run does](#what-each-run-does)), and `status` reads
+  the build's own state as well as systemd's.
+* A build deletes the keyword collections that are not serving before it creates its own (the debris of a failed
+  run, and the previous rollback copy), so Qdrant holds at most two keyword indexes ([D11](DECISIONS.md#d11)). It
+  deletes nothing when the alias is missing or the collection it names cannot be served; the build log says so
+  (`cleanup_skipped_...`).
 
 Today the monthly job is a full build beside the live collection, then an alias swap (the rare-path design).
 W3 (monthly in-place updates, [ROADMAP.md](ROADMAP.md)) will replace it with an update that reuses unchanged work

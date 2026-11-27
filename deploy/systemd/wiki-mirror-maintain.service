@@ -11,7 +11,8 @@
 #     declares (a storage change makes Qdrant rebuild the graphs in the background);
 #   * writes <data_dir>/state/maintenance.json, which /v1/wiki/health and `wiki-mirror status`
 #     read. Health says `degraded` when the record is more than an hour old: four missed runs.
-# It never starts, retries or touches an embedding run, a build or an update.
+# It never starts, retries or touches an embedding run, a build or an update (the one write it
+# makes about a build is described below).
 #
 # Runs as `wikimirror-sync`, the build user, because it needs to write the record where the other
 # jobs write their state, and the API user must not be able to write the data (CLAUDE.md,
@@ -23,9 +24,13 @@
 # settings; every action is idempotent, so a run that is killed half way costs the next run a
 # repeat, nothing more.
 #
-# **It never takes the build lock.** A build or an embedding run holds it for hours or days, and
-# that is exactly when Qdrant is busiest and most likely to fall over; the job must still run
-# then. It touches no build or index state, only Qdrant's own settings and its own record.
+# **It never waits for the build lock.** A build or an embedding run holds it for hours or days,
+# and that is exactly when Qdrant is busiest and most likely to fall over; the job must still run
+# then. It tries the lock without waiting, and holds it only to repair one thing: a build state
+# that still says `downloading`, `parsing` or `indexing` while nobody holds the lock is a build
+# that was killed by a signal (the OOM killer; 2026-11-02), which never wrote `failed`; the job
+# rewrites that one file to `failed` so health and `wiki-mirror status` say so. Otherwise it
+# touches no build or index state, only Qdrant's own settings and its own record.
 #
 # **Qdrant down is a result, not a failure.** `After=` orders it behind Qdrant at boot, but there
 # is no `Requires=`: with Qdrant stopped the job must still run, write a record that says so, and

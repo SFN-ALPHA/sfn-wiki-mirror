@@ -16,15 +16,20 @@ Non-obvious constraints:
   without `embedding_url` is such a case. `maintain` exits 0 whenever it wrote its record,
   whatever problems the record holds (they are for health to show), and 1 only when the record
   could not be written or the run raised.
-* **`maintain` takes no build lock and never touches the build state.** It must run while a build
-  or an embedding run does (that is when Qdrant most needs it), and a failed maintenance run says
-  nothing about the index being served. It only probes the lock before it changes a collection's
-  settings (`maintain`).
+* **`maintain` never waits for the build lock and leaves the build state alone, with one
+  exception.** It must run while a build or an embedding run does (that is when Qdrant most needs
+  it), and a failed maintenance run says nothing about the index being served. It only probes
+  the lock before it changes a collection's settings. The exception: a build state still saying
+  `downloading`, `parsing` or `indexing` while nobody holds the lock is a build that was killed
+  (a signal skips the failure handler below), and `maintain` takes the lock for one read and one
+  write to mark it `failed` (`maintain`, "A build that was killed is marked `failed`").
 * **One build at a time, and a failure always shows.** `download`, `parse`, `index`, `build` and
   `embed` hold `build.build_lock` while they run; a second one exits 1 with "a build is already
   running" and touches nothing. Any exception a stage raises ends with `phase="failed"` and a
   short, secret-free error in the build state (`_record_failure`), so `/v1/wiki/health` and
-  `status` say so even when the failure came before the stage's own bookkeeping began. `embed` is
+  `status` say so even when the failure came before the stage's own bookkeeping began. The
+  failure is recorded while the lock is still held, so `maintain` cannot mark the same build
+  interrupted first and replace the stage's reason with its own generic one. `embed` is
   the exception: it never touches the build state, because a failing embedding run says nothing
   about the index being served.
 * **`serve` refuses to start without `WIKI_MIRROR_API_KEY`**, with a malformed clients file
@@ -201,23 +206,59 @@ def main(
     try:
         with build_lock(config.data_dir):
             before = read_build_state(config.data_dir)
-            stages[args.command](config)
+            try:
+                stages[args.command](config)
+            except BuildLockedError:
+                raise  # not a stage's failure: handled below, nothing recorded
+            except Exception as exc:
+                # Handled INSIDE the lock, on purpose: the maintenance job marks a build state
+                # that is still in progress as interrupted once it can take the lock, so
+                # recording the failure after the lock is released would let it write its
+                # generic text first and this stage's own reason would be lost.
+                return _stage_failed(config, args.command, exc, before, err)
     except BuildLockedError as exc:
         # Not a failure of the build: the one that holds the lock is still going, and recording
         # `failed` here would overwrite its progress on the health route.
         err.write(f"wiki-mirror: {args.command}: {exc}\n")
         return 1
     except Exception as exc:
-        # The command line is the boundary: whatever a stage raises becomes an exit code and a
-        # logged traceback, so systemd records a failed unit instead of a Python crash.
-        logger.exception("%s failed", args.command)
-        if args.command != "embed":
-            # Not the embed stage: it does not touch the build state, and a failing embedding run
-            # must not turn `/v1/wiki/health` to `degraded` while the served index is fine.
-            _record_failure(config, args.command, exc, before)
-        err.write(f"wiki-mirror: {args.command} failed: {type(exc).__name__}: {exc}\n")
-        return 1
+        # The lock itself could not be opened (a file of another user). The stage never ran, so
+        # there is no stage to have held the lock, and `before` is None.
+        return _stage_failed(config, args.command, exc, before, err)
     return 0
+
+
+def _stage_failed(
+    config: MirrorConfig,
+    command: str,
+    exc: Exception,
+    before: BuildState | None,
+    err: TextIO,
+) -> int:
+    """Log a failed command, record it in the build state (not for `embed`) and say it on `err`.
+
+    The command line is the boundary: whatever a stage raises becomes an exit code and a logged
+    traceback, so systemd records a failed unit instead of a Python crash. Must be called from
+    inside the `except` block that caught `exc` (the traceback is taken from it), and, for a
+    stage that ran, while the build lock is still held (see `_record_failure`).
+
+    Args:
+        config: Service settings.
+        command: The command that failed.
+        exc: What it raised.
+        before: The build state when the run began (None if the lock could not be opened).
+        err: Where the operator's message goes.
+
+    Returns:
+        The exit code, 1.
+    """
+    logger.exception("%s failed", command)
+    if command != "embed":
+        # Not the embed stage: it does not touch the build state, and a failing embedding run
+        # must not turn `/v1/wiki/health` to `degraded` while the served index is fine.
+        _record_failure(config, command, exc, before)
+    err.write(f"wiki-mirror: {command} failed: {type(exc).__name__}: {exc}\n")
+    return 1
 
 
 def _record_failure(
@@ -230,6 +271,11 @@ def _record_failure(
     no credentials, no complete download, a store that will not open. If the state already
     changed during this run and says `failed`, a stage got there first and its text is kept;
     otherwise this writes the failure.
+
+    Called while the build lock is still held. That matters: the maintenance job marks an
+    in-progress state as interrupted whenever it can take the lock, and a run that recorded its
+    failure after releasing it could find that generic text already there and keep it (the
+    `failed != before` rule above), losing the stage's own reason.
 
     Never raises: a state file that cannot be written is logged, and the exit code still says 1.
 

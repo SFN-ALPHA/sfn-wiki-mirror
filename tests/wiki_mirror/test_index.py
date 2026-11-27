@@ -33,6 +33,7 @@ from tests.fixtures.wiki_mirror_fakes import (
     make_config,
     make_snapshot,
     memory_client,
+    write_store,
 )
 from wiki_mirror import build, index
 from wiki_mirror.build import BuildError
@@ -687,14 +688,25 @@ def _index_snapshot(tmp_path: Path, client: QdrantClient, date: str) -> int:
     return _run(tmp_path, client, FakeSource(_articles(), make_snapshot(date)), FakeStateStore())
 
 
+def _real_store(tmp_path: Path, date: str) -> Path:
+    """Write a real finalized article store for the snapshot of `date`, as a build leaves it.
+
+    A build's cleanup opens the stores in `articles/` newest first until one records the serving
+    collection's snapshot (`_unservable_reason`), so a store that the search for it passes over
+    must be a real one: a placeholder is not a database, and `ArticleStore.open` leaves the
+    connection it made to such a file unclosed.
+    """
+    return write_store(make_config(tmp_path), _articles(), make_snapshot(date))
+
+
 def test_run_index_swap_deletes_the_stores_and_states_that_fell_out_of_the_pair(
     tmp_path: Path,
 ) -> None:
     client = memory_client()
-    for tag, date in (("20260801", "2026-08-01"), ("20260901", "2026-09-01")):
-        _touch_store(tmp_path, tag)
+    for date in ("2026-08-01", "2026-09-01"):
+        _real_store(tmp_path, date)
         _index_snapshot(tmp_path, client, date)
-    _touch_store(tmp_path, "20261001")
+    _real_store(tmp_path, "2026-10-01")
     _index_snapshot(tmp_path, client, "2026-10-01")
     stores = sorted(p.name for p in (tmp_path / "data" / "articles").iterdir())
     states = sorted(p.name for p in (tmp_path / "data" / "state").glob("index_lexical_*.json"))
@@ -749,9 +761,10 @@ def test_run_index_swap_keeps_the_store_a_kept_collection_currently_reflects(
     moved = json.loads(path.read_text(encoding="utf-8"))
     moved["applied_snapshot"] = "20260915"
     path.write_text(json.dumps(moved), encoding="utf-8")
-    for tag in ("20260801", "20260901", "20260915"):
+    for tag in ("20260801", "20260901"):
         _touch_store(tmp_path, tag)
-    _touch_store(tmp_path, "20261001")
+    _real_store(tmp_path, "2026-09-15")  # the serving collection's, so the cleanup finds it
+    _real_store(tmp_path, "2026-10-01")
     _index_snapshot(tmp_path, client, "2026-10-01")
     stores = sorted(p.name for p in (tmp_path / "data" / "articles").iterdir())
     states = sorted(p.name for p in (tmp_path / "data" / "state").glob("index_lexical_*.json"))
@@ -812,6 +825,7 @@ def test_run_index_a_file_that_cannot_be_deleted_is_logged_and_the_build_still_s
     client = memory_client()
     _index_snapshot(tmp_path, client, "2026-08-01")
     _index_snapshot(tmp_path, client, "2026-09-01")
+    _real_store(tmp_path, "2026-09-01")  # the serving collection's, so the cleanup finds it
     stuck = _touch_store(tmp_path, "20260801")
     real_unlink = Path.unlink
 
@@ -827,6 +841,327 @@ def test_run_index_a_file_that_cannot_be_deleted_is_logged_and_the_build_still_s
     assert fake.state.phase == "serving"
     assert stuck.exists()
     assert "could not delete the superseded file" in caplog.text
+
+
+# -- a build clears the collections that are not serving before it creates its own ----------------
+
+_SERVING = "wikipedia_lexical_20260901"
+_ORPHAN = "wikipedia_lexical_20260801"
+_NEW = "wikipedia_lexical_20261001"  # what a build of the tests' default snapshot creates
+
+
+def _bare_collection(client: QdrantClient, name: str) -> None:
+    """Create an empty sparse-only collection, standing in for one an earlier build left."""
+    client.create_collection(
+        name, vectors_config={}, sparse_vectors_config={"lexical": models.SparseVectorParams()}
+    )
+
+
+def _alias_to(client: QdrantClient, name: str) -> None:
+    """Point the serving alias at `name`, as the swap of a finished build did."""
+    client.update_collection_aliases(
+        change_aliases_operations=[
+            models.CreateAliasOperation(
+                create_alias=models.CreateAlias(collection_name=name, alias_name=ALIAS)
+            )
+        ]
+    )
+
+
+def _collections(client: QdrantClient) -> set[str]:
+    """The names of every collection the client holds."""
+    return {c.name for c in client.get_collections().collections}
+
+
+def _serve(tmp_path: Path, client: QdrantClient, date: str) -> None:
+    """Leave the snapshot of `date` serving with a real finalized store, as a finished build does.
+
+    The cleanup deletes only next to a collection the API could serve, which takes a complete
+    article store as well as an index state; `_index_snapshot` alone leaves no store file.
+    """
+    _real_store(tmp_path, date)
+    _index_snapshot(tmp_path, client, date)
+
+
+def _serving_with_an_orphan(tmp_path: Path, client: QdrantClient) -> None:
+    """Leave September serving and August behind, as a failed build and a swap would."""
+    _serve(tmp_path, client, "2026-09-01")
+    _bare_collection(client, _ORPHAN)
+
+
+def _events(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The `event` of every logged record that carries one, in order."""
+    return [str(record.event) for record in caplog.records if hasattr(record, "event")]
+
+
+def test_run_index_new_build_deletes_an_orphan_and_keeps_the_serving_collection(
+    tmp_path: Path,
+) -> None:
+    client = memory_client()
+    _serving_with_an_orphan(tmp_path, client)
+    # The build dies before its swap, so what is gone was deleted by the cleanup at its start.
+    with pytest.raises(_CrashError):
+        _run(tmp_path, client, _CrashingSource(_articles(), after=1), FakeStateStore())
+    assert _collections(client) == {_SERVING, _NEW}
+    assert aliased_collection(client) == _SERVING
+
+
+def test_run_index_new_build_deletes_the_previous_rollback_before_it_creates_its_collection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = memory_client()
+    _serve(tmp_path, client, "2026-08-01")
+    _serve(tmp_path, client, "2026-09-01")  # September serves, August is the way back
+    assert _collections(client) == {_ORPHAN, _SERVING}
+    events: list[tuple[str, str]] = []
+    real_delete, real_create = client.delete_collection, client.create_collection
+
+    def delete(collection_name: str, **kw: Any) -> Any:
+        events.append(("delete", collection_name))
+        return real_delete(collection_name, **kw)
+
+    def create(collection_name: str, **kw: Any) -> Any:
+        events.append(("create", collection_name))
+        return real_create(collection_name=collection_name, **kw)
+
+    monkeypatch.setattr(client, "delete_collection", delete)
+    monkeypatch.setattr(client, "create_collection", create)
+    _index_snapshot(tmp_path, client, "2026-10-01")
+    assert events == [("delete", _ORPHAN), ("create", _NEW)]
+    assert _collections(client) == {_SERVING, _NEW}
+    assert aliased_collection(client) == _NEW
+
+
+def test_run_index_new_build_leaves_semantic_and_hand_made_collections_alone(
+    tmp_path: Path,
+) -> None:
+    client = memory_client()
+    _serving_with_an_orphan(tmp_path, client)
+    dense = models.VectorParams(size=2, distance=models.Distance.COSINE)
+    client.create_collection("wikipedia_semantic_20261001", vectors_config=dense)
+    client.create_collection("scratch", vectors_config=dense)
+    # Near misses of our naming: a short tag, and a suffix after the tag.
+    survivors = {"wikipedia_lexical_2026100", "wikipedia_lexical_20260801_old"}
+    for name in survivors:
+        _bare_collection(client, name)
+    with pytest.raises(_CrashError):
+        _run(tmp_path, client, _CrashingSource(_articles(), after=1), FakeStateStore())
+    assert _collections(client) == {
+        _SERVING,
+        _NEW,
+        "wikipedia_semantic_20261001",
+        "scratch",
+    } | survivors
+
+
+def test_run_index_new_build_without_an_alias_deletes_nothing_and_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = memory_client()
+    _bare_collection(client, _ORPHAN)  # might be the only copy of the data: nothing marks it
+    assert aliased_collection(client) is None
+    with caplog.at_level("WARNING", logger="wiki_mirror.index"), pytest.raises(_CrashError):
+        _run(tmp_path, client, _CrashingSource(_articles(), after=1), FakeStateStore())
+    assert _collections(client) == {_ORPHAN, _NEW}
+    assert "points at no collection" in caplog.text
+    assert "deleting none" in caplog.text
+
+
+def test_run_index_new_build_without_an_alias_still_builds_and_swaps_as_before(
+    tmp_path: Path,
+) -> None:
+    client = memory_client()
+    _bare_collection(client, _ORPHAN)
+    assert _run(tmp_path, client, FakeSource(_articles()), FakeStateStore()) == 4
+    assert aliased_collection(client) == _NEW
+
+
+def test_run_index_first_build_with_no_other_collection_does_not_warn(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("WARNING", logger="wiki_mirror.index"):
+        _run(tmp_path, memory_client(), FakeSource(_articles()), FakeStateStore())
+    assert "points at no collection" not in caplog.text
+
+
+def test_run_index_resume_deletes_no_other_collection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = memory_client()
+    articles = [make_article(page_id, f"Title{page_id}") for page_id in (1, 2, 3, 4, 5, 6)]
+    _serve(tmp_path, client, "2026-09-01")
+    with pytest.raises(_CrashError):
+        _run(tmp_path, client, _CrashingSource(articles, after=3), FakeStateStore(), **_PAIRS)
+    _bare_collection(client, _ORPHAN)  # arrives after the crash: a resume must not clear it
+    deleted: list[str] = []
+    real_delete = client.delete_collection
+
+    def delete(collection_name: str, **kw: Any) -> Any:
+        deleted.append(collection_name)
+        return real_delete(collection_name, **kw)
+
+    monkeypatch.setattr(client, "delete_collection", delete)
+    seen = _record_upserts(client, monkeypatch)
+    with pytest.raises(_CrashError):  # the resumed run itself dies before its swap
+        _run(tmp_path, client, _CrashingSource(articles, after=3), FakeStateStore(), **_PAIRS)
+    assert seen  # it did resume: it wrote articles
+    assert deleted == []
+    assert _collections(client) == {_SERVING, _ORPHAN, _NEW}
+
+
+def test_run_index_a_qdrant_error_while_clearing_fails_the_build_before_it_creates_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = memory_client()
+    _serving_with_an_orphan(tmp_path, client)
+
+    def refuse(*_args: Any, **_kw: Any) -> Any:
+        raise ResponseHandlingException(ConnectionError("refused"))
+
+    monkeypatch.setattr(client, "delete_collection", refuse)
+    fake = FakeStateStore()
+    with pytest.raises(ResponseHandlingException):
+        _run(tmp_path, client, FakeSource(_articles()), fake)
+    assert fake.state.phase == "failed"
+    assert _collections(client) == {_SERVING, _ORPHAN}
+
+
+def _crash_a_new_build(
+    tmp_path: Path, client: QdrantClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Start the October build and kill it before its swap, so only its cleanup can have acted."""
+    with caplog.at_level("WARNING", logger="wiki_mirror.index"), pytest.raises(_CrashError):
+        _run(tmp_path, client, _CrashingSource(_articles(), after=1), FakeStateStore())
+
+
+def test_run_index_alias_target_without_an_index_state_is_not_servable_so_nothing_is_deleted(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = memory_client()
+    _serving_with_an_orphan(tmp_path, client)
+    _state_file(tmp_path, "20260901").unlink()
+    _crash_a_new_build(tmp_path, client, caplog)
+    # The API would be serving whatever it served before, by its concrete name: any of the three.
+    assert _collections(client) == {_SERVING, _ORPHAN, _NEW}
+    assert _events(caplog) == ["cleanup_skipped_alias_not_servable"]
+    assert "no usable index state" in caplog.text
+
+
+def test_run_index_alias_target_whose_store_file_is_missing_is_not_servable_so_nothing_is_deleted(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = memory_client()
+    _index_snapshot(tmp_path, client, "2026-09-01")  # indexed, but no store file written
+    _bare_collection(client, _ORPHAN)
+    _crash_a_new_build(tmp_path, client, caplog)
+    assert _collections(client) == {_SERVING, _ORPHAN, _NEW}
+    assert _events(caplog) == ["cleanup_skipped_alias_not_servable"]
+    assert "no complete article store of snapshot 20260901" in caplog.text
+
+
+def test_run_index_alias_target_whose_store_is_unfinished_is_not_servable_so_nothing_is_deleted(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = memory_client()
+    write_store(make_config(tmp_path), _articles(), make_snapshot("2026-09-01"), finalize=False)
+    _index_snapshot(tmp_path, client, "2026-09-01")
+    _bare_collection(client, _ORPHAN)
+    _crash_a_new_build(tmp_path, client, caplog)
+    assert _collections(client) == {_SERVING, _ORPHAN, _NEW}
+    assert _events(caplog) == ["cleanup_skipped_alias_not_servable"]
+
+
+def test_run_index_alias_target_not_created_by_us_is_not_servable_so_nothing_is_deleted(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = memory_client()
+    client.create_collection(
+        "scratch", vectors_config=models.VectorParams(size=2, distance=models.Distance.COSINE)
+    )
+    _alias_to(client, "scratch")
+    _bare_collection(client, _ORPHAN)
+    _crash_a_new_build(tmp_path, client, caplog)
+    # No index state can exist for a name this module did not create, so serving cannot follow
+    # the alias there either, and the orphan might be what it answers from.
+    assert _collections(client) == {"scratch", _ORPHAN, _NEW}
+    assert _events(caplog) == ["cleanup_skipped_alias_not_servable"]
+
+
+def test_run_index_create_path_after_a_chunker_change_also_clears_the_unserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = memory_client()
+    _serve(tmp_path, client, "2026-09-01")
+    crashing = _CrashingSource(_articles(), after=1)
+    with pytest.raises(_CrashError):
+        _run(tmp_path, client, crashing, FakeStateStore(), **_EVERY_ARTICLE)
+    assert _state_file(tmp_path, "20261001").exists()  # a state a resume would have trusted
+    _bare_collection(client, _ORPHAN)
+    monkeypatch.setattr(index, "CHUNKER_VERSION", index.CHUNKER_VERSION + 1)
+    with caplog.at_level("WARNING", logger="wiki_mirror.index"), pytest.raises(_CrashError):
+        _run(tmp_path, client, _CrashingSource(_articles(), after=1), FakeStateStore())
+    assert "not resuming it" in caplog.text
+    assert _collections(client) == {_SERVING, _NEW}
+
+
+def test_run_index_create_path_after_a_crash_before_any_checkpoint_also_clears_the_unserved(
+    tmp_path: Path,
+) -> None:
+    client = memory_client()
+    _serve(tmp_path, client, "2026-09-01")
+    with pytest.raises(_CrashError):
+        _run(tmp_path, client, _CrashingSource(_articles(), after=1), FakeStateStore())
+    _state_file(tmp_path, "20261001").unlink(missing_ok=True)  # no checkpoint was ever written
+    _bare_collection(client, _ORPHAN)
+    with pytest.raises(_CrashError):
+        _run(tmp_path, client, _CrashingSource(_articles(), after=1), FakeStateStore())
+    assert _collections(client) == {_SERVING, _NEW}
+
+
+def test_run_index_disk_refusal_comes_after_the_cleanup_so_the_unserved_collection_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = memory_client()
+    _serving_with_an_orphan(tmp_path, client)
+    _disk(monkeypatch, 2)
+    fake = FakeStateStore()
+    with pytest.raises(BuildError, match="not enough free disk to create the collection"):
+        run_index(
+            make_config(tmp_path, min_free_disk_gb=20),
+            FakeSource(_articles()),
+            client,
+            workers=1,
+            state_reader=fake.read,
+            state_writer=fake.write,
+        )
+    # The accepted cost (docs/DECISIONS.md D11): the freed space counts towards the floor, so the
+    # collection that was not serving is gone even though the build was refused.
+    assert fake.state.phase == "failed"
+    assert _collections(client) == {_SERVING}
+
+
+def test_run_index_collection_deleted_early_leaves_its_store_and_state_to_the_swap(
+    tmp_path: Path,
+) -> None:
+    client = memory_client()
+    _index_snapshot(tmp_path, client, "2026-08-01")
+    _serve(tmp_path, client, "2026-09-01")  # the serving collection needs a real store
+    _touch_store(tmp_path, "20260801")
+    _real_store(tmp_path, "2026-10-01")
+    crashing = _CrashingSource(_articles(), after=1)
+    with pytest.raises(_CrashError):
+        _run(tmp_path, client, crashing, FakeStateStore(), **_EVERY_ARTICLE)
+    # August's collection went when October's build began; its files wait for the swap.
+    assert _collections(client) == {_SERVING, _NEW}
+    assert _state_file(tmp_path, "20260801").exists()
+    assert (tmp_path / "data" / "articles" / _STORE.format(tag="20260801")).exists()
+    _index_snapshot(tmp_path, client, "2026-10-01")  # resumes October and swaps it in
+    assert _collections(client) == {_SERVING, _NEW}
+    assert aliased_collection(client) == _NEW
+    stores = sorted(p.name for p in (tmp_path / "data" / "articles").iterdir())
+    states = sorted(p.name for p in (tmp_path / "data" / "state").glob("index_lexical_*.json"))
+    assert stores == [_STORE.format(tag="20260901"), _STORE.format(tag="20261001")]
+    assert states == ["index_lexical_20260901.json", "index_lexical_20261001.json"]
 
 
 # -- upsert retries ---------------------------------------------------------------------------

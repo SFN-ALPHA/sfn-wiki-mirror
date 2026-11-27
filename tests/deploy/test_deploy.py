@@ -109,6 +109,19 @@ def test_the_build_has_no_start_timeout_and_the_api_restarts_on_failure() -> Non
     assert _unit("wiki-mirror.service")["Service"]["Restart"] == ["on-failure"]
 
 
+@pytest.mark.parametrize("name", ["wiki-mirror-build.service", EMBED_UNIT])
+def test_a_run_wants_qdrant_and_starts_after_it_but_is_never_stopped_with_it(name: str) -> None:
+    # Requires= made every Qdrant restart stop this unit and start it again in the same second,
+    # bypassing RestartSec: six Qdrant out-of-memory kills in nine minutes spent the start limit
+    # on 2026-11-02 and the build was never retried. Wants= leaves a crash to the run's own
+    # failure and the hour's (or the quarter hour's) wait.
+    unit = _unit(name)["Unit"]
+    assert "wiki-mirror-qdrant.service" in " ".join(unit["Wants"]).split()
+    assert "wiki-mirror-qdrant.service" in " ".join(unit["After"]).split()
+    for strong in ("Requires", "BindsTo", "PartOf", "Requisite"):
+        assert strong not in unit
+
+
 # -- the embedding run (W2) -------------------------------------------------------------------
 
 
@@ -131,7 +144,6 @@ def test_the_embed_unit_does_not_need_the_nas_and_writes_only_local_data() -> No
     unit = _unit(EMBED_UNIT)
     assert "AssertPathIsMountPoint" not in unit["Unit"]
     assert unit["Service"]["ReadWritePaths"] == ["/var/lib/wiki-mirror"]
-    assert unit["Unit"]["Requires"] == ["wiki-mirror-qdrant.service"]
 
 
 def test_the_embed_unit_loads_the_key_from_an_optional_file_and_never_names_it() -> None:

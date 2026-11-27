@@ -20,6 +20,7 @@ only the conclusion, and say what was accepted as a cost.
 | [D8](#d8) | 2026-10-23 | The semantic index lives on disk, and a maintenance job keeps it healthy |
 | [D9](#d9) | 2026-10-23 | Fewer, larger semantic segments: the cap goes from 1 GB to 10 GB, and the maintenance job applies it |
 | [D10](#d10) | 2026-10-23 | Search modes: lexical, semantic and hybrid, one result shape; the API embeds the question, with its own key |
+| [D11](#d11) | 2026-11-27 | A build deletes the keyword collections that are not serving before it creates its own; the rollback copy lives only between builds |
 
 <a id="d1"></a>
 ## D1 - 2026-10-16 - A local Wikipedia mirror
@@ -574,3 +575,49 @@ unchanged), `semantic` or `hybrid`. Decided by the maintainer.
   checkout's ruleset for this site with `install.sh --show-firewall`, as `update.sh` does, and says so when it differs
   from the installed file. It says nothing when the ruleset cannot be rendered; `update.sh` and the installer already
   report that.
+
+<a id="d11"></a>
+## D11 - 2026-11-27 - A build deletes the keyword collections that are not serving before it creates its own
+
+**Decision.** When a full build creates its keyword collection, it first deletes every `wikipedia_lexical_<born>`
+collection that is neither the alias's current target nor the one being built: the debris of failed builds and the
+rollback copy the last swap kept. Decided by the maintainer. It deletes only names this code creates, so the semantic
+collections and anything made by hand are never touched; it deletes nothing when the alias points nowhere (nothing then
+says which collection is live) or when the alias's target is not one the API can serve (no usable index state, or no
+complete article store of its snapshot opens: the same test `serving` applies, and the state in which the API keeps
+serving the previous collection by name); and a resume of a half-built collection deletes nothing. The swap at the end of a
+build is unchanged: it still keeps the new collection and the one it replaced.
+
+**Reasoning.** **Measured:** the monthly build of 2026-11-02 was OOM-killed on the 16 GB container with three
+collections loaded (the serving keyword collection, the semantic one and the new keyword collection), and it left
+`wikipedia_lexical_20261101` behind with 31M points, about 4.7 GB of anonymous Qdrant memory. Nothing deleted it: the
+swap that removes superseded collections runs only when a build succeeds, so the next build would have started with
+that debris loaded as well. And every successful swap kept the replaced collection as a rollback copy, so a build
+after a success would have started with the serving collection, the rollback copy, the new one and the semantic one
+loaded. **Capped:** with the cleanup a build's peak is the serving keyword index, the new one and the semantic index,
+whatever failed or succeeded before it. With the serving index, the semantic index and 75% of the new one loaded,
+Qdrant's anonymous memory measured 12.2 GB; the whole of the new index brings that to about 14 GB (an estimate, not a
+measurement). That fits the box as it is now, a 32 GB container on a host it shares with other containers; it did not fit the 16 GB
+container, and the cleanup does not make a build smaller than that, it keeps it from growing.
+
+**Alternatives considered.**
+
+* **Delete only the orphans of failed builds and keep the rollback copy.** Rejected: the rollback copy would be one
+  more keyword index in memory for the whole of every build. Memory is the scarcer resource here, and the serving
+  collection is a way back that a build never touches.
+
+**Consequences.**
+
+* **Accepted:** the rollback copy lives only between builds. It is made by a swap and deleted when the next build
+  starts, so there is none while a build runs. The way back during a build is the serving collection itself, which a
+  build never touches. A build that fails, or is refused for lack of disk, has already deleted the previous rollback
+  copy.
+* **The cleanup comes before the disk check**, so the space the deleted collections held can count towards
+  `min_free_disk_gb`. Qdrant may free a deleted collection's files in the background, so on a nearly full disk the
+  check can still refuse the first start; the retry an hour later sees the space.
+* **Nothing is guessed when the alias is missing or its target is not servable.** The build goes on, warns in the
+  log (`cleanup_skipped_no_alias`, `cleanup_skipped_alias_not_servable`) and leaves the other collections alone until
+  its own swap, which behaves as it did before.
+* **A Qdrant error during the cleanup fails the build** with the usual `failed` build state; running it again
+  repeats the cleanup. The article stores and index states of a collection deleted early stay until the swap prunes
+  them, as before.

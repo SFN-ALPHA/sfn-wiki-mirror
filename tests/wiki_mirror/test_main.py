@@ -9,8 +9,11 @@ be opened (served `not_ready`, `degraded`), a failing stage (1), a parse with no
 (1), the Enterprise client being closed when a download fails, and the `key` command's refusals:
 `primary`, a bad name, a name already taken, a non-root caller, an unknown name, a malformed file.
 `maintain` runs against a fake Qdrant and a fake unit reader: it exits 0 whenever its record was
-written (Qdrant down included), takes no build lock and leaves the build state alone, and exits 1
-when the record cannot be written or the run raises.
+written (Qdrant down included), never waits for the build lock (it runs beside a build that
+holds it, and leaves that build's state alone) and exits 1 when the record cannot be written or
+the run raises. A stage records its failure while it still holds the build lock, so the
+maintenance job, which marks an in-progress state with no lock holder as interrupted, cannot
+replace the stage's own reason with its generic one.
 
 See docs/DESIGN.md section 6.
 """
@@ -672,7 +675,7 @@ def test_a_second_build_while_one_is_running_exits_1_and_changes_nothing(
     assert _state(tmp_path) == before
 
 
-# -- maintain: heals Qdrant beside a running build, and never touches the build state ----------
+# -- maintain: heals Qdrant beside a running build, leaving the state of a live build alone -----
 
 
 def _maintain_against(monkeypatch: pytest.MonkeyPatch, qdrant: FakeQdrant) -> None:
@@ -813,6 +816,67 @@ def test_the_build_lock_is_released_after_a_failed_stage(
     _run(["--config", str(_settings(tmp_path)), "build"])
     with build_lock(tmp_path / "data"):
         pass
+
+
+def test_a_failed_stage_records_its_failure_while_it_still_holds_the_build_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The ordering the maintenance job relies on: it marks an in-progress state with a free lock
+    # as interrupted, so the stage's own `failed` must be written before the lock is let go.
+    held_when_written: list[bool] = []
+    real_write = cli.write_build_state
+
+    def failing(config: object) -> SnapshotMeta:
+        raise OSError("boom")
+
+    def write_and_probe(data_dir: Path, state: BuildState) -> None:
+        try:
+            with build_lock(data_dir):
+                held_when_written.append(False)
+        except BuildLockedError:
+            held_when_written.append(True)
+        real_write(data_dir, state)
+
+    monkeypatch.setattr(cli, "_download", failing)
+    monkeypatch.setattr(cli, "write_build_state", write_and_probe)
+    write_build_state(tmp_path / "data", BuildState(phase="downloading", chunks_total=40))
+    code, _, _ = _run(["--config", str(_settings(tmp_path)), "build"])
+    assert code == 1
+    assert held_when_written == [True]
+    state = _state(tmp_path)
+    assert state.phase == "failed"
+    assert state.error.startswith("build: OSError")
+
+
+def test_a_failed_stage_is_not_overwritten_by_the_maintenance_job_afterwards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With the failure recorded under the lock, a maintenance run that follows finds `failed`, not
+    # an in-progress phase, and leaves the stage's reason as it is.
+    def failing(config: object) -> SnapshotMeta:
+        raise OSError("boom")
+
+    monkeypatch.setattr(cli, "_download", failing)
+    write_build_state(tmp_path / "data", BuildState(phase="downloading"))
+    _run(["--config", str(_settings(tmp_path)), "build"])
+    failed = _state(tmp_path)
+    _maintain_against(monkeypatch, FakeQdrant({}))
+    assert _maintain(tmp_path)[0] == 0
+    assert _state(tmp_path) == failed
+
+
+def test_a_failing_embed_records_nothing_even_under_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failing(config: object) -> int:
+        raise EmbedError("the embedding server went away")
+
+    monkeypatch.setattr(cli, "_embed", failing)
+    write_build_state(tmp_path / "data", BuildState(phase="downloading"))
+    before = _state(tmp_path)
+    code, _, _ = _run(["--config", str(_settings(tmp_path, _EMBED_URL)), "embed"])
+    assert code == 1
+    assert _state(tmp_path) == before
 
 
 _EMBED_URL = "embedding_url: http://100.64.0.9:8080\n"

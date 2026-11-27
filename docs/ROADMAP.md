@@ -1,6 +1,6 @@
 # Roadmap
 
-**Audience:** whoever plans the next piece of work. Status as of 2026-10-20. The phase names (W0 to W3) come from
+**Audience:** whoever plans the next piece of work. Status as of 2026-11-27. The phase names (W0 to W3) come from
 [DESIGN.md §7](DESIGN.md#7-phases) and [§12.8](DESIGN.md#128-phases-and-measurements); the decisions are in
 [DECISIONS.md](DECISIONS.md).
 
@@ -11,22 +11,24 @@
 | W1.5 | Store schema 2, `text_hash`, collections not named after a snapshot, segment cap | Done 2026-10-17 |
 | First keyword build | 7,245,149 articles, 41,590,915 passages (snapshot 2026-10-01) | Done 2026-10-18; moved to NVMe the same day |
 | Nightly self-update | `update.sh` with deferral, format guard, rollback ([D4](DECISIONS.md#d4)) | Built 2026-10-17; opt-in for an installation (`--auto-update`), on for the maintainer's |
-| **Annotations** | What the parser drops today, kept beside the text: links, images, references, infobox fields, tables, math, quality signals and more; article reads return them | **Planned 2026-10-19**, [below](#article-annotations-and-the-reader); must be on the box before the 2026-11-02 build |
+| Monthly build | The timer's full build beside the live collection, then the alias swap | **The first unattended run (2026-11-02) failed** on Qdrant out-of-memory kills and went unseen for 25 days ([OPERATIONS.md](OPERATIONS.md#the-monthly-build)); fixed 2026-11-27 ([D11](DECISIONS.md#d11), `Wants=` on Qdrant, killed builds marked `failed`) and the November build resumed by hand on a 32 GB container. The 2026-12-02 run is the first test of the fix |
+| **Alerts** | A push when a build or update fails, is held or deferred, or health turns `degraded` | **Next.** Moved up from "later" by the November failure |
+| **Annotations** | What the parser drops today, kept beside the text: links, images, references, infobox fields, tables, math, quality signals and more; article reads return them | **Planned 2026-10-19**, [below](#article-annotations-and-the-reader); missed the 2026-11-02 build, target the 2027-01-02 build (or a hand-started rebuild) |
 | **Reader** | A thin web page on the LAN: search, results, article text with clickable links | **Planned 2026-10-19**, [below](#article-annotations-and-the-reader) |
-| **W2** | Semantic index, hybrid search, query-focused snippet | **In progress.** Cut decided 2026-10-19 ([D5](DECISIONS.md#d5)); the embedding run is built ([D7](DECISIONS.md#d7)); the first full run started 2026-10-20 and finished 2026-10-22; the index moved to disk and a maintenance job was added on 2026-10-23 ([D8](DECISIONS.md#d8)), with the memory (7.4-7.5 GB pinned) and semantic latency measured and the cap set to 24G; `semantic` and `hybrid` search modes were built on 2026-10-23, opt-in, with the default still `lexical` ([D10](DECISIONS.md#d10)); the [semantic catch-up](#the-semantic-catch-up) (needed after the 2026-11-02 build; until it exists those modes answer 503 after each build), the fusion-weight check, making hybrid the default and the focused snippet remain |
-| **W3** | Monthly in-place updates | Designed ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)); not started; target the 2026-12-02 update |
+| **W2** | Semantic index, hybrid search, query-focused snippet | **In progress.** Cut decided 2026-10-19 ([D5](DECISIONS.md#d5)); the embedding run is built ([D7](DECISIONS.md#d7)); the first full run started 2026-10-20 and finished 2026-10-22; the index moved to disk and a maintenance job was added on 2026-10-23 ([D8](DECISIONS.md#d8)), with the memory (7.4-7.5 GB pinned) and semantic latency measured and the cap set to 24G; `semantic` and `hybrid` search modes were built on 2026-10-23, opt-in, with the default still `lexical` ([D10](DECISIONS.md#d10)); the [semantic catch-up](#the-semantic-catch-up) (not built; until it exists those modes answer 503 once a new month is served, which is the case from the November swap on), the fusion-weight check, making hybrid the default and the focused snippet remain |
+| **W3** | Monthly in-place updates | Designed ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)); not started; no longer targets 2026-12-02 |
 
 Until W3 lands the monthly timer runs a full keyword build beside the live collection and swaps the alias, which
-should work but redoes everything each month. The first build was started by hand; the timer's first unattended run
-is due 2026-11-02, so the unattended monthly rebuild is scheduled and not yet proven. The semantic index is never
-rebuilt by the monthly job: the [catch-up](#the-semantic-catch-up) brings it up to the new month by embedding only
-the text that changed.
+redoes everything each month. The first build was started by hand; the timer's first unattended run, on 2026-11-02,
+failed (the Monthly build row above), so the unattended monthly rebuild is still not proven. The semantic index is
+never rebuilt by the monthly job: the [catch-up](#the-semantic-catch-up) brings it up to the new month by embedding
+only the text that changed.
 
-**The order, and why.** Annotation capture changes the parser, so the 2026-11-02 build has to parse every article
-whatever happens; W3's carry-forward parse could not help that month. So November is a full keyword build (with
-annotations) plus the semantic catch-up, which is the piece that avoids a three-day re-embed. The rest of W3
-(carry-forward parse, validation, diff, the in-place keyword update and the audit) follows for 2026-12-02, after
-which every month touches only what changed.
+**The order, and why (revised 2026-11-27).** Neither annotations nor the catch-up was built before the November
+build, which then failed. The order now: (1) the monthly build made safe and its failures visible (done
+2026-11-27); (2) alerts, so a failure is seen in hours, not weeks; (3) the semantic catch-up, because from the
+November swap on `semantic` and `hybrid` answer 503 until it runs (or a three-day full re-embed); (4) annotations,
+for the 2027-01-02 build, since they change the parser and so need a full parse; (5) the rest of W3.
 
 ## Article annotations and the reader
 

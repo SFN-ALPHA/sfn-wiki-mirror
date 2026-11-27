@@ -27,6 +27,12 @@ change does not. Memory over 90% of the cap or a disk under its floor (or one th
 measured) holds a `grey` collection too. A hold lifts by itself when the count is back at zero,
 and a change the fake Qdrant applies settles instead of repeating.
 
+A build killed by a signal never writes `failed`: a state left in `downloading`, `parsing` or
+`indexing` with no process holding the build lock is rewritten as `failed` (counts kept) and
+reported as a problem; with the lock held, or in any other phase (the lock is not even taken), it
+is left alone; a state that changed while the lock was being taken is not overwritten; a lock or
+state file the job cannot use is a problem, not a crash.
+
 See docs/OPERATIONS.md ("The maintenance job") and docs/DESIGN.md section 12.5.
 """
 
@@ -36,6 +42,7 @@ import json
 import logging
 import shutil
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -2105,4 +2112,191 @@ def test_run_maintenance_over_the_real_client_with_nothing_listening_is_one_prob
         client.close()
     assert record.problems == ("Qdrant did not answer: ResponseHandlingException",)
     assert record.collections == ()
+
+
+# -- a build that was killed is marked failed ---------------------------------------------------
+
+
+def _stuck_state(phase: str = "downloading") -> build.BuildState:
+    """A build state as a killed build leaves it: in progress, with progress counted."""
+    return build.BuildState(
+        snapshot_date="2026-11-01",
+        phase=phase,
+        chunks_total=40,
+        chunks_downloaded=31,
+        chunks_parsed=12,
+        passages_indexed=5,
+        articles=900,
+        updated_at="2026-11-02T01:00:00Z",
+    )
+
+
+def _write_state(config: MirrorConfig, state: build.BuildState) -> build.BuildState:
+    """Put a build state where the build and the job read it; return it as read back.
+
+    The write stamps `updated_at` (from a fixed time, an hour before the frozen clock's), so
+    the returned state is what a test compares the file with after the run.
+    """
+    build.write_build_state(
+        config.data_dir, state, utc_now=lambda: datetime(2026, 1, 1, 11, 0, tzinfo=UTC)
+    )
+    return build.read_build_state(config.data_dir)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("phase", ["downloading", "parsing", "indexing"])
+def test_run_maintenance_a_build_left_in_progress_with_no_holder_is_marked_failed(
+    config: MirrorConfig,
+    cgroup_root: Path,
+    frozen_clock: FrozenClock,
+    caplog: pytest.LogCaptureFixture,
+    phase: str,
+) -> None:
+    _write_state(config, _stuck_state(phase))
+    with caplog.at_level(logging.WARNING, logger="wiki_mirror.maintain"):
+        record = _run(config, _mirror(), cgroup_root, frozen_clock)
+    state = build.read_build_state(config.data_dir)
+    assert state.phase == "failed"
+    assert state.error == (
+        f"the build was interrupted during {phase} (killed or crashed); the next run resumes it"
+    )
+    # The counts and the snapshot are what the resume and `status` still need.
+    assert (state.snapshot_date, state.chunks_total, state.chunks_downloaded) == (
+        "2026-11-01",
+        40,
+        31,
+    )
+    assert (state.chunks_parsed, state.passages_indexed, state.articles) == (12, 5, 900)
+    assert state.updated_at == _NOW
+    assert record.problems == (
+        f"the build was interrupted during {phase} and is now marked failed; "
+        "the next run resumes it",
+    )
+    events = [getattr(entry, "event", None) for entry in caplog.records]
+    assert "build_interrupted" in events
+
+
+@pytest.mark.contract
+def test_run_maintenance_a_build_that_holds_the_lock_is_left_alone(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    stuck = _write_state(config, _stuck_state("parsing"))
+    with build_lock(config.data_dir):
+        record = _run(config, _mirror(), cgroup_root, frozen_clock)
+    assert build.read_build_state(config.data_dir) == stuck
+    assert record.problems == ()
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("phase", ["idle", "serving", "failed"])
+def test_run_maintenance_a_build_state_that_is_not_in_progress_never_takes_the_lock(
+    config: MirrorConfig,
+    cgroup_root: Path,
+    frozen_clock: FrozenClock,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    def forbidden(data_dir: Path) -> None:
+        raise AssertionError(f"the lock was taken for {data_dir}")
+
+    monkeypatch.setattr(maintain, "build_lock", forbidden)
+    state = _write_state(config, _stuck_state(phase))
+    record = _run(config, _mirror(), cgroup_root, frozen_clock)
+    assert build.read_build_state(config.data_dir) == state
+    assert record.problems == ()
+
+
+@pytest.mark.contract
+def test_run_maintenance_with_no_build_state_file_does_nothing_about_a_build(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    record = _run(config, _mirror(), cgroup_root, frozen_clock)
+    assert record.problems == ()
+    assert not (config.data_dir / "state" / "build.json").exists()
+
+
+@pytest.mark.contract
+def test_run_maintenance_a_state_that_moved_on_while_the_lock_was_taken_is_not_overwritten(
+    config: MirrorConfig,
+    cgroup_root: Path,
+    frozen_clock: FrozenClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_state(config, _stuck_state("indexing"))
+    finished = build.BuildState(snapshot_date="2026-11-01", phase="serving", articles=900)
+    real_lock = maintain.build_lock
+
+    def lock_after_a_build_finished(data_dir: Path) -> Any:
+        # A build ended between the job's first look and its taking the lock.
+        _write_state(config, finished)
+        return real_lock(data_dir)
+
+    monkeypatch.setattr(maintain, "build_lock", lock_after_a_build_finished)
+    record = _run(config, _mirror(), cgroup_root, frozen_clock)
+    assert build.read_build_state(config.data_dir).phase == "serving"
+    assert record.problems == ()
+
+
+@pytest.mark.contract
+def test_run_maintenance_does_not_leave_the_lock_held_after_marking_a_build(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _write_state(config, _stuck_state())
+    _run(config, _mirror(), cgroup_root, frozen_clock)
+    with build_lock(config.data_dir):
+        pass  # raises BuildLockedError if the job still held it
+
+
+@pytest.mark.contract
+def test_run_maintenance_a_build_lock_that_cannot_be_opened_is_a_problem_and_no_write(
+    config: MirrorConfig,
+    cgroup_root: Path,
+    frozen_clock: FrozenClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unreadable(data_dir: Path) -> None:
+        raise PermissionError(data_dir)
+
+    monkeypatch.setattr(maintain, "build_lock", unreadable)
+    stuck = _write_state(config, _stuck_state())
+    record = _run(config, _mirror(), cgroup_root, frozen_clock)
+    assert build.read_build_state(config.data_dir) == stuck
+    assert record.problems == (
+        "a build state left in progress could not be checked or marked failed (PermissionError)",
+    )
+
+
+@pytest.mark.contract
+def test_run_maintenance_a_build_state_that_cannot_be_written_is_a_problem_not_a_crash(
+    config: MirrorConfig,
+    cgroup_root: Path,
+    frozen_clock: FrozenClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise PermissionError("build.json")
+
+    monkeypatch.setattr(maintain, "write_build_state", refuse)
+    _write_state(config, _stuck_state())
+    record = _run(config, _mirror(), cgroup_root, frozen_clock)
+    assert record.problems == (
+        "a build state left in progress could not be checked or marked failed (PermissionError)",
+    )
+    # The rest of the run still happened, and the lock is free again.
+    assert maintenance_record_file(config.data_dir).exists()
+    with build_lock(config.data_dir):
+        pass
+
+
+@pytest.mark.contract
+def test_run_maintenance_marks_a_killed_build_even_when_qdrant_does_not_answer(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    # A Qdrant that is down is the likeliest company of a killed build (2026-11-02).
+    _write_state(config, _stuck_state("indexing"))
+    qdrant = _mirror(errors={"get_aliases": _refused()})
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert build.read_build_state(config.data_dir).phase == "failed"
+    assert "Qdrant did not answer: ResponseHandlingException" in record.problems
+    assert len(record.problems) == 2
 

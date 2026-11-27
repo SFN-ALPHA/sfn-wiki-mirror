@@ -12,15 +12,19 @@ stubbed, since the command checks for root with `id -u`. `status` is run over st
 `tests/fixtures/deploy/`), with the real interpreter standing in for the virtualenv's, and its
 output is read: the semantic index, the maintenance record, the schedule and the firewall counters,
 and the warning when the installed ruleset differs from the one the checkout renders (a stubbed
-`install.sh --show-firewall`). `search` is qualified over a recording `curl`: the mode, the limit,
-the `--` that ends the options, and a service error's reason. The only wall clock is the child
-process's own, in "minutes ago".
+`install.sh --show-firewall`), and the build line, which reads the build state in the health reply
+as well as systemd's Result (and systemd's alone when the API does not answer), and flags a state
+left in progress with an idle unit and a free build lock (a real flock on a scratch lock file).
+`search` is qualified over a recording `curl`: the mode, the limit, the `--` that ends the
+options, and a service error's reason. The only wall clock is the child process's own, in
+"minutes ago".
 
 See deploy/README.md and docs/OPERATIONS.md ("The `wiki-mirror` commands").
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import shutil
@@ -307,6 +311,8 @@ def _status_box(
     *,
     enabled: str = "",
     timers: str | None = None,
+    build_result: str = "",
+    build_active: str = "inactive",
 ) -> None:
     """Stub everything `status` reaches: a real Python, the key file, curl, systemctl, nft.
 
@@ -317,6 +323,12 @@ def _status_box(
         timers: What `systemctl list-timers` knows, one line per timer, in its own format
             (default: the recorded output for the three timers). The stub prints the line
             of the unit it is asked about, and nothing for a unit with no line.
+        build_result: What `systemctl show <unit> -p Result --value` prints (a real unit's
+            Result is `success` or a failure word such as `exit-code`); empty prints a blank
+            line, as the stub always did. Any other property prints a blank line.
+        build_active: What `systemctl is-active` says of the build unit ("inactive" between
+            runs of a oneshot, "activating" or "active" while one runs); every other unit is
+            active.
     """
     stubs = installed.root / "stubs"
     # `status` parses the health JSON with the venv's Python; the default stub only echoes.
@@ -344,10 +356,11 @@ def _status_box(
         stubs / "systemctl",
         "#!/bin/sh\n"
         'case "$1" in\n'
-        "  is-active) echo active ;;\n"
+        f'  is-active) if [ "$2" = wiki-mirror-build.service ]; then echo {build_active};'
+        " else echo active; fi ;;\n"
         f'  is-enabled) case " {enabled} " in *" $2 "*) echo enabled ;;'
         " *) echo disabled ;; esac ;;\n"
-        "  show) echo ;;\n"
+        f'  show) if [ "$4" = Result ]; then echo "{build_result}"; else echo; fi ;;\n'
         # The unit is asked about by name ($2); the real command prints one line per timer.
         f'  list-timers) grep -F " $2 " "{timer_lines}" || true ;;\n'
         "esac\n",
@@ -546,6 +559,151 @@ def test_cli_status_prints_every_reason_degraded_gives(installed: Installed) -> 
     )
     assert "Qdrant was restarted after a failure at 2026-10-23T07:12:23Z" in out
     assert "the last build failed" in out
+
+
+#: What the maintenance job writes into a build killed by a signal (`maintain._Job`).
+_INTERRUPTED = (
+    "the build was interrupted during downloading (killed or crashed); the next run resumes it"
+)
+
+
+def test_cli_status_build_state_failed_with_a_successful_unit_is_a_failed_run(
+    installed: Installed,
+) -> None:
+    # The 2026-11-02 shape: systemd's Result reset to success after a reboot, the state says why.
+    health = _health_body(build={"phase": "failed", "error": _INTERRUPTED})
+    out = _status(installed, health, build_result="success")
+    assert "last run FAILED (build state: " + _INTERRUPTED + ")" in out
+    assert "idle, last run ok" not in out
+
+
+def test_cli_status_build_state_failed_and_a_failed_unit_shows_both_reasons(
+    installed: Installed,
+) -> None:
+    health = _health_body(build={"phase": "failed", "error": "index: OSError"})
+    out = _status(installed, health, build_result="exit-code")
+    assert "last run FAILED (exit-code; build state: index: OSError)" in out
+
+
+def test_cli_status_build_state_failed_without_an_error_text_still_says_failed(
+    installed: Installed,
+) -> None:
+    out = _status(installed, _health_body(build={"phase": "failed", "error": ""}))
+    assert "last run FAILED (build state: no reason recorded)" in out
+
+
+def test_cli_status_a_running_build_is_running_even_while_the_state_still_says_failed(
+    installed: Installed,
+) -> None:
+    # A resumed build rewrites the state within moments; the line must not call it failed.
+    health = _health_body(build={"phase": "failed", "error": _INTERRUPTED})
+    out = _status(installed, health, build_result="success", build_active="activating")
+    assert "RUNNING (wiki-mirror logs build)" in out
+    assert "FAILED" not in out
+
+
+_NEEDS_FLOCK = pytest.mark.skipif(shutil.which("flock") is None, reason="status needs flock")
+
+
+def _status_with_lock(
+    installed: Installed, health: dict[str, object], *, lock: str, **kwargs: str
+) -> str:
+    """Run `status` over a data directory whose build lock is `free`, `held` or `missing`.
+
+    `held` takes the real flock on the lock file from this process for the length of the run,
+    which is what `build_lock` does in a running build.
+    """
+    _status_box(installed, health, **kwargs)
+    data_dir = installed.root / "data"
+    lock_file = data_dir / "state" / "build.lock"
+    lock_file.parent.mkdir(parents=True)
+    if lock != "missing":
+        lock_file.write_text("", encoding="utf-8")
+    descriptor = os.open(lock_file, os.O_RDWR) if lock == "held" else None
+    try:
+        if descriptor is not None:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = installed.run("status", env={"DATA_DIR": str(data_dir)})
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+@_NEEDS_FLOCK
+@pytest.mark.parametrize("phase", ["downloading", "parsing", "indexing"])
+def test_cli_status_an_in_progress_state_with_an_idle_unit_and_a_free_lock_is_flagged(
+    installed: Installed, phase: str
+) -> None:
+    out = _status_with_lock(installed, _health_body(build={"phase": phase}), lock="free")
+    assert f"build state says {phase} but nothing holds the build lock (killed?)" in out
+    assert "wiki-mirror logs build" in out
+    assert "idle, last run ok" not in out
+
+
+@_NEEDS_FLOCK
+def test_cli_status_an_in_progress_state_while_the_lock_is_held_says_nothing_extra(
+    installed: Installed,
+) -> None:
+    out = _status_with_lock(installed, _health_body(build={"phase": "parsing"}), lock="held")
+    assert "nothing holds the build lock" not in out
+
+
+@_NEEDS_FLOCK
+def test_cli_status_an_in_progress_state_with_no_lock_file_says_nothing_extra(
+    installed: Installed,
+) -> None:
+    # Testing a lock that does not exist would create it, owned by root, which the build user
+    # could not open.
+    out = _status_with_lock(installed, _health_body(build={"phase": "parsing"}), lock="missing")
+    assert "nothing holds the build lock" not in out
+    assert not (installed.root / "data" / "state" / "build.lock").exists()
+
+
+@_NEEDS_FLOCK
+def test_cli_status_an_in_progress_state_with_an_active_unit_is_running_as_before(
+    installed: Installed,
+) -> None:
+    out = _status_with_lock(
+        installed, _health_body(build={"phase": "parsing"}), lock="free", build_active="active"
+    )
+    assert "RUNNING (wiki-mirror logs build)" in out
+    assert "nothing holds the build lock" not in out
+
+
+def test_cli_status_build_state_idle_and_a_successful_unit_is_ok(installed: Installed) -> None:
+    out = _status(installed, _health_body(build={"phase": "idle"}), build_result="success")
+    assert "idle, last run ok" in out
+    assert "FAILED" not in out
+
+
+def test_cli_status_a_failed_unit_with_an_idle_build_state_is_still_failed(
+    installed: Installed,
+) -> None:
+    out = _status(installed, _health_body(build={"phase": "idle"}), build_result="exit-code")
+    assert "last run FAILED (exit-code)" in out
+    assert "build state" not in out
+
+
+def test_cli_status_with_no_api_answer_the_build_line_is_systemds_alone(
+    installed: Installed,
+) -> None:
+    _status_box(installed, {}, build_result="exit-code")
+    _executable(installed.root / "stubs" / "curl", "#!/bin/sh\nexit 7\n")
+    result = installed.run("status")
+    assert "last run FAILED (exit-code) - wiki-mirror logs build" in result.stdout
+    assert "build state" not in result.stdout
+    assert "the API did not answer" in result.stdout
+
+
+def test_cli_status_with_no_api_answer_and_a_successful_unit_the_build_line_is_ok(
+    installed: Installed,
+) -> None:
+    _status_box(installed, {}, build_result="success")
+    _executable(installed.root / "stubs" / "curl", "#!/bin/sh\nexit 7\n")
+    result = installed.run("status")
+    assert "idle, last run ok" in result.stdout
 
 
 def test_cli_status_warns_when_the_maintain_timer_is_not_enabled(installed: Installed) -> None:

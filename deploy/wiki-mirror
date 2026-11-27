@@ -43,6 +43,8 @@ CONF_DIR="${CONF_DIR:-/etc/wiki-mirror}"
 MIRROR_ENV="$CONF_DIR/mirror.env"
 VENV="$APP_DIR/.venv"
 API_URL="${WIKI_MIRROR_API_URL:-http://127.0.0.1:8300}"
+# The service's local data directory, where the build lock lives; update.sh names it the same way.
+DATA_DIR="${DATA_DIR:-/var/lib/wiki-mirror}"
 # The installed ruleset, as update.sh and install.sh name it; `status` compares it with the checkout's.
 NFT_INSTALLED="${NFT_INSTALLED:-/etc/nftables.d/wiki-mirror.nft}"
 
@@ -136,6 +138,17 @@ firewall_drift_note() {
     rm -f "$rendered"
 }
 
+# Succeeds only when the build lock exists and nobody holds it. The lock is the file `build_lock`
+# (build.py) and update.sh take, a non-blocking flock; it is tested and let go at once, in a
+# subshell. It is never created here: a file made by root (0644) is one the build user could not
+# open, and flock(1) would create a missing one. A held lock, a missing file or one that cannot
+# be opened all fail, and the caller then says nothing extra.
+build_lock_is_free() {
+    local lock="$DATA_DIR/state/build.lock"
+    [[ -e "$lock" ]] || return 1
+    ( flock -n 9 ) 2>/dev/null 9<"$lock"
+}
+
 cmd_status() {
     require_root status
     local health="" state
@@ -151,23 +164,63 @@ cmd_status() {
     done
     # The build is a oneshot: "inactive" between runs is normal, and what matters is whether
     # the last run worked. After a failure the unit waits out RestartSec in "auto-restart" and
-    # tries again (a few times, then gives up: Result start-limit-hit).
+    # tries again (a few times, then gives up: Result start-limit-hit). systemd's Result alone is
+    # not enough: it resets on a reboot, and a build killed by a signal says "success" once it
+    # has, which hid a dead build for 25 days (2026-11-02). The build's own state, in the health
+    # reply, says `failed` (the maintenance job writes it for a killed build), so it is read too;
+    # with no answer from the API the line falls back to systemd alone. A state still saying
+    # downloading/parsing/indexing while the unit is idle and nobody holds the build lock is a
+    # build that was killed and not yet marked (no maintenance timer, or an embedding run holds
+    # the lock), so `status` says so itself.
+    local have_health=0 build_failed="" reason="" build_phase="" build_error="" build_stuck=""
+    if health="$(api_call /v1/wiki/health 2>/dev/null)"; then
+        have_health=1
+        # "<phase><TAB><error>", the error on one line and cut short: it is the program's own
+        # short text, but it is shown on a terminal line, so whitespace is collapsed.
+        IFS=$'\t' read -r build_phase build_error < <(printf '%s' "$health" | py -c '
+import json, sys
+
+build = json.load(sys.stdin).get("build") or {}
+error = " ".join(str(build.get("error") or "no reason recorded").split())[:200]
+# "-" for no phase: a tab is IFS whitespace, so an empty first field would be skipped by `read`.
+print("%s\t%s" % ("".join(str(build.get("phase") or "-").split()), error))
+' 2>/dev/null || true) || true
+        if [[ "$build_phase" == failed ]]; then
+            build_failed="$build_error"
+        fi
+    fi
     state="$(systemctl is-active "$BUILD_UNIT" 2>/dev/null || true)"
     local result substate
     result="$(systemctl show "$BUILD_UNIT" -p Result --value 2>/dev/null || true)"
     substate="$(systemctl show "$BUILD_UNIT" -p SubState --value 2>/dev/null || true)"
+    if [[ -n "$result" && "$result" != success ]]; then
+        reason="$result"
+    fi
+    if [[ -n "$build_failed" ]]; then
+        reason="${reason:+$reason; }build state: $build_failed"
+    fi
+    case "$build_phase" in
+        downloading|parsing|indexing)
+            if [[ "$state" != active && "$state" != activating && "$substate" != auto-restart ]] \
+                && build_lock_is_free; then
+                build_stuck="$build_phase"
+            fi
+            ;;
+    esac
     if [[ "$substate" == auto-restart ]]; then
-        bad "$(printf '%-40s last run FAILED (%s); retrying soon - wiki-mirror logs build' "$BUILD_UNIT" "${result:-unknown}")"
+        bad "$(printf '%-40s last run FAILED (%s); retrying soon - wiki-mirror logs build' "$BUILD_UNIT" "${reason:-unknown}")"
     elif [[ "$state" == active || "$state" == activating ]]; then
         warn "$(printf '%-40s RUNNING (wiki-mirror logs build)' "$BUILD_UNIT")"
-    elif [[ -z "$result" || "$result" == success ]]; then
+    elif [[ -n "$build_stuck" ]]; then
+        bad "$(printf '%-40s build state says %s but nothing holds the build lock (killed?) - wiki-mirror logs build' "$BUILD_UNIT" "$build_stuck")"
+    elif [[ -z "$reason" ]]; then
         good "$(printf '%-40s idle, last run ok' "$BUILD_UNIT")"
     else
-        bad "$(printf '%-40s last run FAILED (%s) - wiki-mirror logs build' "$BUILD_UNIT" "$result")"
+        bad "$(printf '%-40s last run FAILED (%s) - wiki-mirror logs build' "$BUILD_UNIT" "$reason")"
     fi
 
     head2 "Mirror"
-    if health="$(api_call /v1/wiki/health 2>/dev/null)"; then
+    if ((have_health)); then
         printf '%s' "$health" | py -c '
 import json, sys
 

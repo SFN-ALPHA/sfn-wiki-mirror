@@ -10,6 +10,8 @@ collection in one atomic call and the collections it no longer needs are deleted
 side (`serving.ServedSnapshot`) follows the alias and a full rebuild swaps in without a moment of
 downtime or a half-built index being served (the build-beside-live, swap-the-alias pattern). The
 article stores and index states of snapshots that fall out of the kept pair are deleted with them.
+Before a build creates its collection it deletes every other keyword collection that is not
+serving, so Qdrant never holds more than the serving index and the one being built.
 
 This module is the *full build*: the rare path (a new chunker, a damaged index) that builds a
 collection beside the live one. From W3 on, the monthly update changes the live collection in
@@ -58,11 +60,26 @@ Non-obvious constraints:
 * **Segments are capped** (`_MAX_SEGMENT_KB`). When Qdrant's optimizer rewrites a segment to
   clear deleted points (every W3 update deletes some) it needs free disk the size of that
   segment; uncapped, 13M points can make one segment a third of the 139 GB disk.
+* **A build makes room before it creates its collection.** Qdrant holds every loaded keyword
+  collection's sparse index in anonymous memory, and the monthly build of 2026-11-02 was
+  OOM-killed with the serving collection, the semantic one and the new one loaded. So on the
+  create path `_begin` calls `_delete_unserved_collections`: every `wikipedia_lexical_<born>`
+  that is neither the alias's target nor the collection being built (the debris of failed
+  builds, and the rollback copy the last swap kept) is deleted first, which caps a build's peak
+  at two keyword indexes plus the semantic one. The price is that the rollback copy exists only
+  between builds; during one, the way back is the serving collection itself, which a build never
+  touches (docs/DECISIONS.md D11). It deletes only when the alias target is one the API can
+  serve, by the test `serving` applies: a usable index state, and a complete article store of
+  its applied snapshot. When the API cannot follow the alias it keeps serving the previous
+  collection by its concrete name, and the alias target says nothing about which that is; so
+  with the alias missing, or its target not servable, nothing is deleted (a warning says why),
+  and the build goes on as before. A resume of a half-built collection deletes nothing either.
 * **Local files follow the collections.** After a swap, the article stores and index states of
   snapshots older than the new one are deleted unless their collection is kept (the new one and
-  the one it replaced, the way back; see `_swap_alias`): a kept collection keeps the store of its
-  `applied_snapshot`. Newer files are never touched: they are the resumable work of a build in
-  progress.
+  the one it replaced, the way back until the next build starts; see `_swap_alias`): a kept
+  collection keeps the store of its `applied_snapshot`. A collection deleted early leaves its
+  store and index state for this same pruning. Newer files are never touched: they are the
+  resumable work of a build in progress.
 * **A new store or collection needs free disk** (`min_free_disk_gb`), checked before it is
   created.
 * **The build state is written through `build.write_build_state`**; tests inject their own
@@ -107,6 +124,7 @@ from wiki_mirror.records import (
     SnapshotMeta,
     passage_point_id,
 )
+from wiki_mirror.store import StoreError
 from wiki_mirror.text.sanitize import Chunk, chunk_text
 from wiki_mirror.text.sparse import SparseEncoder
 
@@ -369,9 +387,15 @@ def run_index(
     the collection's `applied_snapshot` in that state, then points the alias `wikipedia_lexical`
     at it and deletes the `wikipedia_lexical_*` collections that are neither the new one nor
     the one the alias pointed at before (the way back; when the alias already pointed at the new
-    collection, the newest other one is kept instead). The article stores and index states of
-    older snapshots whose collection was deleted go with them. The build state moves to
-    `indexing`, then `serving` (`failed`, with the exception's class name, if this raises).
+    collection, the newest other one is kept instead). When it creates the collection rather
+    than resuming it, it first deletes every other `wikipedia_lexical_*` collection that is not
+    the alias's target, the previous way back included, to keep Qdrant's memory to two keyword
+    indexes at most (`_delete_unserved_collections`); it does so only when the API can serve the
+    alias's target, and deletes nothing when the alias is missing or its target is not servable.
+    A resume deletes nothing. The article
+    stores and index states of older snapshots whose collection was deleted go with them. The
+    build state moves to `indexing`, then `serving` (`failed`, with the exception's class name,
+    if this raises).
 
     Args:
         config: Service settings (`data_dir`, `lexical_dimensions`, `parse_workers`).
@@ -464,10 +488,17 @@ def _begin(
     collection without a usable state is the debris of a crash before the first checkpoint
     and is rebuilt - unless it is the one serving, which is never touched.
 
+    Only the create path deletes anything besides `name` itself: before the disk check it clears
+    the keyword collections that are not serving (`_delete_unserved_collections`), so the space
+    they held counts towards the floor, and only when the API can serve the alias's target.
+    Resuming leaves every other collection alone.
+
     Raises:
         IndexBuildError: The collection is the one serving and there is no usable index state to
             resume.
         BuildError: A collection must be created and the disk is below `min_free_disk_gb`.
+        Exception: Whatever Qdrant raises while the other collections are listed or deleted;
+            the build stops there and running it again repeats the cleanup.
     """
     state = _read_index_state(state_path, snapshot)
     if state is not None and state.chunker != chunker_fingerprint():
@@ -491,9 +522,122 @@ def _begin(
             )
             raise IndexBuildError(msg)
         client.delete_collection(name)
+    _delete_unserved_collections(config, client, name)
     ensure_free_space(config.data_dir, config.min_free_disk_gb, f"the collection {name}")
     _create_collection(client, name)
     return _IndexState(snapshot.tag, -1, 0, 0, 0, complete=False, chunker=chunker_fingerprint())
+
+
+def _delete_unserved_collections(config: MirrorConfig, client: QdrantClient, name: str) -> None:
+    """Delete the keyword collections of ours that are neither serving nor `name`, to make room.
+
+    Qdrant keeps a loaded keyword collection's sparse index in anonymous memory, about 4.7 GB for
+    31M points. The monthly build of 2026-11-02 was OOM-killed with the serving collection, the
+    semantic one and the new one loaded, and left the half-built collection behind; the swap that
+    would have removed it never came. Clearing everything that is not serving before the new
+    collection exists caps a build's peak at two keyword indexes plus the semantic one, at the
+    price of the rollback copy the last swap kept (docs/DECISIONS.md D11).
+
+    Fails closed. It deletes only names this module creates (`wikipedia_lexical_<8 digits>`), so
+    the semantic collections and anything made by hand survive, and never the alias's target. It
+    deletes nothing, and the build goes on as it did before with a warning, in two cases where
+    a deletion would be a guess about which collection is live:
+
+    * the alias points nowhere (event `cleanup_skipped_no_alias`), so nothing marks the live index;
+    * the alias target is not one the API can serve (event `cleanup_skipped_alias_not_servable`;
+      see `_unservable_reason`). `serving` then keeps answering from the previous collection by
+      its concrete name, which the alias no longer tells, so deleting "everything but the alias
+      target" could delete the collection that is answering every search. A target this module
+      did not create (a hand-made collection under the alias) is not servable by this test either.
+
+    A Qdrant error is not caught: the build fails with it, and a second run repeats the cleanup.
+
+    Args:
+        config: Service settings (`data_dir`, `snapshot_identifier`), to tell whether the alias
+            target can be served.
+        client: A Qdrant client for the loopback server.
+        name: The collection about to be created. Never deleted here (the caller has already
+            dealt with a collection of that name).
+
+    Raises:
+        Exception: Whatever Qdrant raises while the collections are listed or deleted.
+    """
+    others = sorted(
+        entry.name
+        for entry in client.get_collections().collections
+        if _born(entry.name) is not None and entry.name != name
+    )
+    if not others:
+        return
+    serving = aliased_collection(client)
+    if serving is None:
+        logger.warning(
+            "index %s: the alias %s points at no collection, so %d other keyword collections "
+            "cannot be told from the serving one; deleting none",
+            name,
+            ALIAS,
+            len(others),
+            extra={"component": "index", "event": "cleanup_skipped_no_alias"},
+        )
+        return
+    unserved = [collection for collection in others if collection != serving]
+    if not unserved:
+        return
+    problem = _unservable_reason(config, serving)
+    if problem is not None:
+        logger.warning(
+            "index %s: the alias %s points at %s, which the API cannot serve (%s), so it may be "
+            "answering from another collection; deleting none of the %d others",
+            name,
+            ALIAS,
+            serving,
+            problem,
+            len(unserved),
+            extra={"component": "index", "event": "cleanup_skipped_alias_not_servable"},
+        )
+        return
+    for collection in unserved:
+        logger.info(
+            "index %s: deleting %s, which is not serving, to make room for the build",
+            name,
+            collection,
+            extra={"component": "index", "event": "unserved_collection_deleted"},
+        )
+        client.delete_collection(collection)
+
+
+def _unservable_reason(config: MirrorConfig, collection: str) -> str | None:
+    """Why `serving` could not serve `collection` as the alias's target, or None if it could.
+
+    The test `serving.ServedSnapshot` applies when it follows the alias: the collection has a
+    usable index state (`applied_snapshot` is known), and a complete article store recording that
+    snapshot opens (`serving.open_store_for_snapshot`, reused rather than rebuilt, so the two
+    cannot drift apart: a store is found by what it records, not by its file name). The store is
+    opened and closed again; it is read-only and costs a connection and three small queries.
+
+    Args:
+        config: Service settings (`data_dir`, `snapshot_identifier`).
+        collection: The collection the alias points at. A name this module did not create has no
+            index state and so is never servable.
+
+    Returns:
+        A short reason (no path, no library message), or None when the collection is servable.
+    """
+    applied = applied_snapshot(config.data_dir, collection)
+    if applied is None:
+        return "it has no usable index state"
+    # Imported here, not at the top, because `serving` imports this module (as `embed` does for
+    # the same function): a top-level import in both directions cannot be resolved.
+    from wiki_mirror.serving import open_store_for_snapshot
+
+    try:
+        store = open_store_for_snapshot(config, applied)
+    except StoreError:
+        # Expected, not a failure of the build: the store is missing, unfinished or unreadable,
+        # which is exactly the state in which the API serves another collection.
+        return f"no complete article store of snapshot {applied} opens"
+    store.close()
+    return None
 
 
 def _create_collection(client: QdrantClient, name: str) -> None:

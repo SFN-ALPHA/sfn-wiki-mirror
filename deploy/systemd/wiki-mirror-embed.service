@@ -31,6 +31,11 @@
 # Low priority on purpose: Nice and idle I/O, and a 2 G memory cap (a few windows of vectors as
 # Python floats are tens of MB; the rest is headroom).
 #
+# **Qdrant is Wants=, never Requires=**, as for the build (the 2026-11-02 incident): with Requires=
+# every Qdrant restart stops this unit and starts it again at once, bypassing RestartSec, so a
+# run of Qdrant out-of-memory kills spends the start limit in minutes. With Wants= a Qdrant crash
+# only fails this run's upserts, and Restart=on-failure resumes it after RestartSec.
+#
 # `-I` (isolated mode) for the same reason as the API unit.
 #
 # Install: install.sh copies it (and does not enable it). See docs/DESIGN.md section 12 and
@@ -41,7 +46,7 @@ Description=Wikipedia mirror semantic index (embed every passage)
 Documentation=file:///opt/wiki-mirror/docs/OPERATIONS.md
 After=network-online.target wiki-mirror-qdrant.service
 Wants=network-online.target
-Requires=wiki-mirror-qdrant.service
+Wants=wiki-mirror-qdrant.service
 # Six starts (the first and five retries) inside a day, then the unit stays failed
 # (Result=start-limit-hit) until `wiki-mirror embed-now`, which resets it.
 StartLimitIntervalSec=1d

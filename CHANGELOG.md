@@ -114,6 +114,18 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Fixed
 
+- **A monthly build survives a Qdrant crash, and a failed one is reported** (the 2026-11-02 build was lost and went
+  unseen for 25 days; [docs/OPERATIONS.md](docs/OPERATIONS.md#the-monthly-build)). The build and embed units have
+  `Wants=` on Qdrant instead of `Requires=`, so a Qdrant restart no longer restarts the build at once and spends its
+  start limit. The maintenance job marks a build killed by a signal as `failed`, so health says "the last build
+  failed"; a stage records its own failure before it releases the build lock. `wiki-mirror status` reads the
+  build's own state as well as systemd's, which forgets a failure on reboot, and flags an in-progress state that no
+  process holds the build lock for.
+- **A build makes room before it starts** ([D11](docs/DECISIONS.md#d11)): it deletes the keyword collections that
+  are not serving (a failed build's leftovers, and the previous rollback copy) before it creates its own, so Qdrant
+  holds at most two keyword indexes. Nothing is deleted when the alias is missing or the collection it names cannot
+  be served.
+
 - A semantic collection left paused (`grey`) when Qdrant restarted after an out-of-memory kill is resumed by the
   maintenance job within 15 minutes; before, it stayed paused and nothing showed it.
 - `wiki-mirror status` no longer prints a comment fragment as a firewall counter (`in_invalid "Inbound packets`).

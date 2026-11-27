@@ -58,10 +58,27 @@ Non-obvious constraints:
   the room. Otherwise a change is skipped, and the record's problems say what it waits for.
 * **The code is the truth for the semantic settings.** A value changed by hand on the box is put
   back on the next run. To change the layout, change the constants in `embed`.
-* **The build lock is probed, never held.** An embed run or a monthly build that started while this
-  job held the lock would exit 1 and wait an hour for systemd's retry; the probe's window is
-  microseconds. What the probe guards is a settings change landing while a run is loading or
-  rebuilding; the collection it changes is a complete one, which neither stage rewrites.
+* **The build lock is probed, never held, except to mark a killed build.** An embed run or a
+  monthly build that started while this job held the lock would exit 1 and wait an hour for
+  systemd's retry; the probe's window is microseconds. What the probe guards is a settings change
+  landing while a run is loading or rebuilding; the collection it changes is a complete one,
+  which neither stage rewrites. The one place the job holds the lock longer is the next item,
+  and only while a build's state is stuck in progress, which is rare and lasts one read and one
+  write.
+* **A build that was killed is marked `failed`.** A build that dies from a signal (the kernel's
+  out-of-memory killer, `systemctl kill`, a power cut) never runs its own failure handler, so
+  `state/build.json` keeps saying `downloading`, `parsing` or `indexing` for ever, and
+  `wiki-mirror status` and `/v1/wiki/health` show a build in progress that is not running. On
+  2026-11-02 that hid a dead build for 25 days. When the state is in one of those three phases
+  the job tries the build lock without waiting: held means a build (or an embedding run) is
+  running and nothing is done; free means nobody is building, so the run was killed, and the job
+  rewrites the state with `phase: failed` and a fixed reason, keeping the counts and the snapshot
+  date, while still holding the lock so a build cannot start between the check and the write.
+  The next start resumes from the checkpoints exactly as after any other failure. `serving` is
+  not in progress: the index stage writes it last, when the alias has moved, and a finished
+  build leaves it there. The embedding run never writes the build state (`__main__`), so a
+  killed one has nothing to mark. The marking is a problem in the run's record and a log line
+  (`build_interrupted`), not an action: actions are per collection.
 * **Nothing Qdrant or systemd does stops the record.** Qdrant not answering, `systemctl` missing
   or slow, an unreadable cgroup file: each becomes `None` fields and a problem sentence, and the
   record is still written. The command exits 1 only when the record cannot be written or the
@@ -100,6 +117,8 @@ from wiki_mirror.build import (
     BuildLockedError,
     build_lock,
     ensure_free_space,
+    read_build_state,
+    write_build_state,
 )
 from wiki_mirror.config import MirrorConfig
 from wiki_mirror.maintenance_record import (
@@ -209,6 +228,11 @@ _RESUMES_AFTER_RESTARTS: Final = 1
 #: The user the operator runs a hand resume as: the build user (`SYNC_USER` in
 #: `deploy/install.sh`), which the job itself runs as.
 _SYNC_USER: Final = "wikimirror-sync"
+
+#: The build phases in which a build is running and has not finished: the same three as
+#: `api._BUILDING_PHASES` (private there, so stated again here). `serving` is not one: it is the
+#: index stage's last write, after the alias moved, and stays in the file once a build is done.
+_BUILD_IN_PROGRESS: Final = frozenset({"downloading", "parsing", "indexing"})
 
 #: The current time as a timezone-aware datetime; tests inject a frozen one.
 Clock = Callable[[], datetime]
@@ -477,12 +501,13 @@ def run_maintenance(
 ) -> MaintenanceRecord:
     """Do one maintenance run and write its record.
 
-    In order: read the previous record; read Qdrant's unit; ask Qdrant about every mirror
-    collection (if it does not answer, record that and stop); resume the `grey` ones unless the
-    crash-loop guard holds them (module docstring); reconcile the semantic collection's settings;
-    write the record. Nothing in the previous record decides what is sent: the guard reads
-    systemd's restart count afresh, so a missing, damaged or foreign record changes nothing but
-    the carried `last_action` and crash time.
+    In order: read the previous record; read Qdrant's unit; mark a build that was killed as
+    failed (`_Job.mark_interrupted_build`, which does not need Qdrant); ask Qdrant about every
+    mirror collection (if it does not answer, record that and stop); resume the `grey` ones
+    unless the crash-loop guard holds them (module docstring); reconcile the semantic
+    collection's settings; write the record. Nothing in the previous record decides what is
+    sent: the guard reads systemd's restart count afresh, so a missing, damaged or foreign record
+    changes nothing but the carried `last_action` and crash time.
 
     Args:
         config: Service settings (`data_dir`, `min_free_disk_gb`).
@@ -506,6 +531,7 @@ def run_maintenance(
     unit = replace(reading.report, last_crash_at=_last_crash_at(reading.report, previous))
     job = _Job(config, client, clock, unit, previous)
     job.problems.extend(reading.problems)
+    job.mark_interrupted_build()
     job.heal()
     last_action = job.actions[-1] if job.actions else (previous.last_action if previous else None)
     record = MaintenanceRecord(
@@ -612,6 +638,67 @@ class _Job:
         self.reports: list[CollectionReport] = []
         self.actions: list[MaintenanceAction] = []
         self.problems: list[str] = []
+
+    def mark_interrupted_build(self) -> None:
+        """Write `phase: failed` into a build state that says in progress when no build runs.
+
+        The normal case (any other phase) reads one small file and takes no lock. When the phase
+        is in progress the build lock is tried without waiting: held means a build or an
+        embedding run is really going, and nothing is done. Free means the build was killed (a
+        signal skips its own failure handler), and the state is read again and rewritten with the
+        lock still held. Holding it is what makes the write safe: a build that started in between
+        would have its first progress overwritten. The cost is that such a build finds the lock
+        taken for one read and one write, loses the race, exits 1 and is retried by systemd an
+        hour later, which is negligible beside the month-long wrong state this repairs, and the
+        window only exists while a state is stuck. The counts and the snapshot date are kept, so
+        the resume and `status` still know where the build was.
+
+        Nothing here raises: a lock or state file the job cannot use is a problem in the record.
+        """
+        data_dir = self._config.data_dir
+        if read_build_state(data_dir).phase not in _BUILD_IN_PROGRESS:
+            return
+        try:
+            with build_lock(data_dir):
+                # Read again under the lock: the state may have moved on since the cheap look.
+                state = read_build_state(data_dir)
+                if state.phase not in _BUILD_IN_PROGRESS:
+                    return
+                interrupted = state.phase
+                write_build_state(
+                    data_dir,
+                    replace(
+                        state,
+                        phase="failed",
+                        error=(
+                            f"the build was interrupted during {interrupted} (killed or "
+                            "crashed); the next run resumes it"
+                        ),
+                    ),
+                    utc_now=lambda: self._clock().astimezone(UTC),
+                )
+        except BuildLockedError:
+            # Something holds the lock. A build: the state is live, and nothing is wrong. An
+            # embedding run (days) or update.sh: the state may be stuck from an earlier killed
+            # build, which cannot be told apart from a live one while the lock is taken; it
+            # is marked by the first run after the lock is free. Silence is safe either way.
+            return
+        except OSError as exc:
+            self.problems.append(
+                f"a build state left in progress could not be checked or marked failed "
+                f"({type(exc).__name__})"
+            )
+            return
+        self.problems.append(
+            f"the build was interrupted during {interrupted} and is now marked failed; "
+            "the next run resumes it"
+        )
+        logger.warning(
+            "maintain: the build was interrupted during %s (no process holds the build lock); "
+            "its state is now failed",
+            interrupted,
+            extra={"component": "maintain", "event": "build_interrupted"},
+        )
 
     def heal(self) -> None:
         """Survey the mirror's collections, then resume and reconcile them.

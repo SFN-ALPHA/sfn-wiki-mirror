@@ -27,6 +27,14 @@
 # night. The failure is also on /v1/wiki/health: the build records `failed` and why. Exit 2 (a
 # configuration error) is never retried; `wiki-mirror build-now` clears a spent limit and starts again.
 #
+# **Qdrant is Wants=, never Requires=.** With Requires=, every Qdrant stop or restart stops this
+# unit with it (SIGTERM) and starts it again at once, and that start bypasses RestartSec: on
+# 2026-11-02 six Qdrant out-of-memory kills in nine minutes spent the whole StartLimitBurst, systemd
+# gave up, and a 17-hour build died without ever writing `failed`. With Wants= (and After=) a
+# Qdrant crash only makes the build's upserts fail; index.py retries them, then the build exits 1
+# and Restart=on-failure resumes it from its checkpoints an hour later: one start per crash
+# episode, not one per Qdrant restart.
+#
 # `-I` (isolated mode) for the same reason as the API unit, and it reaches the workers: the
 # parse and index stages spawn worker processes, and multiprocessing starts each one with the
 # parent's interpreter flags (so `-I` again) and replaces its sys.path with the parent's (so no
@@ -44,7 +52,7 @@ Description=Wikipedia mirror build (download, parse, index the Wikipedia snapsho
 Documentation=file:///opt/wiki-mirror/docs/OPERATIONS.md
 After=network-online.target wiki-mirror-qdrant.service
 Wants=network-online.target
-Requires=wiki-mirror-qdrant.service
+Wants=wiki-mirror-qdrant.service
 AssertPathIsMountPoint=/mnt/wikipedia
 # The retry budget: six starts (the first and five retries) inside a day, then the unit stays
 # failed (Result=start-limit-hit) until `wiki-mirror build-now`, which resets it. With RestartSec=1h
