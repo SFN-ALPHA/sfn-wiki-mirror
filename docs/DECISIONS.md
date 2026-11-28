@@ -340,9 +340,9 @@ on purpose: the operator has looked. The 90% is a judgment, the line health alre
   API 1.5G, build 5G, maintenance job 256M (the embedding run, 2G, never runs beside a build: they share the build
   lock) and about 1.25 GB for the system, so even if everything peaks at once the container does not run out. A box
   with less RAM lowers the cap by the difference; the cost is cache, so semantic search is slower. Qdrant's pinned
-  memory during a monthly build, when two keyword indexes exist side by side, is an estimate of 12 GB and the one
-  figure **still to be measured**. A box that set a cap at runtime keeps it until reboot; the unit's 24G applies after
-  the next `install.sh` run or reboot.
+  memory during a monthly build, when two keyword indexes exist side by side, was then an estimate of 12 GB; it
+  measured 13.7 GB on 2026-11-27 ([D11](#d11)). A box that set a cap at runtime keeps it until reboot; the unit's
+  24G applies after the next `install.sh` run or reboot.
 * **Alerting stays pull-only.** Nothing pushes. A stopped job, a recent crash or a Qdrant near its cap shows as
   `degraded` in `/v1/wiki/health` and as red lines in `wiki-mirror status`.
 * **Accepted:** the job's resume depends on a Qdrant behaviour that a newer version may fix, which makes the resume a
@@ -596,9 +596,10 @@ that debris loaded as well. And every successful swap kept the replaced collecti
 after a success would have started with the serving collection, the rollback copy, the new one and the semantic one
 loaded. **Capped:** with the cleanup a build's peak is the serving keyword index, the new one and the semantic index,
 whatever failed or succeeded before it. With the serving index, the semantic index and 75% of the new one loaded,
-Qdrant's anonymous memory measured 12.2 GB; the whole of the new index brings that to about 14 GB (an estimate, not a
-measurement). That fits the box as it is now, a 32 GB container on a host it shares with other containers; it did not fit the 16 GB
-container, and the cleanup does not make a build smaller than that, it keeps it from growing.
+Qdrant's anonymous memory measured 12.2 GB; with the whole of the new index loaded, at the end of the November build
+(2026-11-27), it measured 13.7 GB, and the cgroup's peak with page cache included was 16.8 GB, with no OOM kill.
+That fits the box as it is now, a 32 GB container on a host it shares with other containers; it did not fit the
+16 GB container, and the cleanup does not make a build smaller than that, it keeps it from growing.
 
 **Alternatives considered.**
 

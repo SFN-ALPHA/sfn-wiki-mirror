@@ -11,7 +11,7 @@
 | W1.5 | Store schema 2, `text_hash`, collections not named after a snapshot, segment cap | Done 2026-10-17 |
 | First keyword build | 7,245,149 articles, 41,590,915 passages (snapshot 2026-10-01) | Done 2026-10-18; moved to NVMe the same day |
 | Nightly self-update | `update.sh` with deferral, format guard, rollback ([D4](DECISIONS.md#d4)) | Built 2026-10-17; opt-in for an installation (`--auto-update`), on for the maintainer's |
-| Monthly build | The timer's full build beside the live collection, then the alias swap | **The first unattended run (2026-11-02) failed** on Qdrant out-of-memory kills and went unseen for 25 days ([OPERATIONS.md](OPERATIONS.md#the-monthly-build)); fixed 2026-11-27 ([D11](DECISIONS.md#d11), `Wants=` on Qdrant, killed builds marked `failed`) and the November build resumed by hand on a 32 GB container. The 2026-12-02 run is the first test of the fix |
+| Monthly build | The timer's full build beside the live collection, then the alias swap | **The first unattended run (2026-11-02) failed** on Qdrant out-of-memory kills and went unseen for 25 days ([OPERATIONS.md](OPERATIONS.md#the-monthly-build)); fixed 2026-11-27 ([D11](DECISIONS.md#d11), `Wants=` on Qdrant, killed builds marked `failed`) and the November build resumed by hand on a 32 GB container; it finished and swapped in on 2026-11-27 (7,256,393 articles, 41,709,533 passages, no OOM kill). The 2026-12-02 run is the first test of the fix |
 | **Alerts** | A push when a build or update fails, is held or deferred, or health turns `degraded` | **Next.** Moved up from "later" by the November failure |
 | **Annotations** | What the parser drops today, kept beside the text: links, images, references, infobox fields, tables, math, quality signals and more; article reads return them | **Planned 2026-10-19**, [below](#article-annotations-and-the-reader); missed the 2026-11-02 build, target the 2027-01-02 build (or a hand-started rebuild) |
 | **Reader** | A thin web page on the LAN: search, results, article text with clickable links | **Planned 2026-10-19**, [below](#article-annotations-and-the-reader) |
@@ -247,9 +247,9 @@ with hybrid on.
    22.7 GB at rest. The graph and the binary copy now live on disk, and after the rebuild Qdrant's pinned memory
    rests at 7.4-7.5 GB (the estimate was 7.0 GB). The cap is 24G, not the 14G first planned, because under cgroup v2
    the page cache of Qdrant's memory-mapped files is charged to its cgroup, so the cap is also its cache budget; 24G
-   is what the API (1.5 GB), a build (5 GB), the maintenance job and the system leave on a 32 GB box. **Still to do:
-   measure Qdrant's pinned memory during a monthly build** (the estimate is 12 GB, with two keyword indexes side by
-   side). Also check `vm.max_map_count` on the Proxmox host (`sysctl -w vm.max_map_count=1048576`).
+   is what the API (1.5 GB), a build (5 GB), the maintenance job and the system leave on a 32 GB box. Qdrant's pinned
+   memory during a monthly build, with two keyword indexes side by side, measured 13.7 GB on 2026-11-27 (the
+   estimate was 12 GB). Also check `vm.max_map_count` on the Proxmox host (`sysctl -w vm.max_map_count=1048576`).
 4. **The indexer.** **Built 2026-10-19** as the `embed` stage ([D7](DECISIONS.md#d7); how to run it, and how it
    resumes and verifies its checkpoint: [OPERATIONS.md](OPERATIONS.md)). Its first full run finished on 2026-10-22.
    The health route's progress, once a gap (the stage logs a line a minute), is covered by the `semantic` block of

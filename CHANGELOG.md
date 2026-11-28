@@ -107,7 +107,7 @@ the keyword index by default; semantic and hybrid search are now available as op
   cgroup v2 the page cache of its memory-mapped files counts against it; a box that set a cap at runtime keeps it until
   reboot, and the unit's value applies after the next `install.sh` run or reboot. Semantic search latency on this
   layout, measured: about 45 ms cached, about half a second the first time, seconds to tens of seconds after a
-  restart. The pinned peak during a monthly build is still an estimate (12 GB).
+  restart. The pinned peak during a monthly build, estimated at 12 GB, measured 13.7 GB on 2026-11-27.
 - The code is the truth for the semantic collection's settings: a setting changed by hand on the box is put back by
   the next maintenance run. To change the layout, change `SEMANTIC_HNSW`, `SEMANTIC_QUANTIZATION`,
   `SEMANTIC_OPTIMIZATION_THREADS` and `SEMANTIC_MAX_SEGMENT_KB` in `embed.py`.
