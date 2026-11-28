@@ -73,6 +73,24 @@ snapshots. On a single disk that is about 550 GB.
 `vm.max_map_count` (a kernel setting, changeable only on the Proxmox host) may need raising before the planned
 semantic index (W2): `sysctl -w vm.max_map_count=1048576` on the host.
 
+**On ZFS, the container's dataset must cache reads** (`primarycache=all`). An LXC reads its files straight
+through the host's ZFS, so with `primarycache=none` (a common pool-wide setting for VM disks, which cache in the
+guest) nothing caches the mirror's reads at all: every 4 KB SQLite page or Qdrant page fetches a whole ZFS record
+(128 KB by default) and throws the rest away. Measured on the maintainer's box 2026-11-28 with the dataset
+inheriting `none`: reading 20,000 articles' signatures cost 1.8 GB of disk reads for 62 MB of rows (28 times), a
+Qdrant scroll of 50,000 points read 2.2 GB (keyword) and 5.7 GB (semantic) from disk, and the container had read
+5.5 TB in 48 hours, more than every other guest together. After `zfs set primarycache=all` on the container's
+dataset alone (live, reversible with `zfs inherit primarycache <dataset>`): the Qdrant scrolls read 76 MB and
+379 MB (15 to 29 times less). Article reads in page-id order improved only 1.5 times, because each one still
+fetches one random 128 KB record. A dataset for the article stores with `recordsize=16K` and `primarycache=all`,
+bind-mounted at `/var/lib/wiki-mirror/articles` (so every unit's sandbox paths still hold), is the fix: the same
+20,000 rows on a copy there read 234-279 MB from disk in 1.7-1.9 s (4 times the logical size, against 19 times
+with the cache alone and 28 without), so a full signature pass of a store takes about 11 minutes instead of 45. A
+`recordsize` applies only to files written after it is set, so move a store by copying it there (a sequential
+copy of 27 GB took 2 minutes, rate-limited to 200 MB/s); each month's build then writes its new store there
+directly. On an unprivileged container the dataset's directory belongs to the host's mapped ids of
+`wikimirror-sync` and `wikimirror` (100000 plus the container's), mode 2750.
+
 ## Install
 
 One-time provisioning, then the installer. Background: [DESIGN.md §11](DESIGN.md#11-w0-what-the-box-and-the-account-turned-out-to-be-2026-10-16).
