@@ -80,9 +80,20 @@ the keyword index by default; semantic and hybrid search are now available as op
   optimizations in flight. A changed layout constant in `embed.py` is a rebuild on every box that runs the code.
 - `wiki-mirror status` shows each reason, a Semantic index section and a Maintenance section, and warns when the
   maintenance timer is off. `wiki-mirror logs maintain` follows the job.
+- **Alerts by pull** ([D12](docs/DECISIONS.md#d12), [docs/OPERATIONS.md](docs/OPERATIONS.md#alerts)): a monitor of
+  your own polls `GET /v1/wiki/health` every 5 minutes with a key of its own and alerts when `status` is not `ok`, or
+  when there is no answer. Health's `status` now also turns `degraded`, with a fixed sentence in `reasons`, when the
+  last code update was `held`, `failed` or `rolled_back`, when code updates have been `deferred` for more than 4 days
+  (`UPDATE_DEFERRED_DAYS`), and when a running build has not stamped its state for 12 hours (`BUILD_STALLED_HOURS`);
+  each is logged once when it starts and once when it clears, and none overrides `building` or `empty`.
+  `deploy/update.sh` records `deferred_since` in `state/update.json`, when the current run of deferrals began (null
+  for any other outcome); a record without it reads as unknown and raises nothing. The mirror makes no new outbound
+  connection and the firewall is unchanged.
 
 ### Changed
 
+- A `held`, `failed` or `rolled_back` update now turns health `degraded` (it was reporting only before); a `held` one
+  stays so until a person accepts it. The `update` object of the health body gains `deferred_since`.
 - The operator command's API calls use `curl --fail-with-body` (curl 7.76 or newer; Debian 12 has 7.88) in place of
   `-f`, so a command can show the service's own error reason (`semantic_unavailable`) instead of curl's bare status
   line. `wiki-mirror status` still exits 1 when the API does not answer.

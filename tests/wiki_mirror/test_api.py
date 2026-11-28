@@ -10,10 +10,13 @@ start, ignored at runtime), the alias moving or its store being unusable, and ev
 The search modes: an unknown mode (422), and `semantic` or `hybrid` with no usable semantic index,
 after the monthly build, with the embedding server failing, timing out or refusing the key (503
 semantic_unavailable, never keyword results, never the key or the query), and health's
-`search_modes` and `searchable_reason`. One test drives the route through every embedding failure
-that logs (busy, rejected, bad_reply, unreachable, breaker_open), with the key and the question in
-the fake server's own error text and every logger at DEBUG, and finds neither in a log line or a
-reply.
+`search_modes` and `searchable_reason`. The causes that turn health `degraded` for a person to act
+on (docs/DECISIONS.md D12): a held, failed or rolled-back code update, a deferral past
+`UPDATE_DEFERRED_DAYS` and a build silent for `BUILD_STALLED_HOURS`, each with its boundary, its
+clearing, its one log line each way, and the reading of a missing or invalid time as unknown. One
+test drives the route through every embedding failure that logs (busy, rejected, bad_reply,
+unreachable, breaker_open), with the key and the question in the fake server's own error text and
+every logger at DEBUG, and finds neither in a log line or a reply.
 
 See docs/DESIGN.md section 6.
 """
@@ -26,7 +29,7 @@ import os
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -55,9 +58,11 @@ from tests.fixtures.wiki_mirror_fakes import (
     write_store,
 )
 from wiki_mirror.api import (
+    BUILD_STALLED_HOURS,
     MAINTENANCE_STALE_MINUTES,
     QDRANT_CRASH_REPORT_HOURS,
     STALE_AFTER_DAYS,
+    UPDATE_DEFERRED_DAYS,
     ServiceHealth,
     build_service,
     create_app,
@@ -925,7 +930,7 @@ def test_health_reports_the_last_update_from_the_updaters_file(
 ) -> None:
     _write_update_record(tmp_path, json.dumps(_UPDATE_RECORD))
     report = _health(tmp_path, frozen_clock, FakeState(phase="serving"))
-    assert report["update"] == _UPDATE_RECORD
+    assert report["update"] == {**_UPDATE_RECORD, "deferred_since": None}
 
 
 def test_health_without_an_update_record_reports_null(
@@ -941,16 +946,6 @@ def test_health_with_a_garbage_update_record_reports_null_and_still_answers(
     _write_update_record(tmp_path, "{not json")
     report = _health(tmp_path, frozen_clock, FakeState(phase="serving"))
     assert report["update"] is None
-    assert report["status"] == "ok"
-
-
-@pytest.mark.parametrize("outcome", ["failed", "rolled_back", "held"])
-def test_health_a_bad_update_outcome_is_reported_but_does_not_change_the_status(
-    tmp_path: Path, frozen_clock: FrozenClock, outcome: str
-) -> None:
-    _write_update_record(tmp_path, json.dumps({**_UPDATE_RECORD, "outcome": outcome}))
-    report = _health(tmp_path, frozen_clock, FakeState(phase="serving"))
-    assert report["update"]["outcome"] == outcome
     assert report["status"] == "ok"
 
 
@@ -2024,6 +2019,328 @@ def test_health_a_stale_maintenance_record_does_not_hide_a_build_in_progress(
     report = health()
     served.close()
     assert (report["status"], report["reasons"]) == ("building", [])
+
+
+# -- the code update and a stalled build on health ---------------------------------------------
+
+#: The health clock of these tests: 35 days after the 2026-10-01 snapshot, so it is fresh.
+_ALERT_NOW = datetime(2026, 11, 5, 12, 0, tzinfo=UTC)
+
+#: update.sh writes `at` and `deferred_since` in local time with an offset; so do the tests.
+_LOCAL_ZONE = timezone(timedelta(hours=-5))
+
+_HELD_REASON = "the last code update is held: a format change needs a person's decision"
+_FAILED_REASON = "the last code update failed"
+_ROLLED_BACK_REASON = "the last code update was rolled back"
+
+_UPDATE_CAUSES = [
+    ("held", "update_held", _HELD_REASON),
+    ("failed", "update_failed", _FAILED_REASON),
+    ("rolled_back", "update_rolled_back", _ROLLED_BACK_REASON),
+]
+
+
+def _local(moment: datetime) -> str:
+    """A time as `date --iso-8601=seconds` writes it."""
+    return moment.astimezone(_LOCAL_ZONE).isoformat(timespec="seconds")
+
+
+def _write_outcome(tmp_path: Path, outcome: str, **fields: object) -> None:
+    """Leave an update record with `outcome`; `fields` override or add (a None drops the field)."""
+    record = {**_UPDATE_RECORD, "outcome": outcome, "detail": "SECRET-DETAIL", **fields}
+    _write_update_record(
+        tmp_path, json.dumps({key: value for key, value in record.items() if value is not None})
+    )
+
+
+def _alert_health(
+    tmp_path: Path,
+    frozen_clock: FrozenClock,
+    state: FakeState | None = None,
+    *,
+    indexed: bool = True,
+) -> tuple[ServiceHealth, ServedSnapshot, FakeStateStore, _Clock]:
+    """A health source at `_ALERT_NOW`, over the 2026-10-01 snapshot or over nothing.
+
+    Returns:
+        The source, the holder (the caller closes it), the build-state store (a test changes
+        `store.state` to move the build on) and the settable clock.
+    """
+    if indexed:
+        served, qdrant, config = served_over(tmp_path, _articles(), clock=frozen_clock.monotonic)
+    else:
+        config = make_config(tmp_path)
+        qdrant = memory_client()
+        served = ServedSnapshot(config, qdrant, clock=frozen_clock.monotonic)
+    store = FakeStateStore(state or FakeState(phase="serving"))
+    clock = _Clock(_ALERT_NOW)
+    health = ServiceHealth(config, served, qdrant, state_reader=store.read, clock=clock)
+    return health, served, store, clock
+
+
+def _alert_report(
+    tmp_path: Path,
+    frozen_clock: FrozenClock,
+    state: FakeState | None = None,
+    *,
+    indexed: bool = True,
+) -> dict[str, Any]:
+    """One health report from `_alert_health`."""
+    health, served, _, _ = _alert_health(tmp_path, frozen_clock, state, indexed=indexed)
+    try:
+        return health()
+    finally:
+        served.close()
+
+
+@pytest.mark.parametrize(("outcome", "key", "reason"), _UPDATE_CAUSES)
+def test_health_a_held_failed_or_rolled_back_update_is_degraded_with_its_fixed_reason(
+    tmp_path: Path, frozen_clock: FrozenClock, outcome: str, key: str, reason: str
+) -> None:
+    del key
+    _write_outcome(tmp_path, outcome)
+    report = _alert_report(tmp_path, frozen_clock)
+    assert report["status"] == "degraded"
+    assert report["reasons"] == [reason]
+    assert report["update"]["outcome"] == outcome
+    assert "SECRET-DETAIL" not in json.dumps(report["reasons"])
+
+
+@pytest.mark.parametrize(("outcome", "key", "reason"), _UPDATE_CAUSES)
+def test_health_a_bad_update_clears_when_the_next_update_succeeds(
+    tmp_path: Path, frozen_clock: FrozenClock, outcome: str, key: str, reason: str
+) -> None:
+    del key, reason
+    health, served, _, _ = _alert_health(tmp_path, frozen_clock)
+    _write_outcome(tmp_path, outcome)
+    before = health()["status"]
+    _write_outcome(tmp_path, "updated")
+    after = health()
+    served.close()
+    assert (before, after["status"], after["reasons"]) == ("degraded", "ok", [])
+
+
+@pytest.mark.parametrize("outcome", ["updated", "current"])
+def test_health_an_update_that_went_through_is_ok(
+    tmp_path: Path, frozen_clock: FrozenClock, outcome: str
+) -> None:
+    _write_outcome(tmp_path, outcome)
+    assert _alert_report(tmp_path, frozen_clock)["status"] == "ok"
+
+
+def test_health_a_deferral_past_the_limit_is_degraded_with_the_days_waited(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    since = _ALERT_NOW - timedelta(days=UPDATE_DEFERRED_DAYS, seconds=1)
+    _write_outcome(tmp_path, "deferred", deferred_since=_local(since))
+    report = _alert_report(tmp_path, frozen_clock)
+    assert report["status"] == "degraded"
+    assert report["reasons"] == [
+        f"code updates have waited {UPDATE_DEFERRED_DAYS} days for a running build or job"
+    ]
+
+
+def test_health_a_deferral_just_under_the_limit_is_ok(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    since = _ALERT_NOW - timedelta(days=UPDATE_DEFERRED_DAYS) + timedelta(seconds=1)
+    _write_outcome(tmp_path, "deferred", deferred_since=_local(since))
+    report = _alert_report(tmp_path, frozen_clock)
+    assert (report["status"], report["reasons"]) == ("ok", [])
+
+
+def test_health_a_deferral_exactly_at_the_limit_is_ok(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    since = _ALERT_NOW - timedelta(days=UPDATE_DEFERRED_DAYS)
+    _write_outcome(tmp_path, "deferred", deferred_since=_local(since))
+    assert _alert_report(tmp_path, frozen_clock)["status"] == "ok"
+
+
+def test_health_a_deferral_names_the_whole_days_it_has_waited(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    since = _ALERT_NOW - timedelta(days=6, hours=23)
+    _write_outcome(tmp_path, "deferred", deferred_since=_local(since))
+    reasons = _alert_report(tmp_path, frozen_clock)["reasons"]
+    assert reasons == ["code updates have waited 6 days for a running build or job"]
+
+
+@pytest.mark.parametrize(
+    "since",
+    [None, "", "yesterday", "2026-10-01T00:00:00", "2026-10-01", 20261001, ["2026-10-01"]],
+    ids=["absent", "empty", "text", "no-offset", "date-only", "number", "list"],
+)
+def test_health_a_deferral_with_no_usable_start_raises_nothing(
+    tmp_path: Path, frozen_clock: FrozenClock, since: object
+) -> None:
+    _write_outcome(tmp_path, "deferred", deferred_since=since)
+    report = _alert_report(tmp_path, frozen_clock)
+    assert (report["status"], report["reasons"]) == ("ok", [])
+    assert report["update"]["outcome"] == "deferred"
+    assert report["update"]["deferred_since"] is None
+
+
+def test_health_an_old_start_of_deferrals_does_not_count_once_the_update_went_through(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    since = _ALERT_NOW - timedelta(days=30)
+    _write_outcome(tmp_path, "updated", deferred_since=_local(since))
+    assert _alert_report(tmp_path, frozen_clock)["status"] == "ok"
+
+
+@pytest.mark.parametrize("phase", ["downloading", "parsing", "indexing"])
+def test_health_a_build_silent_past_the_limit_is_degraded_with_the_hours(
+    tmp_path: Path, frozen_clock: FrozenClock, phase: str
+) -> None:
+    stamp = _stamp(_ALERT_NOW - timedelta(hours=BUILD_STALLED_HOURS, seconds=1))
+    report = _alert_report(tmp_path, frozen_clock, FakeState(phase=phase, updated_at=stamp))
+    assert report["status"] == "degraded"
+    assert report["reasons"] == [
+        f"the build has made no progress for {BUILD_STALLED_HOURS} hours"
+    ]
+
+
+def test_health_a_build_silent_for_longer_names_the_whole_hours(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    stamp = _stamp(_ALERT_NOW - timedelta(hours=30, minutes=59))
+    state = FakeState(phase="indexing", updated_at=stamp)
+    reasons = _alert_report(tmp_path, frozen_clock, state)["reasons"]
+    assert reasons == ["the build has made no progress for 30 hours"]
+
+
+def test_health_a_build_silent_just_under_the_limit_is_ok(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    stamp = _stamp(_ALERT_NOW - timedelta(hours=BUILD_STALLED_HOURS) + timedelta(seconds=1))
+    report = _alert_report(tmp_path, frozen_clock, FakeState(phase="indexing", updated_at=stamp))
+    assert (report["status"], report["reasons"]) == ("ok", [])
+
+
+def test_health_a_build_silent_exactly_at_the_limit_is_ok(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    stamp = _stamp(_ALERT_NOW - timedelta(hours=BUILD_STALLED_HOURS))
+    state = FakeState(phase="parsing", updated_at=stamp)
+    assert _alert_report(tmp_path, frozen_clock, state)["status"] == "ok"
+
+
+@pytest.mark.parametrize("phase", ["idle", "serving"])
+def test_health_a_finished_build_is_never_stalled_however_old_its_stamp(
+    tmp_path: Path, frozen_clock: FrozenClock, phase: str
+) -> None:
+    stamp = _stamp(_ALERT_NOW - timedelta(days=20))
+    report = _alert_report(tmp_path, frozen_clock, FakeState(phase=phase, updated_at=stamp))
+    assert (report["status"], report["reasons"]) == ("ok", [])
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    ["", "garbage", "2026-11-04T00:00:00+00:00", "2026-11-04", "2026-11-04T00:00:00"],
+    ids=["empty", "text", "iso-offset", "date-only", "no-zone"],
+)
+def test_health_a_running_build_with_an_unreadable_stamp_raises_nothing(
+    tmp_path: Path, frozen_clock: FrozenClock, stamp: str
+) -> None:
+    state = FakeState(phase="indexing", updated_at=stamp)
+    report = _alert_report(tmp_path, frozen_clock, state)
+    assert (report["status"], report["reasons"]) == ("ok", [])
+
+
+def test_health_a_stalled_build_adds_to_the_other_reasons(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    _write_outcome(tmp_path, "held")
+    stamp = _stamp(_ALERT_NOW - timedelta(days=2))
+    report = _alert_report(tmp_path, frozen_clock, FakeState(phase="indexing", updated_at=stamp))
+    assert report["status"] == "degraded"
+    assert report["reasons"] == [
+        _HELD_REASON,
+        "the build has made no progress for 48 hours",
+    ]
+
+
+def test_health_a_first_build_that_has_stalled_is_still_building_not_degraded(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    _write_outcome(tmp_path, "failed")
+    stamp = _stamp(_ALERT_NOW - timedelta(days=2))
+    state = FakeState(phase="downloading", updated_at=stamp)
+    report = _alert_report(tmp_path, frozen_clock, state, indexed=False)
+    assert (report["status"], report["reasons"]) == ("building", [])
+
+
+@pytest.mark.parametrize(("outcome", "key", "reason"), _UPDATE_CAUSES)
+def test_health_an_update_cause_is_logged_once_and_again_when_it_clears(
+    tmp_path: Path,
+    frozen_clock: FrozenClock,
+    caplog: pytest.LogCaptureFixture,
+    outcome: str,
+    key: str,
+    reason: str,
+) -> None:
+    health, served, _, _ = _alert_health(tmp_path, frozen_clock)
+    _write_outcome(tmp_path, outcome)
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.api"):
+        statuses = [health()["status"] for _ in range(3)]
+        _write_outcome(tmp_path, "updated")
+        statuses.append(health()["status"])
+        statuses.append(health()["status"])
+    served.close()
+    assert statuses == ["degraded", "degraded", "degraded", "ok", "ok"]
+    assert caplog.text.count(f"health: degraded: {reason}") == 1
+    assert caplog.text.count(f"the {key} cause of degraded has cleared") == 1
+    assert "SECRET-DETAIL" not in caplog.text
+
+
+def test_health_a_long_deferral_is_logged_once_and_again_when_the_update_runs(
+    tmp_path: Path, frozen_clock: FrozenClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    health, served, _, _ = _alert_health(tmp_path, frozen_clock)
+    since = _local(_ALERT_NOW - timedelta(days=5))
+    _write_outcome(tmp_path, "deferred", deferred_since=since)
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.api"):
+        statuses = [health()["status"] for _ in range(3)]
+        _write_outcome(tmp_path, "updated")
+        statuses.append(health()["status"])
+    served.close()
+    assert statuses == ["degraded", "degraded", "degraded", "ok"]
+    assert caplog.text.count("health: degraded: code updates have waited 5 days") == 1
+    assert caplog.text.count("the update_deferred cause of degraded has cleared") == 1
+
+
+def test_health_a_stalled_build_is_logged_once_and_again_when_it_moves_on(
+    tmp_path: Path, frozen_clock: FrozenClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    stale = _stamp(_ALERT_NOW - timedelta(hours=BUILD_STALLED_HOURS + 1))
+    health, served, store, _ = _alert_health(
+        tmp_path, frozen_clock, FakeState(phase="indexing", updated_at=stale)
+    )
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.api"):
+        statuses = [health()["status"] for _ in range(3)]
+        store.state = FakeState(phase="indexing", updated_at=_stamp(_ALERT_NOW))
+        statuses.append(health()["status"])
+    served.close()
+    assert statuses == ["degraded", "degraded", "degraded", "ok"]
+    assert caplog.text.count("health: degraded: the build has made no progress for 13 hours") == 1
+    assert caplog.text.count("the build_stalled cause of degraded has cleared") == 1
+
+
+def test_health_causes_raised_while_building_are_logged_once_and_again_when_they_clear(
+    tmp_path: Path, frozen_clock: FrozenClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    _write_outcome(tmp_path, "held")
+    state = FakeState(phase="downloading", updated_at=_stamp(_ALERT_NOW))
+    health, served, _, _ = _alert_health(tmp_path, frozen_clock, state, indexed=False)
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.api"):
+        statuses = [health()["status"] for _ in range(2)]
+        _write_outcome(tmp_path, "updated")
+        statuses.append(health()["status"])
+    served.close()
+    assert statuses == ["building", "building", "building"]
+    assert caplog.text.count(f"health: degraded: {_HELD_REASON}") == 1
+    assert caplog.text.count("the update_held cause of degraded has cleared") == 1
 
 
 # -- only HTTP is served ---------------------------------------------------------------------

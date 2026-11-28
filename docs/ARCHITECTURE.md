@@ -243,8 +243,11 @@ wire contract is in [API.md](API.md) and [MCP.md](MCP.md).
 * **Health** is computed from the build state, the alias and the open store. `degraded` means a failed last build,
   a snapshot older than 40 days, a differently-chunked index, no usable index state, an unopenable store,
   Qdrant not answering, or one of the three causes the maintenance record adds (a record more than 60 minutes old, a
-  Qdrant restart after a failure within 24 hours, Qdrant above 90% of its memory cap). `reasons` lists them. The
-  report also carries `semantic` (the semantic collection as Qdrant reports it now, with `searchable_reason`),
+  Qdrant restart after a failure within 24 hours, Qdrant above 90% of its memory cap), or one of the five causes
+  the update record and the build state add ([D12](DECISIONS.md#d12): the last code update `held`, `failed` or
+  `rolled_back`, updates deferred for more than 4 days, a running build that has not stamped its state for 12
+  hours). `reasons` lists them, and `status` is the one field a monitor needs ([OPERATIONS.md](OPERATIONS.md#alerts)).
+  The report also carries `semantic` (the semantic collection as Qdrant reports it now, with `searchable_reason`),
   `search_modes` (the modes a search can use now) and `maintenance` (the record); none changes the status by itself.
 
 ## The update path

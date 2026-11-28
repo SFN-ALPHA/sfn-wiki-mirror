@@ -15,9 +15,13 @@ Non-obvious constraints:
   installs, so it cannot depend on the package it is replacing). `tests/deploy` runs the real
   script and `tests/wiki_mirror/test_update_record.py` reads what it writes; the field
   names below are the contract between them.
-* **Reporting only.** The outcome does not change the health status: a held or rolled-back update
-  leaves a working mirror on the previous code, which is `ok`; the operator learns of it from the
-  `update` object, `wiki-mirror status` and the update unit's journal.
+* **`deferred_since` is optional and never an error.** It is when an unbroken run of `deferred`
+  outcomes began (null for any other outcome). A record written before the field existed, or one
+  whose value is not an ISO-8601 time with an offset, reads as `deferred_since: None` ("unknown"),
+  not as a bad record: health must not lose the whole record, or fail, over it.
+* **This module only reads.** What a held, failed, rolled-back or long-deferred update means for
+  the health status is decided in `api.ServiceHealth` (docs/DECISIONS.md D12); the record itself
+  stays plain data, also shown by `wiki-mirror status` and in the update unit's journal.
 
 See docs/DESIGN.md section 12 and docs/OPERATIONS.md (R.9, R.10).
 """
@@ -25,10 +29,17 @@ See docs/DESIGN.md section 12 and docs/OPERATIONS.md (R.9, R.10).
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
 
-__all__ = ["OUTCOMES", "UPDATE_RECORD_NAME", "read_update_record", "update_record_file"]
+__all__ = [
+    "OUTCOMES",
+    "UPDATE_RECORD_NAME",
+    "read_update_record",
+    "record_time",
+    "update_record_file",
+]
 
 #: The file's name under `<data_dir>/state/`.
 UPDATE_RECORD_NAME: Final = "update.json"
@@ -48,6 +59,22 @@ def update_record_file(data_dir: Path) -> Path:
     return data_dir / "state" / UPDATE_RECORD_NAME
 
 
+def record_time(text: object) -> datetime | None:
+    """An updater timestamp (`date --iso-8601=seconds`) as an aware datetime, or None.
+
+    Args:
+        text: The field's value as read from the file; anything that is not an ISO-8601 time
+            with a UTC offset (or `Z`) is None, so a time without an offset is never guessed at.
+    """
+    if not isinstance(text, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
 def read_update_record(data_dir: Path) -> dict[str, Any] | None:
     """The last update run's record, or None when there is none that can be trusted.
 
@@ -56,8 +83,10 @@ def read_update_record(data_dir: Path) -> dict[str, Any] | None:
 
     Returns:
         A dict with `at`, `from`, `to` (None when the run stopped before it learned the target),
-        `outcome` (one of `OUTCOMES`), `detail` and `unattended`; or None when the file is
-        absent, unreadable, not JSON, or any field has the wrong type. Never raises.
+        `outcome` (one of `OUTCOMES`), `detail`, `unattended` and `deferred_since` (when a run of
+        deferrals began; None for any other outcome and for an absent or invalid value, which
+        never invalidates the record); or None when the file is absent, unreadable, not JSON, or
+        any other field has the wrong type. Never raises.
     """
     try:
         raw = json.loads(update_record_file(data_dir).read_text(encoding="utf-8"))
@@ -81,6 +110,7 @@ def read_update_record(data_dir: Path) -> dict[str, Any] | None:
     )
     if not valid:
         return None
+    since = raw.get("deferred_since")
     return {
         "at": at,
         "from": source,
@@ -88,4 +118,7 @@ def read_update_record(data_dir: Path) -> dict[str, Any] | None:
         "outcome": outcome,
         "detail": str(detail)[:_MAX_DETAIL_CHARS],
         "unattended": unattended,
+        # Unknown (None) when absent or not a time: only a long deferral reads it, and it raises
+        # nothing without it.
+        "deferred_since": since if record_time(since) is not None else None,
     }

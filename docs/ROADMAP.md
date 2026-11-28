@@ -12,7 +12,7 @@
 | First keyword build | 7,245,149 articles, 41,590,915 passages (snapshot 2026-10-01) | Done 2026-10-18; moved to NVMe the same day |
 | Nightly self-update | `update.sh` with deferral, format guard, rollback ([D4](DECISIONS.md#d4)) | Built 2026-10-17; opt-in for an installation (`--auto-update`), on for the maintainer's |
 | Monthly build | The timer's full build beside the live collection, then the alias swap | **The first unattended run (2026-11-02) failed** on Qdrant out-of-memory kills and went unseen for 25 days ([OPERATIONS.md](OPERATIONS.md#the-monthly-build)); fixed 2026-11-27 ([D11](DECISIONS.md#d11), `Wants=` on Qdrant, killed builds marked `failed`) and the November build resumed by hand on a 32 GB container; it finished and swapped in on 2026-11-27 (7,256,393 articles, 41,709,533 passages, no OOM kill). The 2026-12-02 run is the first test of the fix |
-| **Alerts** | A push when a build or update fails, is held or deferred, or health turns `degraded` | **Next.** Moved up from "later" by the November failure |
+| **Alerts** | Health's `status` is the one signal: it turns `degraded` on a failed build, a stale snapshot, a held, failed or rolled-back update, a long deferral, a stalled build and the maintenance causes, and an external monitor polls it ([D12](DECISIONS.md#d12), [OPERATIONS.md](OPERATIONS.md#alerts)) | **Built 2026-11-28** (pull, not push). The operator points a monitor at health with `wiki-mirror key add monitor`. Moved up from "later" by the November failure |
 | **Annotations** | What the parser drops today, kept beside the text: links, images, references, infobox fields, tables, math, quality signals and more; article reads return them | **Planned 2026-10-19**, [below](#article-annotations-and-the-reader); missed the 2026-11-02 build, target the 2027-01-02 build (or a hand-started rebuild) |
 | **Reader** | A thin web page on the LAN: search, results, article text with clickable links | **Planned 2026-10-19**, [below](#article-annotations-and-the-reader) |
 | **W2** | Semantic index, hybrid search, query-focused snippet | **In progress.** Cut decided 2026-10-19 ([D5](DECISIONS.md#d5)); the embedding run is built ([D7](DECISIONS.md#d7)); the first full run started 2026-10-20 and finished 2026-10-22; the index moved to disk and a maintenance job was added on 2026-10-23 ([D8](DECISIONS.md#d8)), with the memory (7.4-7.5 GB pinned) and semantic latency measured and the cap set to 24G; `semantic` and `hybrid` search modes were built on 2026-10-23, opt-in, with the default still `lexical` ([D10](DECISIONS.md#d10)); the [semantic catch-up](#the-semantic-catch-up) (not built; until it exists those modes answer 503 once a new month is served, which is the case from the November swap on), the fusion-weight check, making hybrid the default and the focused snippet remain |
@@ -26,7 +26,7 @@ only the text that changed.
 
 **The order, and why (revised 2026-11-27).** Neither annotations nor the catch-up was built before the November
 build, which then failed. The order now: (1) the monthly build made safe and its failures visible (done
-2026-11-27); (2) alerts, so a failure is seen in hours, not weeks; (3) the semantic catch-up, because from the
+2026-11-27); (2) alerts, so a failure is seen in hours, not weeks (done 2026-11-28, [D12](DECISIONS.md#d12)); (3) the semantic catch-up, because from the
 November swap on `semantic` and `hybrid` answer 503 until it runs (or a three-day full re-embed); (4) annotations,
 for the 2027-01-02 build, since they change the parser and so need a full parse; (5) the rest of W3.
 
@@ -419,8 +419,6 @@ differ.
   talk and user pages ([DESIGN.md §8](DESIGN.md#8-not-in-scope-now)).
 * A category filter on search. [DESIGN.md §5](DESIGN.md#5-the-design) proposed one; the store keeps categories,
   but the API does not offer it yet.
-* Alerts. Nothing pushes a notification on a `held`, `deferred` or `failed` update or build; they show on
-  `wiki-mirror status` and health only.
 * A different embedding model, at a later full rebuild, if a measurement says it is worth it
   ([DESIGN.md §12.7](DESIGN.md#127-what-forces-a-full-rebuild)).
 * If the Enterprise free tier changes or ends, the wikitext dump is the fallback (a parser cost, lower text

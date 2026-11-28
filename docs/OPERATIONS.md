@@ -762,7 +762,7 @@ and records the fact when Qdrant is down. It is safe on every box and takes seco
 It never starts or retries an embedding run, a build or an update (marking a killed build `failed` changes only
 its state file), and it leaves the keyword collection's settings
 and every segment size except the semantic collection's cap alone. Nothing pushes a notification; health and
-`wiki-mirror status` are where a problem shows.
+`wiki-mirror status` are where a problem shows, and a monitor that polls health sees it ([Alerts](#alerts)).
 
 On a box whose semantic collection already has the settings the code names, the first run finds them equal and does
 nothing. A box built under the earlier 1 GB cap does not: its first run after the update to [D9](DECISIONS.md#d9)
@@ -943,7 +943,8 @@ delay). Wikimedia Enterprise publishes on the 1st at 00:00 UTC and recommends co
 UTC; the 2nd gives a day of margin. `Persistent=true` runs a missed build at the next boot. Check it with
 `wiki-mirror status` (Schedule) or `systemctl list-timers wiki-mirror-build.timer`.
 
-**Check `wiki-mirror status` after the 2nd.** Nothing pushes a notification when a build fails.
+**Check `wiki-mirror status` after the 2nd, or let a monitor watch health ([Alerts](#alerts)).** Nothing pushes a
+notification when a build fails: health turns `degraded` and a monitor that polls it tells you.
 
 **The first unattended run, 2026-11-02, failed, and nobody saw it for 25 days.** It ran 17.7 hours and had indexed
 31.1M of 41.6M passages when Qdrant was killed for memory: the container then had 16 GB, and Qdrant held the serving
@@ -992,14 +993,16 @@ Enable it only if you trust that branch and its maintainers that far. Without it
 Once enabled, `wiki-mirror-update.timer` runs `update.sh --unattended` at **02:20 local time**, plus up to five
 minutes' random delay, `Persistent=true`. "Local" is the container's own time zone (see
 [Run the installer](#5-run-the-installer)); check the next run with `systemctl list-timers wiki-mirror-update`. The
-service runs as root (the checkout is root-owned), with no retry and no alert unit; a failure shows on
-`wiki-mirror status`, `/v1/wiki/health` and `systemctl --failed`.
+service runs as root (the checkout is root-owned), with no retry and no alert unit; nothing pushes a notification.
+A `held`, `failed` or `rolled_back` run, and updates deferred for more than 4 days, turn `/v1/wiki/health`
+`degraded`, which a monitor that polls it sees ([Alerts](#alerts)); they also show on `wiki-mirror status` and
+`systemctl --failed`.
 
 * **A box installed before the timer was opt-in** may already have it enabled; `systemctl list-timers
   wiki-mirror-update` shows. A new timer arriving with an update is installed but never enabled.
 * **Every run is recorded** in `/var/lib/wiki-mirror/state/update.json` (`at`, `from`, `to`, `outcome`,
-  `detail`, `unattended`). Health carries it as `update` (reporting only), and `wiki-mirror status` prints a
-  `last update` row.
+  `detail`, `unattended`, and `deferred_since`, when the current run of deferrals began). Health carries it as
+  `update` and turns `degraded` on the bad outcomes (above), and `wiki-mirror status` prints a `last update` row.
 
 Outcomes:
 
@@ -1088,6 +1091,58 @@ and `qdrant`; `journalctl -k | grep service-refused` names the destination). A s
 connection into a hang for the whole connect timeout. Input stays a drop. **`service_refused` should stay at 0:** for
 the API user it counts any connection except the one to the embedding server, for Qdrant any at all.
 
+## Alerts
+
+The mirror never sends an alert; a monitor you run asks it ([D12](DECISIONS.md#d12)). The monitor needs one key
+and one rule: **poll `/v1/wiki/health` every 5 minutes, and alert when `status` is not `ok` or there is no
+answer.** A box that is down cannot push anything, so the pull catches it too.
+
+1. Make the monitor a key of its own, as root on the box. It is printed once; paste it into the monitor.
+
+   ```bash
+   # wiki-mirror key add monitor
+   ```
+
+2. Point the monitor at the health route with that key as a bearer token. For example, in Uptime Kuma, add an
+   **HTTP(s) - Json Query** monitor:
+
+   | Field | Value |
+   |---|---|
+   | URL | `http://192.0.2.10:8300/v1/wiki/health` (use the box's own address) |
+   | Heartbeat interval | 300 seconds |
+   | Json Query | `status` |
+   | Expected Value | `ok` |
+   | Headers | `{"Authorization": "Bearer <the monitor's key>"}` |
+
+   A timeout, a refused connection, a 5xx and a 401 (the key was revoked) are all down to the monitor, which is
+   what you want. When it alerts, `wiki-mirror status` on the box prints each reason on a red line, and
+   `curl -s -H "Authorization: Bearer <key>" http://192.0.2.10:8300/v1/wiki/health` shows `reasons`.
+
+3. Nothing changes on the box's firewall. The monitor connects in from the LAN like any other client, to the API port
+   that `LAN_CIDR` already allows. The mirror opens no connection for it.
+
+**What turns `status` to `degraded`** (each cause is a sentence in `reasons`, listed in
+[API.md](API.md#get-v1wikihealth)):
+
+- Qdrant did not answer, serving has a problem, or the alias moved and serving has not caught up;
+- the last build `failed`, or the snapshot served is more than 40 days old (a monthly build that did not land);
+- the maintenance job has not run for an hour, Qdrant was restarted after a failure in the last day, Qdrant holds
+  more than 90% of its memory cap, a collection is held by the crash-loop guard, or the job cannot read Qdrant's
+  unit;
+- the last code update is `held` (a format change needs a person's decision), `failed` or `rolled_back`;
+- code updates have been `deferred` for more than 4 days (a build or the embedding run holds the lock for about
+  3 days at most);
+- a running build has not stamped its state for 12 hours.
+
+`status` is `building` only for a first build, before anything is served: a monthly build on a serving box leaves
+it `ok`. The `degraded` causes about the update and a stalled build do not override `building` or `empty`.
+
+A `held` update keeps `status` at `degraded` every night until a person decides: accept it
+(`wiki-mirror update --accept-format-change`, then `wiki-mirror build-now`), or a later run finds nothing to hold.
+The semantic index is not part of `status`, because nothing depends on it unless a search asks for it
+([D10](DECISIONS.md#d10)); if you want to know when it pauses or fails, add a second check on `semantic.status`
+(`grey` or `red`).
+
 ## Failure modes and recovery
 
 | Symptom | Cause | What to do |
@@ -1125,9 +1180,11 @@ the API user it counts any connection except the one to the embedding server, fo
 | `wiki-mirror.service` fails at start, exit status 2, the log names `clients.json` | The clients file is not valid (a hand edit) | Fix or move it aside; it holds only key hashes. Restore agents with `wiki-mirror key add <name>` (a new key each). While running, a bad edit is ignored: the log says "keeping the last good client list". |
 | `wiki-mirror update` fails "could not fetch from origin" on a box cloned over SSH (a private fork) | GitHub changed its SSH addresses and the `github_git` set in the firewall is stale | If the repository is public, switch to HTTPS for good: `git -C /opt/wiki-mirror remote set-url origin https://github.com/<owner>/<repo>.git`. For a private fork, root also has 443: `git -C /opt/wiki-mirror remote set-url origin ssh://git@ssh.github.com:443/<you>/<fork>.git` lets `wiki-mirror update` fetch, but the installer accepts SSH from `github.com` only, so set it back to `git@github.com:<you>/<fork>.git` once the set is refreshed from `api.github.com/meta`, before you re-run `install.sh`. A box cloned over HTTPS (the default) is not affected. |
 | Health `update` says `deferred` ("update to <commit> waits: the build ...") | The nightly update found a build running or the lock held (a semantic build can run for days). Nothing changed; exit 0 | Nothing: it tries again the next night. To update now, wait for the build (`wiki-mirror logs build`) or stop it (`systemctl stop wiki-mirror-build`, it resumes later) and run `wiki-mirror update`. |
-| Health `update` says `held` ("format store=... -> ...") | The target commit changes `FORMAT` and built data exists, so restarting the API on it would serve unreadable or misaligned data until a rebuild of many hours. Nothing changed; exit 0 | Decide: leave it (the old code keeps serving, and the update stays held every night; it is not a fault), or accept it: `wiki-mirror update --accept-format-change`, then `wiki-mirror build-now`. |
-| Health `update` says `rolled_back`, the update unit is `failed` | The new commit installed but the API did not become healthy within 60 s, or its install or restart failed. The previous commit is back and serving | `journalctl -u wiki-mirror-update -n 80` and `journalctl -u wiki-mirror -n 50` name why. The same commit is tried again the next night (and fails again); fix it on `main`, or `systemctl disable --now wiki-mirror-update.timer` until you have. |
-| Health `update` says `failed` ("stopped unexpectedly (exit N)", "the checkout has local changes", "could not fetch from origin", "cannot fast-forward") | The update stopped before or without a clean rollback: a dirty or diverged checkout, no route to GitHub, or an unexpected shell error. Only a message saying the rollback was incomplete means the box may be in neither version | The journal line starting `update:` names it. `git -C /opt/wiki-mirror status` for a local change (commit, stash or discard it: someone edited production). If the rollback was incomplete: compare `git -C /opt/wiki-mirror log --oneline -1` with `/opt/wiki-mirror/.venv/.installed-commit`, then `wiki-mirror update` or `git reset --hard <good commit>` and the pip lines in `update.sh`. |
+| Health `degraded` with "code updates have waited N days for a running build or job" | Updates have been deferred, night after night, for more than 4 days. The longest legitimate hold of the build lock is the full embedding run, about 3 days, so something holds it that should not | `systemctl status wiki-mirror-build wiki-mirror-embed` and `wiki-mirror logs embed` / `wiki-mirror logs build`: a run that is stuck rather than working. Stop it (`systemctl stop <unit>`; both resume from their checkpoints), then `wiki-mirror update`. |
+| Health `degraded` with "the build has made no progress for N hours" | A build is in the downloading, parsing or indexing phase and has not stamped its state for 12 hours. A normal build stamps it every few seconds to minutes | `wiki-mirror status` and `wiki-mirror logs build`: a hung process (an NFS stall on the NAS, Qdrant not answering). `systemctl restart wiki-mirror-build` resumes from the checkpoints. |
+| Health `degraded` with "the last code update is held: a format change needs a person's decision"; health `update` says `held` ("format store=... -> ...") | The target commit changes `FORMAT` and built data exists, so restarting the API on it would serve unreadable or misaligned data until a rebuild of many hours. Nothing changed; exit 0. It stays `degraded` until a person acts, so that nobody misses it | Decide: accept it (`wiki-mirror update --accept-format-change`, then `wiki-mirror build-now`). Leaving it keeps the old code serving but the status `degraded`; a later run that finds nothing to hold (say the commit was reverted on `main`) clears it. |
+| Health `degraded` with "the last code update was rolled back", health `update` says `rolled_back`, the update unit is `failed` | The new commit installed but the API did not become healthy within 60 s, or its install or restart failed. The previous commit is back and serving | `journalctl -u wiki-mirror-update -n 80` and `journalctl -u wiki-mirror -n 50` name why. The same commit is tried again the next night (and fails again); fix it on `main`, or `systemctl disable --now wiki-mirror-update.timer` until you have. |
+| Health `degraded` with "the last code update failed"; health `update` says `failed` ("stopped unexpectedly (exit N)", "the checkout has local changes", "could not fetch from origin", "cannot fast-forward") | The update stopped before or without a clean rollback: a dirty or diverged checkout, no route to GitHub, or an unexpected shell error. Only a message saying the rollback was incomplete means the box may be in neither version | The journal line starting `update:` names it. `git -C /opt/wiki-mirror status` for a local change (commit, stash or discard it: someone edited production). If the rollback was incomplete: compare `git -C /opt/wiki-mirror log --oneline -1` with `/opt/wiki-mirror/.venv/.installed-commit`, then `wiki-mirror update` or `git reset --hard <good commit>` and the pip lines in `update.sh`. |
 | `wiki-mirror: command not found` after `pct enter <ctid>` | `pct enter` gives a shell whose PATH lacks `/usr/local/bin` | `exec bash -l`, or use `/usr/local/bin/wiki-mirror`. |
 | Locked out of SSH | A firewall mistake, often a `LAN_CIDR` that does not contain the machine you connect from | On the Proxmox host: `pct enter <ctid>`, then `nft flush ruleset`; fix `site.env` or the file and run `install.sh`. |
 | Whole container lost | | Recreate the container and the bind mount, rewrite `/etc/wiki-mirror/site.env` (worth keeping a copy off the box), redo the Enterprise sign-in (and the deploy key, for a private fork), run `install.sh`, then give clients their keys (a *new* primary key is generated, and the client keys must be re-issued with `wiki-mirror key add`), then `wiki-mirror build-now`. Nothing on the box is irreplaceable: the snapshot is re-downloadable and everything else rebuilds from it. |

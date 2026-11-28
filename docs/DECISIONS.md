@@ -21,6 +21,7 @@ only the conclusion, and say what was accepted as a cost.
 | [D9](#d9) | 2026-10-23 | Fewer, larger semantic segments: the cap goes from 1 GB to 10 GB, and the maintenance job applies it |
 | [D10](#d10) | 2026-10-23 | Search modes: lexical, semantic and hybrid, one result shape; the API embeds the question, with its own key |
 | [D11](#d11) | 2026-11-27 | A build deletes the keyword collections that are not serving before it creates its own; the rollback copy lives only between builds |
+| [D12](#d12) | 2026-11-28 | Alerts are pulled: a monitor polls health, and `status` is the one signal; a bad code update, a long deferral and a stalled build now count |
 
 <a id="d1"></a>
 ## D1 - 2026-10-16 - A local Wikipedia mirror
@@ -110,7 +111,9 @@ is **held** when built data exists, because restarting on it would leave the mir
 any non-zero stop after the merge rolls back to the previous commit. Every run writes `state/update.json`, which
 `/v1/wiki/health` and `wiki-mirror status` show. **Accepted:** nothing pushes an alert on `held` or `deferred` (there is
 no alert unit on this box); the update that installs this feature runs the old script, so only later updates are
-guarded; and anything merged to `main` reaches the box within a day.
+guarded; and anything merged to `main` reaches the box within a day. *(Amended 2026-11-28 by [D12](#d12): still
+nothing pushes, but a `held`, `failed` or `rolled_back` update and a deferral past 4 days now turn health `degraded`,
+so a monitor that polls it sees them.)*
 
 **Amended 2026-10-19, before the public release.** For an installation other than the maintainer's, the timer is
 opt-in: the installer enables it only with `--auto-update` (or the operator runs `systemctl enable --now
@@ -344,7 +347,8 @@ on purpose: the operator has looked. The 90% is a judgment, the line health alre
   measured 13.7 GB on 2026-11-27 ([D11](#d11)). A box that set a cap at runtime keeps it until reboot; the unit's
   24G applies after the next `install.sh` run or reboot.
 * **Alerting stays pull-only.** Nothing pushes. A stopped job, a recent crash or a Qdrant near its cap shows as
-  `degraded` in `/v1/wiki/health` and as red lines in `wiki-mirror status`.
+  `degraded` in `/v1/wiki/health` and as red lines in `wiki-mirror status`. *(Amended 2026-11-28 by [D12](#d12):
+  still pull-only, and now with a monitor to do the pulling.)*
 * **Accepted:** the job's resume depends on a Qdrant behaviour that a newer version may fix, which makes the resume a
   harmless no-op; the job does not start or retry embedding runs, and does not touch the keyword collection's
   settings or any segment size. ([D9](#d9) later made the semantic collection's segment size cap one of the settings
@@ -622,3 +626,49 @@ That fits the box as it is now, a 32 GB container on a host it shares with other
 * **A Qdrant error during the cleanup fails the build** with the usual `failed` build state; running it again
   repeats the cleanup. The article stores and index states of a collection deleted early stay until the swap prunes
   them, as before.
+
+<a id="d12"></a>
+## D12 - 2026-11-28 - Alerts are pulled: a monitor polls health, and `status` is the one signal
+
+**Decision.** The mirror sends no alert. An external monitor (Uptime Kuma, Home Assistant, ...) polls
+`GET /v1/wiki/health` every 5 minutes with a key of its own and alerts when `status` is not `ok`, or when there is
+no answer. Decided by the maintainer. To make that one field enough, health's `status` turns `degraded`, with a
+fixed plain sentence in `reasons`, on five more causes: the last code update was `held`, `failed` or `rolled_back`;
+code updates have been `deferred` for more than 4 days (`UPDATE_DEFERRED_DAYS`); and a running build has not
+stamped its state for 12 hours (`BUILD_STALLED_HOURS`). Like the maintenance-record causes they only turn a serving
+mirror `degraded`, never override `building` or `empty`, and each is logged once when it starts and once when it
+clears. `update.sh` records `deferred_since`, when the current run of deferrals began, so health can tell a night's
+wait from a week's.
+
+**Reasoning.** **Measured:** the monthly build of 2026-11-02 failed and nobody saw it for 25 days
+([OPERATIONS.md](OPERATIONS.md#the-monthly-build)); health said `degraded` only once the snapshot passed 40 days. The
+faults that needed a person on the nightly update path (a held format change, a failed or rolled-back update) were
+reported and not flagged, and a hung build was not noticed at all. **Thresholds:** an update defers while the build
+lock is held, and the longest legitimate holder is the full embedding run, measured at about 3 days (2026-10-20 to
+2026-10-22, [ROADMAP.md](ROADMAP.md) W2), so 4 days is that plus a day. A normal build stamps its state after every
+downloaded chunk (about 6 s each), every parsed chunk (minutes) and every 20 indexed batches (about 10 s; the
+longest Qdrant stall measured was 144 s), and waits for nothing between stages, so 12 hours is far past any normal gap.
+**Pull, not push:** a monitor that asks needs no new outbound connection from the box, and it notices a box that is
+down, which a box cannot report itself.
+
+**Alternatives considered.**
+
+* **Push an alert from the box** (mail, a webhook, a chat message). Rejected: it needs a new egress, which is a
+  security change ([the network rules](OPERATIONS.md#network)) for the API user, or a new user and unit with their
+  own rule, and it says nothing when the box, the container or the network is down, which is the case that went
+  unseen longest.
+* **Leave the update outcomes as reporting only and tell the monitor to read `update.outcome`.** Rejected: a monitor
+  would need to know the outcomes, and the next one added would be silently missed. One field is a smaller contract.
+
+**Consequences.**
+
+* **Accepted:** a `held` update keeps health `degraded` every night until a person accepts it
+  (`wiki-mirror update --accept-format-change`) or a later run finds nothing to hold; before this, "held" was a state
+  a box could stay in without anyone being told. A deferral with an unknown start (a record from before the field
+  existed) raises nothing, so a box already deferring when this ships is flagged only after its next deferral.
+* **Accepted:** `semantic.status` (`grey`, `red`) and `maintenance.problems` stay out of `status` ([D10](#d10)):
+  nothing depends on the semantic index unless a search asks for it. A monitor that wants them adds a second check.
+* **A first build reads `building`, not `degraded`**, so a monitor on a new box alerts until it is serving, which is
+  right: nothing is served.
+* **No change to the network posture.** The monitor connects in from the LAN like any client, with a key of its own
+  (`wiki-mirror key add monitor`), which can be revoked alone.

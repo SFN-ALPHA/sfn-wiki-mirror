@@ -428,7 +428,10 @@ semantic collection's HNSW, quantization, optimizer-thread and segment-size-cap 
   with the unit.
 * **Out of scope:** starting or retrying embedding runs, the keyword collection's settings, segment sizes other than
   the semantic collection's cap, and pre-warming. Nothing pushes an alert; health turns `degraded` (a stale record, a restart after a failure within 24
-  hours, Qdrant above 90% of its cap) and `wiki-mirror status` shows it.
+  hours, Qdrant above 90% of its cap; and, from the update record and the build state, a held, failed or
+  rolled-back code update, updates deferred for more than 4 days, a build silent for 12 hours,
+  [D12](DECISIONS.md#d12)) and `wiki-mirror status` shows it. A monitor that polls health and alerts when `status` is
+  not `ok` is the alert ([OPERATIONS.md](OPERATIONS.md#alerts)).
 
 **Embedding rate, measured 2026-10-16** (bge-m3 through the embedding server at background priority, about
 2,000-character passages, whichever nodes were awake): 14.5 passages/s with one request in flight, 49.5/s with 8,

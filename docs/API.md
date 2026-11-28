@@ -238,11 +238,11 @@ No parameters. Whether the service can be trusted, and what it is serving.
   "build": {
     "snapshot_date": "2026-10-01", "phase": "idle", "chunks_total": 435, "chunks_downloaded": 435,
     "chunks_parsed": 435, "passages_indexed": 41590915, "articles": 7245149, "error": "",
-    "updated_at": "2026-10-18T05:12:00+00:00"
+    "updated_at": "2026-10-18T05:12:00Z"
   },
   "update": {
     "at": "2026-10-19T07:21:03Z", "from": "abc1234", "to": "def5678",
-    "outcome": "updated", "detail": "", "unattended": true
+    "outcome": "updated", "detail": "", "unattended": true, "deferred_since": null
   },
   "semantic": {
     "collection": "wikipedia_semantic_20261001", "status": "green", "optimizer_status": "ok",
@@ -286,8 +286,8 @@ The numbers in the `semantic` and `maintenance` blocks are an illustration of th
 | `articles` | integer | Articles in the open store (0 when none). |
 | `passages` | integer | Passages in the served collection: Qdrant's *approximate* count (41,593,444 against an exact 41,590,915). 0 when none. |
 | `collection` | string or null | The Qdrant collection served. |
-| `build` | object | The last or current build: `snapshot_date`, `phase` (`idle`, `downloading`, `parsing`, `indexing`, `serving`, `failed`), chunk counts, `passages_indexed`, `articles`, `error` (short, no secrets; empty unless failed), `updated_at`. If the state file is unreadable: `{"phase": "unknown", "error": "..."}`. |
-| `update` | object or null | The last code update: `at`, `from`, `to` (commit ids; `to` may be null), `outcome` (`updated`, `current`, `deferred`, `held`, `failed`, `rolled_back`), `detail`, `unattended`. `null` if none recorded. Reporting only; it never changes `status`. |
+| `build` | object | The last or current build: `snapshot_date`, `phase` (`idle`, `downloading`, `parsing`, `indexing`, `serving`, `failed`), chunk counts, `passages_indexed`, `articles`, `error` (short, no secrets; empty unless failed), `updated_at` (UTC, stamped at every step of a build). If the state file is unreadable: `{"phase": "unknown", "error": "..."}`. |
+| `update` | object or null | The last code update: `at`, `from`, `to` (commit ids; `to` may be null), `outcome` (`updated`, `current`, `deferred`, `held`, `failed`, `rolled_back`), `detail`, `unattended`, and `deferred_since` (when an unbroken run of `deferred` outcomes began; `null` for any other outcome, or when unknown). `null` if none recorded. A `held`, `failed` or `rolled_back` outcome, and a deferral older than 4 days, turn `status` `degraded` (below). |
 | `semantic` | object or null | The collection behind the `wikipedia_semantic` alias, asked from Qdrant on every call: `collection`, `status` (Qdrant's: `green`, `yellow` while it builds the search graph, `grey` when its optimizations are paused, `red` when the optimizer failed), `optimizer_status` (`ok`, or `error: <Qdrant's text>`, cut to 300 characters), `points`, `indexed_vectors`, `segments`, and `complete` (whether its embedding run finished, from the run's state file). `null` when there is no such alias or Qdrant could not be asked (when the passage count failed, the lookup is skipped and `semantic` is `null` for that poll). It also carries `searchable_reason`: why `semantic` and `hybrid` searches cannot be served now, one plain sentence (for example that the semantic index is of an earlier snapshot than the articles served), or `null` when they can. Reporting only; it never changes `status`, because nothing depends on this collection unless a search asks for it. |
 | `search_modes` | array of strings | The modes a search can use right now: `lexical`, and `semantic` and `hybrid` when the semantic index is usable with the snapshot served. Empty while nothing is served. Read from the pairing the service keeps with local state and Qdrant; a health poll never calls the embedding server, so a down embedding server shows only as a failed search (`503 semantic_unavailable`), not here. |
 | `maintenance` | object or null | The maintenance job's last record, as written ([OPERATIONS.md](OPERATIONS.md#the-maintenance-job)): `ran_at` (UTC), `qdrant` (the unit: `found`, `active`, `restarts` after a failure, `invocation_id`, `started_at`, `last_crash_at`, `anon_bytes` and `memory_max_bytes` of its cgroup; `found` is `true` when the unit exists, `false` when it is not installed and `null` when it could not be read), `collections` (each mirror collection as the job saw it: its status, counts and `held`, the reason the job is not touching it, or `null`; the list is empty when Qdrant did not answer, and a collection Qdrant would not describe appears only in `problems`; nothing is carried over from the previous record), `actions` (what this run did), `last_action` (the latest of any run), `problems` (what it saw and could not fix, one sentence each) and `schema`. `null` when there is no record that can be trusted, which is the normal state before the timer is first enabled. Its age, a recent Qdrant crash and Qdrant's memory can make `status` `degraded`, see below. |
@@ -299,9 +299,10 @@ The numbers in the `semantic` and `maintenance` blocks are an illustration of th
 | `ok` | Serving a snapshot, Qdrant answering, nothing wrong | Work |
 | `building` | Nothing served yet and a first build is running (`phase` is downloading, parsing or indexing) | `503 not_ready` |
 | `empty` | Nothing served and no build running (a fresh install) | `503 not_ready` |
-| `degraded` | Something is wrong; the old snapshot usually keeps serving. Causes: Qdrant did not answer; the served snapshot is more than **40 days old** (the monthly build is failing); the last build `failed`; the index was cut by a different chunker than this code's; the collection has no usable index state; the article store behind it cannot be opened; or one of the six causes the maintenance record adds, below | Usually work, possibly stale |
+| `degraded` | Something is wrong; the old snapshot usually keeps serving. Causes: Qdrant did not answer; the served snapshot is more than **40 days old** (the monthly build is failing); the last build `failed`; the index was cut by a different chunker than this code's; the collection has no usable index state; the article store behind it cannot be opened; one of the six causes the maintenance record adds, below; or one of the five causes about the code update and a running build, further below | Usually work, possibly stale |
 
 The causes of `degraded` are in `reasons`, and in the service log (once when each starts, once when it clears).
+`status` is the one field to watch ([D12](DECISIONS.md#d12)): see "What to alert on".
 
 **The six causes the maintenance record adds.** They turn a serving mirror (`ok`) `degraded`; they do not
 override `building` or `empty`, which say more. Having no record at all is not a cause.
@@ -315,20 +316,36 @@ override `building` or `empty`, which say more. Having no record at all is not a
 | Qdrant's unit could not be read | `qdrant.found` is `null`: `systemctl` is missing, slow or failing, so crashes and memory are not watched. | `the maintenance job could not read Qdrant's unit, so crashes and memory are not watched` |
 | Qdrant's unit is not installed | `qdrant.found` is `false`. | `Qdrant's unit is not installed, so the maintenance job does not watch crashes and memory` |
 
+**The five causes about the code update and a running build.** Like the six above, they turn a serving mirror
+(`ok`) `degraded` and do not override `building` or `empty`. Each sentence is fixed text: the update record's
+`detail` is never copied into `reasons`.
+
+| Cause | Threshold | `reasons` sentence |
+|---|---|---|
+| The last update is held | `update.outcome` is `held`: the target commit changes the stored data's format, and a person has to decide ([OPERATIONS.md](OPERATIONS.md#the-nightly-update)). | `the last code update is held: a format change needs a person's decision` |
+| The last update failed | `update.outcome` is `failed`. | `the last code update failed` |
+| The last update was rolled back | `update.outcome` is `rolled_back`. | `the last code update was rolled back` |
+| Updates have waited too long | `update.outcome` is `deferred` and `update.deferred_since` (when the run of deferrals began) is more than **4 days** ago. An update waits while a build or the embedding run holds the build lock, and the longest legitimate hold is the full embedding run, about 3 days. A record with no usable `deferred_since` (one written before the field existed) raises nothing. | `code updates have waited N days for a running build or job` |
+| A build has stopped making progress | `build.phase` is `downloading`, `parsing` or `indexing` and `build.updated_at` is more than **12 hours** old. A normal build stamps it every few seconds to minutes. An `updated_at` that cannot be read raises nothing. | `the build has made no progress for N hours` |
+
+All five clear on their own: the next update that is `updated` or `current`, or a build that stamps its state again.
+
 The other `reasons` sentences are `Qdrant could not be asked`, `serving has a problem: <summary>`, `the alias moved
 and serving has not caught up with it yet`, `the last build failed`, `the snapshot served is N days old, past the
 40-day limit` and `the date of the snapshot served is unreadable`.
 
-**What to alert on.** Poll `/v1/wiki/health` every minute or so with a key. Alert when:
+**What to alert on.** Poll `/v1/wiki/health` every 5 minutes with a key of its own, and alert when `status` is
+not `ok`, or when there is no answer (a timeout, a refused connection or a 5xx: the service or the box is down).
+That is the whole rule; the setup is in [OPERATIONS.md](OPERATIONS.md#alerts). Everything that needs a person is in
+`status` and `reasons`: a failed build, a stale snapshot, a held, failed or rolled-back update, a long deferral, a
+stalled build, a stopped maintenance job, a Qdrant crash and Qdrant near its memory cap.
 
-- the request fails or times out, or returns 5xx (service down);
-- `status` is `degraded` for more than a few minutes, or `empty`/`building` when it should be serving;
-- `build.phase` is `failed` (read `build.error`);
-- `update.outcome` is `failed` or `rolled_back`; `held` and `deferred` are not faults, but a `held` that persists
-  means a person has a decision to make ([OPERATIONS.md](OPERATIONS.md#the-nightly-update));
-- `snapshot` is older than about 35 days (the service itself turns `degraded` at 40);
-- `semantic.status` is `grey` or `red` (paused or failed; the maintenance job resumes a paused one within 15
-  minutes), or `maintenance.problems` is not empty.
+- `building` is normal only for a first build, when nothing is served yet. On a box that is serving, a monthly
+  build leaves `status` at `ok` while it runs.
+- Read `reasons` for the cause, and `build.error` when `build.phase` is `failed`.
+- An optional second check: `semantic.status` is `grey` or `red` (paused or failed; the maintenance job resumes a
+  paused one within 15 minutes), or `maintenance.problems` is not empty. These stay out of `status` because
+  nothing depends on the semantic index unless a search asks for it ([D10](DECISIONS.md#d10)).
 
 ## Errors
 

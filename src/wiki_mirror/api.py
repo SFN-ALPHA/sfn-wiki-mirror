@@ -40,8 +40,14 @@ Non-obvious constraints:
   the status is anything else. Besides the causes above it names the three that the maintenance
   job's record adds: the job has not run for `MAINTENANCE_STALE_MINUTES` (its timer or the job has
   stopped), Qdrant was restarted after a failure within `QDRANT_CRASH_REPORT_HOURS`, and its
-  memory is above `QDRANT_MEMORY_WARN_FRACTION` of its cap. A reason never carries a key, a
-  query or article text.
+  memory is above `QDRANT_MEMORY_WARN_FRACTION` of its cap. It also names the five that the
+  nightly update and a hung build add (docs/DECISIONS.md D12): the last update was held, failed
+  or rolled back, updates have been deferred for more than `UPDATE_DEFERRED_DAYS`, and a running
+  build has stamped its state no more recently than `BUILD_STALLED_HOURS` ago. A reason never
+  carries a key, a query or article text, nor any free text read from a file.
+* **`status` is the one field a monitor watches** (D12): anything but `ok` means a person should
+  look, and a box that does not answer is the same alarm. These extra causes only turn a serving
+  mirror (`ok` or `degraded`) `degraded`; `building` and `empty` say more than they would.
 * **Health also shows the semantic collection and the maintenance record.** `semantic` is the
   collection the `wikipedia_semantic` alias points at, asked live from Qdrant (status, optimizer,
   counts, whether its embedding run completed); `maintenance` is the record the maintenance job
@@ -57,9 +63,10 @@ Non-obvious constraints:
 * **Health also lists `search_modes`**, the modes a search can use right now, and the reason
   semantic is off in the `semantic` block (`searchable_reason`).
 * **Health also carries the last code update** (`update`: when, from and to which commit, and
-  the outcome: `updated`, `current`, `deferred`, `held`, `failed` or `rolled_back`), read from the
-  file `deploy/update.sh` leaves. It is `null` when there is none, and it never changes
-  the status.
+  the outcome: `updated`, `current`, `deferred`, `held`, `failed` or `rolled_back`, and
+  `deferred_since`, when a run of deferrals began), read from the file `deploy/update.sh` leaves.
+  It is `null` when there is none. The outcomes `held`, `failed` and `rolled_back`, and a
+  deferral older than `UPDATE_DEFERRED_DAYS`, turn the status `degraded`, as above.
 * **Only HTTP is served.** `_Guard` refuses any other ASGI scope type (a websocket upgrade is
   closed with 1008) rather than let it reach a route; `lifespan` passes, since the server needs it.
 
@@ -104,7 +111,7 @@ from wiki_mirror.mcp_server import MCP_PATH, build_mcp_door
 from wiki_mirror.records import MAX_PAGE_ID
 from wiki_mirror.search import SearchMode, SemanticUnavailableError, reply_as_dict
 from wiki_mirror.serving import ServedSnapshot, Serving
-from wiki_mirror.update_record import read_update_record
+from wiki_mirror.update_record import read_update_record, record_time
 
 __all__ = ["HealthSource", "SearchBody", "ServiceHealth", "build_service", "create_app"]
 
@@ -136,6 +143,21 @@ QDRANT_CRASH_REPORT_HOURS: Final = 24
 #: in, as the 2026-10-23 kill (HNSW graphs built in RAM) showed there was none to spare.
 QDRANT_MEMORY_WARN_FRACTION: Final = 0.9
 
+#: Days of unbroken deferrals of the nightly update after which health is `degraded`. An update
+#: defers while the build lock is held, and the longest legitimate holder is the full embedding
+#: run, measured at about 3 days (2026-10-20 to 2026-10-22, docs/ROADMAP.md W2); 4 days is that
+#: plus a day's margin, so a long semantic run does not raise it but a lock held by something
+#: stuck does.
+UPDATE_DEFERRED_DAYS: Final = 4
+
+#: Hours since a running build last stamped its state after which health is `degraded`. A normal
+#: build stamps `updated_at` after every downloaded chunk (about 6 s), every parsed chunk (minutes)
+#: and every 20 indexed batches (about 10 s; a Qdrant stall measured at 144 s on 2026-10-17, and
+#: at worst 3 tries of 600 s each per upsert before the build fails by itself), and waits for
+#: nothing between stages, so the longest normal gap is minutes. 12 hours is far past that, yet
+#: still soon enough for a monitor to catch a hung build within the day.
+BUILD_STALLED_HOURS: Final = 12
+
 #: The time format of the maintenance record (`maintenance_record`): UTC, second resolution.
 _RECORD_TIME_FORMAT: Final = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -165,8 +187,10 @@ class ServiceHealth:
     * `status`: `ok`, `degraded`, `building` or `empty`; `reasons` says why it is `degraded`.
     * `reasons`: short plain sentences, empty unless `status` is `degraded`.
     * `snapshot`, `applied_snapshot`, `articles`, `passages`, `collection`, `build`: the lexical
-      index being served and the build state.
-    * `update`: the last run of `deploy/update.sh`, or null. Reported only.
+      index being served and the build state. A running build whose state has not been stamped
+      for `BUILD_STALLED_HOURS` makes `status` `degraded`.
+    * `update`: the last run of `deploy/update.sh`, or null. A `held`, `failed` or `rolled_back`
+      outcome, or a deferral older than `UPDATE_DEFERRED_DAYS`, makes `status` `degraded`.
     * `semantic`: the collection behind the `wikipedia_semantic` alias as Qdrant reports it now
       (`collection`, `status`, `optimizer_status`, `points`, `indexed_vectors`, `segments`, and
       `complete`, whether its embedding run finished, and `searchable_reason`, the plain reason
@@ -211,8 +235,8 @@ class ServiceHealth:
         self._stale_after = stale_after_days
         self._stale_logged = False
         self._stale_reason = ""
-        # Which of the maintenance-record causes are currently raised, so each is logged once when
-        # it starts and once when it clears (see `_track`).
+        # Which of the record-derived causes (maintenance, update, stalled build) are currently
+        # raised, so each is logged once when it starts and once when it clears (see `_track`).
         self._raised: set[str] = set()
         self._semantic_failing = False
         self._count_failing = False
@@ -258,10 +282,15 @@ class ServiceHealth:
             stale = self._is_stale(snapshot)
             status, reasons = self._status(build, collection, serving, problem, counted, stale)
         record = read_maintenance_record(self._config.data_dir)
+        update = read_update_record(self._config.data_dir)
         # These causes only turn a serving mirror `degraded`; while a build runs or nothing is
         # built yet, `building` and `empty` say more than a stale timer would. They are still
         # tracked in that case so their log lines stay paired.
-        extra = self._maintenance_reasons(record)
+        extra = [
+            *self._maintenance_reasons(record),
+            *self._update_reasons(update),
+            *self._build_stalled_reasons(build),
+        ]
         if status in ("ok", "degraded") and extra:
             status, reasons = "degraded", [*reasons, *extra]
         return {
@@ -273,10 +302,11 @@ class ServiceHealth:
             "passages": passages,
             "collection": collection,
             "build": build,
-            # The last code update (update.sh), or null if none is recorded. Reported only: a
-            # held or rolled-back update leaves the previous code serving, which is not a fault
-            # of the mirror, and reading it can never fail health (update_record).
-            "update": read_update_record(self._config.data_dir),
+            # The last code update (update.sh), or null if none is recorded. A held, failed or
+            # rolled-back update leaves the previous code serving, but it needs a person and
+            # nothing else will say so, hence `_update_reasons`; reading it can never fail health
+            # (update_record).
+            "update": update,
             "semantic": self._semantic(counted, searchable_reason),
             "maintenance": None if record is None else record_as_dict(record),
             "search_modes": modes,
@@ -444,6 +474,72 @@ class ServiceHealth:
                 if reason is not None:
                     reasons.append(reason)
         return reasons
+
+    def _update_reasons(self, update: Mapping[str, Any] | None) -> list[str]:
+        """The `degraded` causes the last code update brings, as fixed plain sentences.
+
+        A held, failed or rolled-back update, and a deferral that has gone on longer than
+        `UPDATE_DEFERRED_DAYS`, are faults a person must act on (docs/DECISIONS.md D12). Each is
+        logged once when it starts and once when it clears. The record's `detail` is never
+        quoted, and a deferral with no known start (`deferred_since` absent or invalid) raises
+        nothing: a streak of unknown length is not proof of a long one.
+
+        Args:
+            update: The update record (`update_record.read_update_record`), or None when there
+                is none that can be trusted.
+        """
+        outcome = update["outcome"] if update is not None else None
+        causes: dict[str, str | None] = {
+            "update_held": None,
+            "update_failed": None,
+            "update_rolled_back": None,
+            "update_deferred": None,
+        }
+        if outcome == "held":
+            causes["update_held"] = (
+                "the last code update is held: a format change needs a person's decision"
+            )
+        elif outcome == "failed":
+            causes["update_failed"] = "the last code update failed"
+        elif outcome == "rolled_back":
+            causes["update_rolled_back"] = "the last code update was rolled back"
+        elif outcome == "deferred" and update is not None:
+            since = record_time(update.get("deferred_since"))
+            if since is not None:
+                waited = self._clock() - since
+                if waited > timedelta(days=UPDATE_DEFERRED_DAYS):
+                    causes["update_deferred"] = (
+                        f"code updates have waited {waited.days} days for a running build or job"
+                    )
+        return self._track_all(causes)
+
+    def _build_stalled_reasons(self, build: Mapping[str, Any]) -> list[str]:
+        """The `degraded` cause of a build that has stopped stamping its state, as a sentence.
+
+        Only a running build (`_BUILDING_PHASES`) can stall; one that failed or finished is
+        reported by its own phase. A missing or unparseable `updated_at` raises nothing: this
+        is a watchdog on a clock, and no clock is no evidence.
+
+        Args:
+            build: The build state as `_build` returns it.
+        """
+        stalled: str | None = None
+        if build.get("phase") in _BUILDING_PHASES:
+            updated = build.get("updated_at")
+            stamped = _record_time(updated if isinstance(updated, str) else None)
+            if stamped is not None:
+                silent = self._clock() - stamped
+                if silent > timedelta(hours=BUILD_STALLED_HOURS):
+                    hours = int(silent.total_seconds() // 3600)
+                    stalled = f"the build has made no progress for {hours} hours"
+        return self._track_all({"build_stalled": stalled})
+
+    def _track_all(self, causes: Mapping[str, str | None]) -> list[str]:
+        """Track each cause (`_track`) under the lock and return the reasons now in force."""
+        with self._lock:
+            for key, reason in causes.items():
+                self._track(key, reason)
+            return [reason for reason in causes.values() if reason is not None]
 
     def _track(self, key: str, reason: str | None) -> None:
         """Log cause `key` once when `reason` first appears and once when it clears.

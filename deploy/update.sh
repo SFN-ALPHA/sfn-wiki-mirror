@@ -59,7 +59,10 @@
 #
 # Every run writes <data_dir>/state/update.json (atomically, root:wikimirror 0640) - when, from and to
 # which commit, the outcome (updated, current, deferred, held, failed, rolled_back), a short
-# detail, and whether it ran unattended. /v1/wiki/health and `wiki-mirror status` show it.
+# detail, whether it ran unattended, and `deferred_since`: when an unbroken run of deferrals began
+# (the previous record's value carried forward while the outcome stays deferred, else the time of
+# this run; null for any other outcome). /v1/wiki/health and `wiki-mirror status` show it, and
+# health turns `degraded` on held, failed, rolled_back, and on a deferral that has gone on too long.
 #
 # Firewall changes are NOT applied here: nftables is an operator action. If the ruleset the
 # checkout would produce differs from the installed one this says so; `install.sh` applies it.
@@ -143,6 +146,29 @@ json_text() {
     printf '"%s"' "$text"
 }
 
+# The `deferred_since` field for outcome $1, as JSON: null unless it is `deferred`; then the
+# previous record's value when that too was a deferral (the streak goes on), else now. The
+# previous record is our own single-line format, so a regex reads it; a missing, unreadable or
+# garbled one just starts a new streak, because health only needs to know roughly how long
+# updates have been waiting and must never make the run fail over it.
+deferred_since_json() {
+    local previous="" since=""
+    # The timestamp shape `date --iso-8601=seconds` writes: an offset, or Z.
+    local since_re='"deferred_since": "([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([+-][0-9]{2}:[0-9]{2}|Z))"'
+    if [[ "$1" != deferred ]]; then
+        printf 'null'
+        return 0
+    fi
+    # Bounded read: a damaged file must not become a huge string.
+    previous="$(head -c 4096 "$STATE_DIR/update.json" 2>/dev/null)" || previous=""
+    if [[ "$previous" == *'"outcome": "deferred"'* && "$previous" =~ $since_re ]]; then
+        since="${BASH_REMATCH[1]}"
+    else
+        since="$(date --iso-8601=seconds)"
+    fi
+    json_text "$since"
+}
+
 # Write <data_dir>/state/update.json: temp file in the same directory, then mv, so a reader (the
 # API, on every health poll) never sees half a file. $1 is the outcome, $2 the detail. Never
 # fails the run: an unwritable record is a warning, not a reason to die inside a die.
@@ -160,9 +186,10 @@ record_outcome() {
         log "WARNING: cannot create a file in $STATE_DIR; the outcome '$outcome' is not recorded" >&2
         return 0
     }
-    if printf '{"at": %s, "from": %s, "to": %s, "outcome": %s, "detail": %s, "unattended": %s}\n' \
+    if printf '{"at": %s, "from": %s, "to": %s, "outcome": %s, "detail": %s, "unattended": %s, "deferred_since": %s}\n' \
             "$(json_text "$(date --iso-8601=seconds)")" "$(json_text "${CURRENT:0:12}")" \
             "$target_json" "$(json_text "$outcome")" "$(json_text "$detail")" "$UNATTENDED" \
+            "$(deferred_since_json "$outcome")" \
             > "$tmp" \
        && chown "$RECORD_OWNER" "$tmp" && chmod 0640 "$tmp" \
        && mv -f "$tmp" "$STATE_DIR/update.json"; then

@@ -5,7 +5,9 @@ a fake virtualenv whose `pip` records its calls, and stubs on PATH for `id` (so 
 user passes the root check), `systemctl`, `curl` and `sleep`. Everything it installs goes to
 scratch directories through the script's own path variables. What is under test is the script's
 decisions: it records `current`, `updated`, `deferred`, `held`, `failed` and `rolled_back` in
-`state/update.json`; it holds the build's lock for the whole swap and treats a held lock exactly
+`state/update.json`, and for a deferral when the unbroken run of deferrals began
+(`deferred_since`: carried forward, restarted by any other previous record, null otherwise); it
+holds the build's lock for the whole swap and treats a held lock exactly
 like a running build; a build is a quiet deferral unattended and a refusal by hand; a commit that
 changes `deploy/FORMAT` is held when built data exists and not otherwise; and an exit it
 did not plan still leaves a `failed` record; the firewall the checkout would produce for the
@@ -23,6 +25,7 @@ import grp
 import json
 import os
 import pwd
+import re
 import shutil
 import stat
 import subprocess
@@ -300,7 +303,15 @@ def test_update_record_is_complete_private_and_written_atomically(box: Box) -> N
     result = box.run("--unattended")
     record = box.record()
     assert result.returncode == 0, result.stdout + result.stderr
-    assert set(record) == {"at", "from", "to", "outcome", "detail", "unattended"}
+    assert set(record) == {
+        "at",
+        "from",
+        "to",
+        "outcome",
+        "detail",
+        "unattended",
+        "deferred_since",
+    }
     datetime.fromisoformat(record["at"])
     assert len(record["from"]) == len(record["to"]) == 12
     path = box.state / "update.json"
@@ -410,6 +421,125 @@ def test_update_with_nothing_new_and_a_build_running_says_current_not_deferred(b
     result = box.run("--unattended", STUB_ACTIVE="active", STUB_SUB="running")
     assert result.returncode == 0, result.stdout + result.stderr
     assert box.record()["outcome"] == "current"
+
+
+# -- how long updates have been deferred ------------------------------------------------------
+
+#: The shape `date --iso-8601=seconds` writes, which health's reader requires.
+_ISO_SECONDS = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d([+-]\d\d:\d\d|Z)$")
+_OLD_START = "2026-11-20T02:20:03+00:00"
+
+
+def _defer(box: Box) -> dict[str, Any]:
+    """Run unattended while a build holds the unit, and return the record it left."""
+    result = box.run("--unattended", STUB_ACTIVE="active", STUB_SUB="running")
+    assert result.returncode == 0, result.stdout + result.stderr
+    record = box.record()
+    assert record["outcome"] == "deferred"
+    return record
+
+
+def _write_record(box: Box, content: str) -> None:
+    """Leave `content` as the previous run's record, as an earlier run (or damage) would."""
+    (box.state / "update.json").write_text(content, encoding="utf-8")
+
+
+def test_update_first_deferral_starts_the_streak_now(box: Box) -> None:
+    box.publish({"README.md": "new\n"})
+    record = _defer(box)
+    assert _ISO_SECONDS.match(record["deferred_since"])
+    assert datetime.fromisoformat(record["deferred_since"]).tzinfo is not None
+
+
+def test_update_second_deferral_carries_the_start_of_the_streak_forward(box: Box) -> None:
+    box.publish({"README.md": "new\n"})
+    record = _defer(box)
+    _write_record(box, json.dumps({**record, "deferred_since": _OLD_START}) + "\n")
+    again = _defer(box)
+    assert again["deferred_since"] == _OLD_START
+    assert again["at"] != _OLD_START
+
+
+def test_update_a_third_deferral_still_carries_the_first_start(box: Box) -> None:
+    box.publish({"README.md": "new\n"})
+    _write_record(box, json.dumps({**_defer(box), "deferred_since": _OLD_START}) + "\n")
+    _defer(box)
+    assert _defer(box)["deferred_since"] == _OLD_START
+
+
+@pytest.mark.parametrize("outcome", ["current", "updated"])
+def test_update_an_outcome_that_is_not_a_deferral_writes_null(box: Box, outcome: str) -> None:
+    if outcome == "updated":
+        box.publish({"README.md": "new\n"})
+    _write_record(box, json.dumps({"outcome": "deferred", "deferred_since": _OLD_START}) + "\n")
+    result = box.run("--unattended")
+    assert result.returncode == 0, result.stdout + result.stderr
+    record = box.record()
+    assert record["outcome"] == outcome
+    assert "deferred_since" in record
+    assert record["deferred_since"] is None
+
+
+def test_update_a_deferral_after_a_run_that_went_through_starts_a_new_streak(box: Box) -> None:
+    box.publish({"README.md": "new\n"})
+    assert box.run("--unattended").returncode == 0
+    assert box.record()["outcome"] == "updated"
+    box.publish({"README.md": "newer\n"})
+    record = _defer(box)
+    assert _ISO_SECONDS.match(record["deferred_since"])
+
+
+@pytest.mark.parametrize(
+    "previous",
+    [
+        None,
+        "",
+        "not json at all\n",
+        "{",
+        "\x00\x01\x02garbage",
+        '{"outcome": "deferred"}\n',
+        '{"outcome": "deferred", "deferred_since": null}\n',
+        '{"outcome": "deferred", "deferred_since": "yesterday"}\n',
+        '{"outcome": "deferred", "deferred_since": "2026-11-20"}\n',
+        '{"outcome": "deferred", "deferred_since": "2026-11-20T02:20:03"}\n',
+        '{"outcome": "deferred", "deferred_since": 20261120}\n',
+        '{"outcome": "held", "deferred_since": "2026-11-20T02:20:03+00:00"}\n',
+    ],
+    ids=[
+        "missing",
+        "empty",
+        "text",
+        "truncated",
+        "binary",
+        "no-field",
+        "null-field",
+        "text-field",
+        "date-only",
+        "no-offset",
+        "number-field",
+        "other-outcome",
+    ],
+)
+def test_update_a_missing_or_garbage_previous_record_starts_a_new_streak(
+    box: Box, previous: str | None
+) -> None:
+    box.publish({"README.md": "new\n"})
+    if previous is not None:
+        _write_record(box, previous)
+    record = _defer(box)
+    assert _ISO_SECONDS.match(record["deferred_since"])
+    assert record["deferred_since"] != _OLD_START
+    assert not record["deferred_since"].startswith("2026-11-20")
+
+
+def test_update_a_failed_run_after_deferrals_writes_null_for_the_start(box: Box) -> None:
+    box.publish({"README.md": "new\n"})
+    _write_record(box, json.dumps({"outcome": "deferred", "deferred_since": _OLD_START}) + "\n")
+    (box.app / "deploy/wiki-mirror").write_text("# edited in production\n", encoding="utf-8")
+    result = box.run("--unattended")
+    assert result.returncode == 1
+    assert box.record()["outcome"] == "failed"
+    assert box.record()["deferred_since"] is None
 
 
 # -- the format guard -------------------------------------------------------------------------

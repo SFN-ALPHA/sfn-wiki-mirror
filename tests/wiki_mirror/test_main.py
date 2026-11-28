@@ -418,6 +418,7 @@ def test_status_shows_the_last_update_from_the_updaters_file(
         "outcome": "deferred",
         "detail": "update to e238101fghij waits: a build is running",
         "unattended": True,
+        "deferred_since": "2026-10-17T02:20:05-05:00",
     }
     path = tmp_path / "data" / "state" / "update.json"
     path.parent.mkdir(parents=True)
