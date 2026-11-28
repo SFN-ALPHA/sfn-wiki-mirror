@@ -125,6 +125,8 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Fixed
 
+- Opening a file that is not a SQLite database as a read-only article store now fails with `StoreError` ("is not an
+  article store") and closes its connection, instead of raising a raw SQLite error and leaking the handle.
 - **A monthly build survives a Qdrant crash, and a failed one is reported** (the 2026-11-02 build was lost and went
   unseen for 25 days; [docs/OPERATIONS.md](docs/OPERATIONS.md#the-monthly-build)). The build and embed units have
   `Wants=` on Qdrant instead of `Requires=`, so a Qdrant restart no longer restarts the build at once and spends its

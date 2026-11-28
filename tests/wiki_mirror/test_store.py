@@ -12,6 +12,7 @@ import sqlite3
 import stat
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -451,6 +452,39 @@ def test_open_readonly_incomplete_store_is_refused(tmp_path: Path, snapshot: Sna
     building.close()
     with pytest.raises(StoreError, match="incomplete"):
         ArticleStore.open(path, readonly=True)
+
+
+@pytest.mark.unit
+def test_open_readonly_file_that_is_not_a_database_is_refused_and_closed(
+    tmp_path: Path, snapshot: SnapshotMeta, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = store_path(tmp_path, snapshot)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"this is not a SQLite file" * 100)
+    opened: list[_TrackedConnection] = []
+    real_connect = sqlite3.connect
+
+    def tracking_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        conn = real_connect(*args, factory=_TrackedConnection, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", tracking_connect)
+    with pytest.raises(StoreError, match="not an article store"):
+        ArticleStore.open(path, readonly=True)
+    assert opened
+    assert all(conn.closed for conn in opened)
+
+
+class _TrackedConnection(sqlite3.Connection):
+    """A connection that records whether `close` was called, to catch a leaked handle."""
+
+    closed = False
+
+    def close(self) -> None:
+        """Close, and remember it."""
+        self.closed = True
+        super().close()
 
 
 @pytest.mark.unit

@@ -300,9 +300,20 @@ class ArticleStore:
         uri = f"{path.resolve().as_uri()}?{flags}"
         try:
             conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
-            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
         except sqlite3.OperationalError:
             msg = f"{path} cannot be opened read-only (is it an incomplete, WAL-mode store?)"
+            raise StoreError(msg) from None
+        try:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+        except sqlite3.OperationalError:
+            conn.close()
+            msg = f"{path} cannot be opened read-only (is it an incomplete, WAL-mode store?)"
+            raise StoreError(msg) from None
+        except sqlite3.DatabaseError:
+            # Not OperationalError: the file is no SQLite database at all ("file is not a
+            # database"). Closed here, or every probe of such a file would leak a handle.
+            conn.close()
+            msg = f"{path} is not an article store"
             raise StoreError(msg) from None
         return conn
 
