@@ -14,7 +14,7 @@
 | Monthly build | The timer's full build beside the live collection, then the alias swap | **The first unattended run (2026-11-02) failed** on Qdrant out-of-memory kills and went unseen for 25 days ([OPERATIONS.md](OPERATIONS.md#the-monthly-build)); fixed 2026-11-27 ([D11](DECISIONS.md#d11), `Wants=` on Qdrant, killed builds marked `failed`) and the November build resumed by hand on a 32 GB container; it finished and swapped in on 2026-11-27 (7,256,393 articles, 41,709,533 passages, no OOM kill). The 2026-12-02 run is the first test of the fix |
 | **Alerts** | Health's `status` is the one signal: it turns `degraded` on a failed build, a stale snapshot, a held, failed or rolled-back update, a long deferral, a stalled build and the maintenance causes, and an external monitor polls it ([D12](DECISIONS.md#d12), [OPERATIONS.md](OPERATIONS.md#alerts)) | **Built 2026-11-28** (pull, not push). The operator points a monitor at health with `wiki-mirror key add monitor`. Moved up from "later" by the November failure |
 | **Annotations** | What the parser drops today, kept beside the text: links, images, references, infobox fields, tables, math, quality signals and more; article reads return them | **Planned 2026-10-19**, [below](#article-annotations-and-the-reader); missed the 2026-11-02 build, target the 2027-01-02 build (or a hand-started rebuild) |
-| **Reader** | A thin web page on the LAN: search, results, article text with clickable links | **Planned 2026-10-19**, [below](#article-annotations-and-the-reader) |
+| **Reader** | A web portal on the LAN: search, results, article text with clickable links, and a search lab that runs one question through `lexical`, `semantic` and `hybrid` side by side | **Next** (the operator's priority, 2026-11-28). Planned 2026-10-19, [below](#part-3-the-reader); it can start against today's article reads |
 | **W2** | Semantic index, hybrid search, query-focused snippet | **In progress.** Cut decided 2026-10-19 ([D5](DECISIONS.md#d5)); the embedding run is built ([D7](DECISIONS.md#d7)); the first full run started 2026-10-20 and finished 2026-10-22; the index moved to disk and a maintenance job was added on 2026-10-23 ([D8](DECISIONS.md#d8)), with the memory (7.4-7.5 GB pinned) and semantic latency measured and the cap set to 24G; `semantic` and `hybrid` search modes were built on 2026-10-23, opt-in, with the default still `lexical` ([D10](DECISIONS.md#d10)); the [semantic catch-up](#the-semantic-catch-up) (not built; until it exists those modes answer 503 once a new month is served, which is the case from the November swap on), the fusion-weight check, making hybrid the default and the focused snippet remain |
 | **W3** | Monthly in-place updates | Designed ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)); not started; no longer targets 2026-12-02 |
 
@@ -24,11 +24,16 @@ failed (the Monthly build row above), so the unattended monthly rebuild is still
 never rebuilt by the monthly job: the [catch-up](#the-semantic-catch-up) brings it up to the new month by embedding
 only the text that changed.
 
-**The order, and why (revised 2026-11-27).** Neither annotations nor the catch-up was built before the November
+**The order, and why (revised 2026-11-28).** Neither annotations nor the catch-up was built before the November
 build, which then failed. The order now: (1) the monthly build made safe and its failures visible (done
-2026-11-27); (2) alerts, so a failure is seen in hours, not weeks (done 2026-11-28, [D12](DECISIONS.md#d12)); (3) the semantic catch-up, because from the
-November swap on `semantic` and `hybrid` answer 503 until it runs (or a three-day full re-embed); (4) annotations,
-for the 2027-01-02 build, since they change the parser and so need a full parse; (5) the rest of W3.
+2026-11-27); (2) alerts, so a failure is seen in hours, not weeks (built 2026-11-28, [D12](DECISIONS.md#d12); the
+operator has put setting up the monitor aside for now); (3) **the [reader](#part-3-the-reader), next, by the
+operator's choice**: a web portal to browse the library and to try keyword, semantic and hybrid search by hand
+(the search lab); it needs neither annotations nor the catch-up to start; (4) the semantic catch-up, after the
+2026-12-01 build, bringing the semantic index from 2026-10-01 to 2026-12-01 in one run (its first increment, the
+store it needs, shipped 2026-11-28 as [D13](DECISIONS.md#d13)); until it runs, `semantic` and `hybrid` answer 503,
+so the search lab can try them only after it; (5) annotations, for the 2027-01-02 build, since they change the
+parser and so need a full parse; (6) the rest of W3.
 
 ## Article annotations and the reader
 
@@ -165,6 +170,30 @@ banner and a `[citation needed]` position.
 
 A few server-rendered pages served by the existing API process on the same port; no JavaScript, no new
 service, no firewall change.
+
+**Next, by the operator's choice (2026-11-28):** the operator wants a clean, intelligent portal to browse the
+library and to try keyword and semantic search directly, ahead of alerts and monitoring. It starts against today's
+article reads (headings, paragraphs, lists and lead from the stored text), and gains links, infobox, references and
+the rest when annotations land.
+
+* **The search lab** (added 2026-11-28): `/reader/lab?q=` runs one question through `lexical`, `semantic` and
+  `hybrid` side by side, each column showing rank, title, section, snippet, score and the mode's own latency, with
+  hits that appear in more than one column marked, so a person can see what each mode finds and misses. It calls
+  the same search path as the API and MCP (one path behind every door). When `semantic` and `hybrid` are
+  unavailable it shows their plain reason (today: the semantic index is of 2026-10-01 until the catch-up runs).
+  A semantic or hybrid query embeds the question through the API's existing egress to the embedding server
+  ([D10](DECISIONS.md#d10)); nothing new opens. The ordinary search page takes a mode too, `lexical` by default.
+* **Existing tools considered (2026-11-28); none fits, so the reader is built:**
+  * **Kiwix** (`kiwix-serve`) serves ZIM files: the HTML and images of a separate Wikipedia export, of its own date.
+    It is a different library, not a browser for this one, and cannot call this search. It can sit beside the
+    mirror in its own container for illustrated reading, and the reader can link to it; that is an option, not a
+    dependency. zim-pro is a front end over `kiwix-serve`, so the same applies.
+  * **Qdrant's built-in dashboard** inspects collections and points, but it cannot embed a question or show an
+    article's text. It is reachable today, read-only, through an SSH tunnel to the loopback port
+    (`ssh -L 6333:localhost:6333 <box>`, then `http://localhost:6333/dashboard`); never open Qdrant's port.
+  * **Meilisearch and Manticore** are other search engines, not a UI for this one.
+  * What is borrowed instead: a small classless stylesheet (for example Pico CSS, MIT), vendored and served from
+    `'self'`, so the pages look clean without hand-written CSS; decide in review.
 
 * **Pages:** `/reader/` (a search box), `/reader/search?q=` (results: title, section, snippet, snapshot date),
   `/reader/wiki/<Title>` (the article: headings from the stored `##` lines, paragraphs, lists, the flattened
@@ -317,10 +346,35 @@ five minutes can unload bge-m3 and let small GPUs sleep, so a resume may wait a 
 ### The semantic catch-up
 
 **Goal.** After a monthly keyword build, bring the existing semantic collection up to the new month in place,
-embedding only passages whose text changed. **Done when** the 2026-11-02 snapshot is applied to
-`wikipedia_semantic_20261001` in hours rather than days, its index state's `applied_snapshot` reads `20261101`, and
-a sample of 1,000 random pages has the same point ids and `text_hash` in both collections. **Target: merged by
-2026-10-30**, beside annotation capture; run it after the 2026-11-02 build finishes.
+embedding only passages whose text changed. **Done when** the snapshot served is applied to
+`wikipedia_semantic_20261001` in hours rather than days, its index state's `applied_snapshot` reads that snapshot,
+and a verify pass finds every page of the store embedded as the store has it. **Target (revised 2026-11-28):** built
+after the 2026-12-01 build and run once from 2026-10-01 to 2026-12-01 (it was due 2026-10-30 and was not built).
+**Until it ships, do not run `wiki-mirror embed-now`:** today it would start a new three-day full run named for the
+snapshot served, holding the build lock for days.
+
+**Plan corrections (2026-11-28, from reading the code against the design below; the design is amended when the
+catch-up lands):**
+
+* A page's point ids need not be contiguous (an empty passage is skipped, and the stride cut drops chunks), so a
+  changed page's stale points are its held ids minus its new ids, not "the chunks beyond the new count".
+* The 25% safety valve needs a full counting pass before anything is embedded, and refusals exit 2 so the unit does
+  not retry them.
+* The full run's resume check counts points, which cannot see a lost write in an in-place update; the catch-up
+  ends with a verify pass over the whole store before `applied_snapshot` moves.
+* Titles for renames come from the store of the semantic index's `applied_snapshot` (kept by D13), not "the
+  previous month's store".
+* **Reading the stores' signatures is not cheap, and is unsolved.** `text_hash` and `chars` sit after the
+  compressed text in each row, so reading them walks the row's overflow pages. Measured on the box 2026-11-28: a
+  join of the two stores read 1.67 TB from disk for 53 GB of files, and even two sequential scans in page-id order
+  (`ArticleStore.iter_signatures`) read about 25 times more from disk than they returned, before each was stopped.
+  To settle before the engine is coded: take the new snapshot's page ids, revisions and hashes from the lexical
+  collection's payloads and the titles from the store's covering title index, or (with the January full parse) put
+  a signature where it is cheap to read. First check whether the amplification is real or ZFS accounting.
+* No collection setting changes during a catch-up (the full run's HNSW toggle would rebuild every segment, about
+  6 hours); no payload write for a revision-only change except `disambiguation`, which search reads.
+* The semantic collection measured 2026-11-28: 10 segments, `deleted_threshold` 0.2, so the vacuum that rewrites a
+  segment comes only once a fifth of its points have been replaced.
 
 **Why it is needed.** Today `embed` after a new keyword build would start a second full collection named for the new
 month: about three days of embedding and another 85 GB, for a month in which perhaps 3 to 10% of the text changed.
