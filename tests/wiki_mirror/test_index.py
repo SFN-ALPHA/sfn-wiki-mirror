@@ -9,7 +9,8 @@ restarts safely; a serving collection is never rebuilt over; an empty store is r
 The collection is named for its birth (`wikipedia_lexical_<born>`) and its index state file
 records `applied_snapshot`, the snapshot it reflects (docs/DESIGN.md section 12.3): the tests
 cover the names, when `applied_snapshot` is set and read, the payload's `text_hash`, the segment
-cap, and which stores and state files a swap keeps.
+cap, and which stores and state files a swap keeps, including the store the semantic index is
+paired with (D13) and the swap that deletes none because Qdrant cannot say where that alias points.
 
 See docs/DESIGN.md sections 5 and 12.
 """
@@ -35,7 +36,7 @@ from tests.fixtures.wiki_mirror_fakes import (
     memory_client,
     write_store,
 )
-from wiki_mirror import build, index
+from wiki_mirror import build, embed, index
 from wiki_mirror.build import BuildError
 from wiki_mirror.index import (
     ALIAS,
@@ -817,6 +818,164 @@ def test_run_index_swap_repeated_with_no_other_collection_keeps_just_the_one(
     _index_snapshot(tmp_path, client, "2026-10-01")
     names = {c.name for c in client.get_collections().collections}
     assert names == {"wikipedia_lexical_20261001"}
+
+
+def _pair_semantic(
+    tmp_path: Path,
+    client: QdrantClient,
+    born: str,
+    applied: str,
+    *,
+    state: str | None = None,
+) -> None:
+    """Make a semantic collection born on `born` the target of the alias, paired with `applied`.
+
+    Args:
+        tmp_path: The test's directory (the data directory is under it).
+        client: The in-memory Qdrant.
+        born: The born tag in the collection's name.
+        applied: The `applied_snapshot` its state records ("" for a run that has not completed).
+        state: Raw text for the state file instead of a valid one (to make it unreadable).
+    """
+    name = embed.collection_name(born)
+    client.create_collection(name, vectors_config=models.VectorParams(size=2, distance="Cosine"))
+    client.update_collection_aliases(
+        change_aliases_operations=[
+            models.CreateAliasOperation(
+                create_alias=models.CreateAlias(collection_name=name, alias_name=embed.ALIAS)
+            )
+        ]
+    )
+    path = embed.semantic_state_file(make_config(tmp_path).data_dir, born)
+    if state is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(state, encoding="utf-8")
+        return
+    embed._write_state(
+        path,
+        embed._EmbedState(
+            born=born,
+            last_page_id=30,
+            articles=3,
+            passages=4,
+            over_stride=0,
+            empty=0,
+            complete=bool(applied),
+            chunker=index.chunker_fingerprint(),
+            model="bge-m3",
+            dimensions=2,
+            text_form=embed.TEXT_FORM,
+            applied_snapshot=applied,
+        ),
+    )
+
+
+def _stores(tmp_path: Path) -> list[str]:
+    """The article stores in the test's `articles/` directory, by file name."""
+    return sorted(p.name for p in (tmp_path / "data" / "articles").iterdir())
+
+
+def _store_names(*tags: str) -> list[str]:
+    """The file names of the article stores of snapshots `tags`, in tag order."""
+    return [_STORE.format(tag=tag) for tag in tags]
+
+
+def test_run_index_swap_keeps_the_store_the_semantic_index_applied(tmp_path: Path) -> None:
+    client = memory_client()
+    _real_store(tmp_path, "2026-08-01")
+    _index_snapshot(tmp_path, client, "2026-08-01")
+    _pair_semantic(tmp_path, client, "20260801", "20260801")
+    for date in ("2026-09-01", "2026-10-01"):
+        _real_store(tmp_path, date)
+        _index_snapshot(tmp_path, client, date)
+    # Without the semantic pairing the third build deletes August, as the first test above shows.
+    assert _stores(tmp_path) == _store_names("20260801", "20260901", "20261001")
+    assert _collections(client) >= {"wikipedia_lexical_20260901", "wikipedia_lexical_20261001"}
+
+
+def test_run_index_swap_semantic_state_unreadable_keeps_its_born_store(tmp_path: Path) -> None:
+    client = memory_client()
+    _real_store(tmp_path, "2026-08-01")
+    _index_snapshot(tmp_path, client, "2026-08-01")
+    _pair_semantic(tmp_path, client, "20260801", "", state="{not json")
+    for date in ("2026-09-01", "2026-10-01"):
+        _real_store(tmp_path, date)
+        _index_snapshot(tmp_path, client, date)
+    assert _STORE.format(tag="20260801") in _stores(tmp_path)
+
+
+def test_run_index_swap_semantic_state_without_an_applied_snapshot_keeps_its_born_store(
+    tmp_path: Path,
+) -> None:
+    client = memory_client()
+    _real_store(tmp_path, "2026-08-01")
+    _index_snapshot(tmp_path, client, "2026-08-01")
+    _pair_semantic(tmp_path, client, "20260801", "")  # a run that never completed
+    for date in ("2026-09-01", "2026-10-01"):
+        _real_store(tmp_path, date)
+        _index_snapshot(tmp_path, client, date)
+    assert _STORE.format(tag="20260801") in _stores(tmp_path)
+
+
+def test_run_index_swap_semantic_alias_unknown_deletes_no_store_and_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = memory_client()
+    for date in ("2026-08-01", "2026-09-01"):
+        _real_store(tmp_path, date)
+        _index_snapshot(tmp_path, client, date)
+    _real_store(tmp_path, "2026-10-01")
+    real_update, real_aliases = client.update_collection_aliases, client.get_aliases
+    swapped: list[bool] = []
+
+    def update(*args: Any, **kw: Any) -> Any:
+        swapped.append(True)
+        return real_update(*args, **kw)
+
+    def aliases(*args: Any, **kw: Any) -> Any:
+        # The build asks where the keyword alias points before and during its swap; Qdrant stops
+        # answering once the swap is done, which is when the prune asks about the semantic one.
+        if swapped:
+            raise ResponseHandlingException(ConnectionError("refused"))
+        return real_aliases(*args, **kw)
+
+    monkeypatch.setattr(client, "update_collection_aliases", update)
+    monkeypatch.setattr(client, "get_aliases", aliases)
+    fake = FakeStateStore()
+    with caplog.at_level("WARNING", logger="wiki_mirror.index"):
+        _run(tmp_path, client, FakeSource(_articles(), make_snapshot("2026-10-01")), fake)
+    assert fake.state.phase == "serving"
+    assert _stores(tmp_path) == _store_names("20260801", "20260901", "20261001")
+    assert _state_file(tmp_path, "20260801").exists()
+    assert "no article store is deleted" in caplog.text
+    assert "prune_skipped_semantic_alias_unknown" in _events(caplog)
+
+
+def test_run_index_swap_without_a_semantic_index_prunes_as_before(tmp_path: Path) -> None:
+    client = memory_client()
+    _real_store(tmp_path, "2026-08-01")
+    _index_snapshot(tmp_path, client, "2026-08-01")
+    # A state file with no alias behind it is an abandoned semantic collection's: it pins nothing.
+    _pair_semantic(tmp_path, client, "20260801", "20260801")
+    client.update_collection_aliases(
+        change_aliases_operations=[
+            models.DeleteAliasOperation(delete_alias=models.DeleteAlias(alias_name=embed.ALIAS))
+        ]
+    )
+    for date in ("2026-09-01", "2026-10-01"):
+        _real_store(tmp_path, date)
+        _index_snapshot(tmp_path, client, date)
+    assert _stores(tmp_path) == _store_names("20260901", "20261001")
+
+
+def test_run_index_swap_semantic_store_newer_than_the_pair_is_not_deleted(tmp_path: Path) -> None:
+    client = memory_client()
+    _pair_semantic(tmp_path, client, "20260901", "20261101")
+    newer = _touch_store(tmp_path, "20261101")  # a later month than the build being swapped in
+    _index_snapshot(tmp_path, client, "2026-10-01")
+    # Kept by the rule that no swap deletes a store as new as itself or newer, with or without
+    # the semantic pairing; this pins that the pairing does not weaken it.
+    assert newer.exists()
 
 
 def test_run_index_a_file_that_cannot_be_deleted_is_logged_and_the_build_still_succeeds(

@@ -77,9 +77,13 @@ Non-obvious constraints:
 * **Local files follow the collections.** After a swap, the article stores and index states of
   snapshots older than the new one are deleted unless their collection is kept (the new one and
   the one it replaced, the way back until the next build starts; see `_swap_alias`): a kept
-  collection keeps the store of its `applied_snapshot`. A collection deleted early leaves its
-  store and index state for this same pruning. Newer files are never touched: they are the
-  resumable work of a build in progress.
+  collection keeps the store of its `applied_snapshot`. So does the semantic index: the store of
+  the `applied_snapshot` of the collection behind the alias `wikipedia_semantic` is kept too
+  (only the alias target, so an abandoned semantic collection pins nothing), because the
+  semantic catch-up needs it to find renamed pages (docs/DECISIONS.md D13). When Qdrant cannot
+  say where that alias points, no store or index state is deleted, and a warning says so. A
+  collection deleted early leaves its store and index state for this same pruning. Newer files
+  are never touched: they are the resumable work of a build in progress.
 * **A new store or collection needs free disk** (`min_free_disk_gb`), checked before it is
   created.
 * **The build state is written through `build.write_build_state`**; tests inject their own
@@ -165,6 +169,11 @@ SPARSE_VECTOR: Final = "lexical"
 #: Collections this module creates, and so the only ones it may delete:
 #: `wikipedia_lexical_<born>`, where the group is the born tag.
 _OWN_COLLECTION: Final = re.compile(r"^wikipedia_lexical_(\d{8})$")
+
+#: `wikipedia_semantic_<born>`, the collections the embed stage creates (`embed.collection_name`);
+#: the group is the born tag. Only read here, to name the store a semantic index with no readable
+#: state is paired with: this module never deletes or creates one.
+_SEMANTIC_COLLECTION: Final = re.compile(r"wikipedia_semantic_(\d{8})")
 
 #: What a snapshot tag looks like (`SnapshotMeta.tag`), the form `applied_snapshot` takes.
 _SNAPSHOT_TAG: Final = re.compile(r"\d{8}")
@@ -455,7 +464,7 @@ def run_index(
                 progress=lambda passages: publish(passages_indexed=passages),
             )
         kept = _swap_alias(client, name)
-        _prune_local(config, snapshot.tag, kept)
+        _prune_local(config, snapshot.tag, kept, client)
         publish(phase="serving", passages_indexed=state.passages, articles=articles)
     except Exception as exc:
         # Recorded so `status` and the health route say why the previous snapshot is still the
@@ -944,7 +953,67 @@ def _swap_alias(client: QdrantClient, name: str) -> frozenset[str]:
     return frozenset(keep)
 
 
-def _prune_local(config: MirrorConfig, new_tag: str, kept: frozenset[str]) -> None:
+def _semantic_store_tags(config: MirrorConfig, client: QdrantClient) -> frozenset[str] | None:
+    """The tags of the article stores the semantic index is paired with, or None when unknown.
+
+    The semantic index is brought up to date in place and a month later than the keyword one, so
+    it is paired with an older store than either kept keyword collection, and the catch-up needs
+    that store to detect renamed pages (docs/ROADMAP.md, "Semantic catch-up", point 6;
+    docs/DECISIONS.md D13). Only the collection the alias `wikipedia_semantic` points at counts,
+    never every `index_semantic_*.json`: nothing deletes a semantic state file, so an abandoned
+    semantic collection's state would otherwise pin its store for ever.
+
+    The store is the target's `applied_snapshot`. When its state cannot be read, or records no
+    snapshot (a run that has not completed), the store of the target's born tag is kept instead,
+    the same resolution towards keeping as for a kept lexical collection (`_prune_local`).
+
+    Args:
+        config: Service settings (`data_dir`).
+        client: A Qdrant client for the loopback server.
+
+    Returns:
+        The tags to keep: empty when there is no semantic alias, or its target is not a name the
+        embed stage creates (no state to read, nothing to pair). None when Qdrant could not say
+        where the alias points: the caller then cannot tell which store is needed.
+    """
+    # Imported here, not at the top, because `embed` imports this module (for `aliased_collection`
+    # and others): a top-level import in both directions cannot be resolved.
+    from wiki_mirror import embed
+
+    try:
+        target = next(
+            (
+                str(entry.collection_name)
+                for entry in client.get_aliases().aliases
+                if entry.alias_name == embed.ALIAS
+            ),
+            None,
+        )
+    except Exception as exc:
+        # Any failure to ask Qdrant gets the same answer, "unknown", which the caller resolves
+        # towards keeping every store; the swap has already happened, so failing the build over a
+        # disk-saving step would cost a good build. The type name is logged, never the message.
+        logger.warning(
+            "index: could not read where the alias %s points (%s), so no article store is deleted",
+            embed.ALIAS,
+            type(exc).__name__,
+            extra={"component": "index", "event": "prune_skipped_semantic_alias_unknown"},
+        )
+        return None
+    if target is None:
+        return frozenset()
+    born = _SEMANTIC_COLLECTION.fullmatch(target)
+    if born is None:
+        return frozenset()
+    info = embed.semantic_index_info(config.data_dir, target)
+    if info is not None and _SNAPSHOT_TAG.fullmatch(info.applied_snapshot):
+        return frozenset({info.applied_snapshot})
+    return frozenset({born[1]})
+
+
+def _prune_local(
+    config: MirrorConfig, new_tag: str, kept: frozenset[str], client: QdrantClient
+) -> None:
     """Delete the article stores and index states of snapshots that have dropped out of the pair.
 
     Runs after the alias swap, so a failure to delete costs disk, never correctness: it is
@@ -955,6 +1024,11 @@ def _prune_local(config: MirrorConfig, new_tag: str, kept: frozenset[str]) -> No
     its born tag but from W3 on can be newer). A kept collection whose `applied_snapshot` cannot
     be read keeps the store of its born tag instead: pruning is the one place where guessing wrong
     deletes something, so the doubt is resolved towards keeping.
+
+    The semantic index needs a store too: the one named by the `applied_snapshot` of the
+    collection behind the alias `wikipedia_semantic` (`_semantic_store_tags`, D13). When Qdrant
+    cannot say where that alias points, nothing is deleted at all, stores and index states alike,
+    and the next build prunes what this one left.
 
     Only files of snapshots *older* than the one just swapped in are candidates. A newer file is
     the resumable work of a build that has not finished (or of one run out of order), never
@@ -968,13 +1042,17 @@ def _prune_local(config: MirrorConfig, new_tag: str, kept: frozenset[str]) -> No
         config: Service settings (`data_dir`, `snapshot_identifier`).
         new_tag: The tag of the snapshot just swapped in.
         kept: The collections that remain (the new one, and the way back).
+        client: A Qdrant client for the loopback server, asked where the semantic alias points.
     """
+    semantic_tags = _semantic_store_tags(config, client)
+    if semantic_tags is None:
+        return
     born_tags = {tag for collection in kept if (tag := _born(collection)) is not None}
     store_tags = {
         applied_snapshot(config.data_dir, collection) or tag
         for collection in kept
         if (tag := _born(collection)) is not None
-    }
+    } | semantic_tags
     stores = re.compile(rf"^{re.escape(config.snapshot_identifier)}_(\d{{8}})\.db$")
     states = re.compile(r"^index_lexical_(\d{8})\.json$")
     for directory, pattern, keep_tags in (

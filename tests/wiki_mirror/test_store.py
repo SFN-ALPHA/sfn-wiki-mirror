@@ -221,6 +221,66 @@ def test_iter_articles_after_the_last_page_yields_nothing(store: ArticleStore) -
 
 
 @pytest.mark.unit
+def test_iter_signatures_page_id_order_matches_iter_articles(
+    store: ArticleStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("wiki_mirror.store._FETCH_BATCH", 3)
+    ids = [30, 10, 20, 5, 7, 99, 42, 1]
+    store.add_many(
+        [_article(page_id, f"T{page_id}", is_disambiguation=page_id % 2 == 0) for page_id in ids]
+    )
+    expected = [
+        (a.page_id, a.title, a.revision_id, a.text_hash, a.is_disambiguation)
+        for a in store.iter_articles()
+    ]
+    assert [tuple(sig) for sig in store.iter_signatures()] == expected
+    assert [row[0] for row in expected] == sorted(ids)
+
+
+@pytest.mark.unit
+def test_iter_signatures_after_seeks_past_the_checkpoint(
+    store: ArticleStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("wiki_mirror.store._FETCH_BATCH", 2)
+    store.add_many([_article(page_id, f"T{page_id}") for page_id in (1, 2, 3, 4, 5)])
+    assert [sig.page_id for sig in store.iter_signatures(after=2)] == [3, 4, 5]
+    assert list(store.iter_signatures(after=5)) == []
+
+
+@pytest.mark.unit
+def test_iter_signatures_carries_the_stored_hash_not_a_recomputed_one(
+    store: ArticleStore,
+) -> None:
+    store.add_many([_article(7, "Hashed")])
+    with store._lock, store._conn:
+        store._conn.execute("UPDATE articles SET text_hash = 12345 WHERE page_id = 7")
+    assert [sig.text_hash for sig in store.iter_signatures()] == [12345]
+
+
+@pytest.mark.unit
+def test_iter_signatures_on_an_empty_store_yields_nothing(store: ArticleStore) -> None:
+    assert list(store.iter_signatures()) == []
+
+
+@pytest.mark.unit
+def test_iter_signatures_works_on_a_readonly_store(tmp_path: Path, snapshot: SnapshotMeta) -> None:
+    path = store_path(tmp_path, snapshot)
+    built = ArticleStore.create(path, snapshot, parser_version=_PARSER)
+    built.add_many([_article(2, "Two", is_disambiguation=True), _article(1, "One")])
+    built.finalize()
+    built.close()
+    served = ArticleStore.open(path, readonly=True)
+    try:
+        signatures = list(served.iter_signatures())
+    finally:
+        served.close()
+    assert signatures == [
+        (1, "One", 1, text_hash("Body of One at revision 1."), False),
+        (2, "Two", 1, text_hash("Body of Two at revision 1."), True),
+    ]
+
+
+@pytest.mark.unit
 def test_chunks_done_round_trips_through_a_reopen(tmp_path: Path, snapshot: SnapshotMeta) -> None:
     path = store_path(tmp_path, snapshot)
     first = ArticleStore.create(path, snapshot, parser_version=_PARSER)

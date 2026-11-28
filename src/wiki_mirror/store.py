@@ -63,13 +63,14 @@ import sqlite3
 import threading
 from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 
 import zstandard
 
 from wiki_mirror.records import Article, SnapshotMeta, normalise_title, text_hash
 
 __all__ = [
+    "ArticleSignature",
     "ArticleStore",
     "StoreError",
     "snapshot_from_json",
@@ -138,6 +139,20 @@ _ARTICLE_COLUMNS: Final = (
 
 class StoreError(RuntimeError):
     """The file is not an article store this code can use."""
+
+
+class ArticleSignature(NamedTuple):
+    """What identifies an article's stored text, without the text.
+
+    `ArticleStore.iter_signatures` yields these for the semantic catch-up's diff against the
+    index. Field types match `records.Article`; `text_hash` is the stored signed 64-bit integer.
+    """
+
+    page_id: int
+    title: str
+    revision_id: int
+    text_hash: int
+    is_disambiguation: bool
 
 
 def store_path(data_dir: Path, snapshot: SnapshotMeta) -> Path:
@@ -534,6 +549,36 @@ class ArticleStore:
                 return
             yield from batch
             last = batch[-1].page_id
+
+    def iter_signatures(self, after: int | None = None) -> Iterator[ArticleSignature]:
+        """Every article's signature in ascending page-id order, without its text.
+
+        The cheap scan behind the semantic catch-up's diff (docs/ROADMAP.md): it reads five
+        small columns by keyset on page id, in bounded batches like `iter_articles`, but never
+        touches the zstd blob and runs no redirect query, so it costs a fraction of the CPU
+        across millions of rows and holds no more than one batch in memory.
+
+        Args:
+            after: Resume point: only articles with a page id strictly greater than this (a
+                checkpointed caller passes the last page id it finished). None starts from the
+                beginning.
+
+        Yields:
+            One `ArticleSignature` per article, with the `text_hash` as stored.
+        """
+        last = -1 if after is None else after
+        while True:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT page_id, title, revision_id, text_hash, is_disambiguation"
+                    " FROM articles WHERE page_id > ? ORDER BY page_id LIMIT ?",
+                    (last, _FETCH_BATCH),
+                ).fetchall()
+            if not rows:
+                return
+            for row in rows:
+                yield ArticleSignature(row[0], row[1], row[2], row[3], bool(row[4]))
+            last = rows[-1][0]
 
     def count(self) -> int:
         """Number of articles stored."""

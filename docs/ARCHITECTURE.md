@@ -69,7 +69,10 @@ command too, for resuming a failed one by hand.
   serving (the debris of a failed build, and the previous way back), so Qdrant holds at most two keyword indexes
   ([D11](DECISIONS.md#d11)). It does so only when the alias target is one the API can serve; with the alias missing
   or its target not servable it deletes nothing. After the alias swap, article stores and index states older than
-  the serving snapshot and the one kept as the way back are deleted, and so are Qdrant's superseded collections.
+  the serving snapshot and the one kept as the way back are deleted, and so are Qdrant's superseded collections,
+  except the article store the semantic index is paired with (the `applied_snapshot` of the collection behind the
+  alias `wikipedia_semantic`, [D13](DECISIONS.md#d13)); if Qdrant cannot say where that alias points, no local file
+  is deleted.
 
 ### The embedding run
 

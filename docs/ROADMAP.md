@@ -329,8 +329,9 @@ month: about three days of embedding and another 85 GB, for a month in which per
 carries what the catch-up compares: a point id worked out from the page id and chunk number
 (`records.passage_point_id`), and a payload with `page_id`, `revision_id`, `chunk` and the article's `text_hash`.
 The keyword build's cleanup touches only `wikipedia_lexical_*` collections and `index_lexical_*` state files, so it
-never deletes the semantic collection or its state, and it keeps the previous month's article store for one more
-build.
+never deletes the semantic collection or its state. Since 2026-11-28 it also keeps the article store the semantic
+index is paired with (point 6, [D13](DECISIONS.md#d13)), so the store the catch-up compares titles against survives
+however many builds pass first.
 
 **Design.**
 
@@ -360,7 +361,8 @@ build.
 5. **A safety valve.** If more than 25% of articles show changed text, stop before embedding anything and say
    so. That many changes means the text itself changed (a parser or sanitizer change), and an in-place re-embed of
    most of the index should be a deliberate `embed --full`, not a side effect.
-6. **Pruning keeps what the semantic index reflects.** `_prune_local` also keeps the article store named by
+6. **Pruning keeps what the semantic index reflects.** *Built 2026-11-28 ([D13](DECISIONS.md#d13)), ahead of the
+   rest.* `_prune_local` also keeps the article store named by
    the semantic collection's `applied_snapshot`, so a keyword build can never delete the store that a not yet
    caught-up semantic index pairs with.
 7. **Run by hand the first time.** After the 2026-11-02 build, the operator runs `wiki-mirror embed-now` and

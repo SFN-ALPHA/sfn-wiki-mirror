@@ -11,6 +11,8 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Added
 
+- `ArticleStore.iter_signatures`: every article's page id, title, revision id, stored `text_hash` and disambiguation
+  flag in page-id order, without reading or decompressing its text, for the coming semantic catch-up's diff.
 - **Search modes** ([D10](docs/DECISIONS.md#d10), [docs/API.md](docs/API.md#post-v1wikisearch)):
   `POST /v1/wiki/search` and the MCP `wiki_search` tool take `mode`: `lexical` (the default, unchanged), `semantic` or
   `hybrid`. Every mode returns the same reply and result shape; the reply's `mode` names the one that answered, and
@@ -92,6 +94,12 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Changed
 
+- A keyword build's prune now also keeps the article store the semantic index is paired with
+  ([D13](docs/DECISIONS.md#d13)): the store named by the `applied_snapshot` of the collection behind the alias
+  `wikipedia_semantic` (its born tag's store when that state is unreadable). The coming in-place catch-up needs it to
+  detect renamed pages, and the build of 2026-12-01 would otherwise have deleted the store of 2026-10-01. When Qdrant
+  cannot say where that alias points, the build deletes no store or index state, logs a warning
+  (`prune_skipped_semantic_alias_unknown`) and still succeeds. No `deploy/FORMAT` change.
 - A `held`, `failed` or `rolled_back` update now turns health `degraded` (it was reporting only before); a `held` one
   stays so until a person accepts it. The `update` object of the health body gains `deferred_since`.
 - The operator command's API calls use `curl --fail-with-body` (curl 7.76 or newer; Debian 12 has 7.88) in place of

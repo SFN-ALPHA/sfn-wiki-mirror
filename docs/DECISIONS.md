@@ -22,6 +22,7 @@ only the conclusion, and say what was accepted as a cost.
 | [D10](#d10) | 2026-10-23 | Search modes: lexical, semantic and hybrid, one result shape; the API embeds the question, with its own key |
 | [D11](#d11) | 2026-11-27 | A build deletes the keyword collections that are not serving before it creates its own; the rollback copy lives only between builds |
 | [D12](#d12) | 2026-11-28 | Alerts are pulled: a monitor polls health, and `status` is the one signal; a bad code update, a long deferral and a stalled build now count |
+| [D13](#d13) | 2026-11-28 | The semantic index's store is kept: a build's prune also keeps the article store the semantic index is paired with |
 
 <a id="d1"></a>
 ## D1 - 2026-10-16 - A local Wikipedia mirror
@@ -672,3 +673,45 @@ down, which a box cannot report itself.
   right: nothing is served.
 * **No change to the network posture.** The monitor connects in from the LAN like any client, with a key of its own
   (`wiki-mirror key add monitor`), which can be revoked alone.
+
+<a id="d13"></a>
+## D13 - 2026-11-28 - The semantic index's store is kept: a build's prune also keeps the article store it is paired with
+
+**Decision.** After a keyword build swaps in its collection, the prune of local files (`index._prune_local`) keeps
+one more article store besides those of the two kept keyword collections: the store named by the `applied_snapshot`
+in the state file of the collection behind the alias `wikipedia_semantic`. When that state is unreadable or records
+no snapshot, it keeps the store of the target's born tag (the date in its name) instead. With no semantic alias it
+prunes exactly as before. When Qdrant cannot say where the alias points, the prune deletes no store and no index
+state, logs a warning (`prune_skipped_semantic_alias_unknown`, with the exception's type and nothing else), and the
+build still succeeds; the next build prunes what this one left. Only the alias target counts, never every
+`index_semantic_*.json`. There is no `deploy/FORMAT` change: nothing stored changes shape,
+only which old files survive.
+
+**Reasoning.** The semantic index is brought up to date in place, a month or more after the keyword one
+([ROADMAP.md](ROADMAP.md), "Semantic catch-up"), so it is paired with an older store than either kept keyword
+collection, and the catch-up needs that store to detect renamed pages: a moved page keeps its `text_hash`, but its
+vectors carry the old title, and only the old store says what the title was. **Measured on the box, 2026-11-28:** the
+semantic index (`wikipedia_semantic_20261001`) is paired with the snapshot of 2026-10-01; the November build kept
+`20261101` and `20261001`; the next build (2026-12-01, 23:05) would keep `20261201` and `20261101` and delete the
+`20261001` store, so the catch-up would have to re-embed every page whose revision moved instead. **Alias only:**
+nothing deletes a semantic state file, so reading every `index_semantic_*.json` would let an abandoned semantic
+collection's state pin its store for ever. **Unknown means keep:** the prune runs after the swap, so a failure to
+delete costs disk, never correctness; guessing wrong deletes the one file that cannot be rebuilt without the
+snapshot download.
+
+**Alternatives considered.**
+
+* **Keep a third keyword collection's store (the last three months).** Rejected: it keeps a store the pairing does
+  not name, and the pairing can drift further than any fixed count of months.
+* **Have the catch-up re-embed every page whose `revision_id` moved when the store is gone** (the fallback in the
+  roadmap). Kept as the fallback, but rejected as the plan: it re-embeds a few hundred thousand pages to find the few
+  that were renamed.
+
+**Consequences.**
+
+* **Accepted:** one more article store on disk while the semantic index lags the keyword one. It is released by the
+  next build after the catch-up moves `applied_snapshot`.
+* **Accepted:** a build that cannot read the semantic alias keeps every old store until the next build, and says so
+  in the log.
+* **The catch-up will amend this decision** when it lands: it moves the semantic `applied_snapshot` forward, which
+  moves the pinned store with it, and may change how the store is found.
