@@ -422,8 +422,15 @@ however many builds pass first.
 7. **Run by hand the first time.** After the 2026-11-02 build, the operator runs `wiki-mirror embed-now` and
    reads the counts it logs. W3 chains it after the keyword update so it runs unattended.
 
-**Cost.** Expected churn is 0.3 to 1 million passages a month ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)),
-which is about 30 minutes to two hours at the 175 passages/s measured on the first run.
+**Cost.** Expected churn was 0.3 to 1 million passages a month ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)).
+**Measured 2026-11-28, October to November** (both stores compared page by page): 888,717 articles changed text
+(12.25% of 7,256,393), and they carry 6.68 billion of the 30.08 billion characters (22%), because edits favour long
+articles; 19,602 were added, 8,358 removed, 1,863 renamed with the same text, and 692,541 have a new revision with
+the same text (no work). Re-embedding whole changed pages would be about 9.4 million passages, some 15 hours at the
+175 passages/s of the first run, for one month. So the catch-up reuses vectors: the cut is heading-aware and
+sections never merge, so an edit re-cuts only its own section, and a changed page's chunks whose text is unchanged
+keep their vectors; only new chunk text is embedded. The 25% safety valve, which counts articles, also needs
+revisiting: one month measured 12.25%, so a two-month gap could near it.
 
 **What it relies on.** Annotation capture must leave the stored text byte-identical (Part 1 above). If it did not,
 every `text_hash` would change and the safety valve would stop the catch-up.
