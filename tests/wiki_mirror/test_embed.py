@@ -24,7 +24,9 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
+import stat
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -1218,6 +1220,40 @@ def test_state_catchup_fields_round_trip(tmp_path: Path) -> None:
         catchup_deleted=1,
     )
     embed._write_state(path, state)
+    assert embed._read_state(path, "20261001") == state
+
+
+def test_write_state_fsyncs_the_file_before_the_rename_and_the_directory_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _state_file(tmp_path)
+    seen: list[tuple[bool, bool, bool]] = []
+    real_fsync = os.fsync
+
+    def spy(descriptor: int) -> None:
+        # Real files, the real fsync: only what exists on disk at each call is recorded.
+        is_directory = stat.S_ISDIR(os.fstat(descriptor).st_mode)
+        seen.append((is_directory, path.exists(), path.with_suffix(".json.tmp").exists()))
+        real_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", spy)
+    state = embed._EmbedState(
+        born="20261001",
+        last_page_id=1,
+        articles=1,
+        passages=2,
+        over_stride=0,
+        empty=0,
+        complete=False,
+        chunker=index.chunker_fingerprint(),
+        model="bge-m3",
+        dimensions=DIMS,
+        text_form=TEXT_FORM,
+    )
+    embed._write_state(path, state)
+    # The file: before the rename, so the state file does not exist yet and the temp file does.
+    # The directory: after it, so the rename is on disk. Nothing else is flushed.
+    assert seen == [(False, False, True), (True, True, False)]
     assert embed._read_state(path, "20261001") == state
 
 

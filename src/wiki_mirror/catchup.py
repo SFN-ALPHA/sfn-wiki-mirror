@@ -1,14 +1,68 @@
 """The semantic catch-up: bring the semantic collection to a newer month in place, reusing vectors.
 
-For now this module holds only the pure core, `reconcile`: given one page's article in the new
-store, the same page in the store the vectors reflect, and the points the collection holds for the
-page, it says which points to keep, move, embed and delete. It does no I/O: no Qdrant, no store, no
-embedding server. The engine that plans a catch-up over the two stores, applies it window by
-window, verifies it and finishes it lands in this module next, on top of `reconcile` and the
-contract changes in `embed` (`embed_hash`, `semantic_payload`, `embeddable_passages`, the
-`catchup_*` state fields, `EmbedRefused`).
+`run_catch_up` takes the collection the alias `wikipedia_semantic` points at, which reflects the
+snapshot A (its state's `applied_snapshot`), to the snapshot T the keyword index serves, and
+embeds only text that is really new; `choose_mode` says whether a run should be that, a full run
+(`embed.run_embed`) or nothing. The `embed` command (`__main__`) calls both, with the article
+store of T (`embed.open_source_store`). At the core is `reconcile`, a pure function: given one
+page's article in the new store, the same page in the store the vectors reflect, and the points
+the collection holds for the page, it says which points to keep, move, embed and delete. The
+engine around it does the I/O in four phases, each resumable from the state file
+(`state/index_semantic_<born>.json`, the `catchup_*` fields of `embed._EmbedState`):
 
-Non-obvious constraints:
+1. **Plan.** Two sequential streams, the signatures of A's store and T's store, are merged in
+   page-id order into a change list (`state/catchup_<born>_<A>_<T>.list`, one line per page that
+   needs work), after the safety valve, the disk floor and the base point count have passed.
+   Nothing is written before then. A target that changes while a catch-up is pending is planned
+   again, and its list is united with every page of the old one.
+2. **Apply.** Windows of consecutive listed pages are built (articles from both stores, the
+   points Qdrant holds, `reconcile`, the vectors of the moves) and their texts sent for embedding
+   while earlier windows are written, strictly in window order: upsert, payload updates, deletes,
+   then the checkpoint. The next window is built while the previous one is written.
+3. **Verify.** Qdrant is asked what it holds for every listed page (payloads only: a lost write
+   leaves a point with the old text hash, revision or flag), for a sample of unlisted pages, and
+   for the exact point count. A block of pages that disagrees is reconciled again at once and read
+   again; a second disagreement refuses. A count that is off with every page right (a lost upsert
+   of a brand-new point id, which no payload read can find) applies the whole list once more, and
+   a second wrong count refuses. Verify has no checkpoint (see below), and when it is clean the
+   catch-up waits `_SETTLE_SECONDS` and counts again before it finishes.
+4. **Finish.** The state moves to `applied_snapshot` T and the catch-up fields are cleared.
+
+Non-obvious constraints of the engine:
+
+* **Verify always starts from the first listed page, and `applied_snapshot` moves only after a
+  settling wait.** A write acknowledged with `wait=True` can be lost in a power cut until Qdrant
+  and the file system flush it (the premise of `embed._verified_checkpoint`). A verify that
+  remembered how far it had read would, after such a cut, resume past pages whose confirmed
+  writes were lost, and the catch-up would be recorded done over them; for a renamed page that
+  leaves vectors made under the old title beside the new text's hash, which the next catch-up
+  would trust as sources (the `reconcile` invariant). So a crash in verify costs one more pass,
+  and the final recount happens after the flush interval has passed.
+
+* **The diff reads the two stores, never Qdrant, and never page by page.** A merged signature
+  pass is a few minutes of sequential reads; per-page lookups or a join of the stores were
+  measured at 1.67 TB of disk reads on the reference box. Qdrant is read per listed page only,
+  through the `page_id` payload index, so what the collection really holds decides every write.
+* **The collection is never recreated, updated or re-aliased.** The alias already points at it
+  and keeps its born name (`wikipedia_semantic_<born>`); an HNSW parameter change would rebuild
+  every segment. The only writes are upsert, set-payload and delete on points of listed pages.
+* **Everything is resumable and idempotent.** The checkpoint moves only after a window's last
+  write returned, every write is idempotent (point ids and contents are functions of the text),
+  and `reconcile` works from what is held, so a window repeated after a crash costs reads and, at
+  most, a few embeddings that were already done.
+* **The valve counts pages that need real work**: text changed, renamed, added or removed, not
+  payload-only changes (a disambiguation flip). A systematic change (parser, sanitizer, title
+  rule) touches nearly every page and shows as changed or renamed; a truncated target store shows
+  as removed pages, and applying it would delete half the collection.
+* **Memory is bounded** (the embed unit has `MemoryMax=2G`): the list is streamed, a window holds
+  at most about `4 x embedding_batch` vectors (texts to embed plus moves, a few pages over), and
+  `windows_queued` windows exist at once.
+* **A revision-only change is not listed.** A page whose text, title and disambiguation flag are
+  unchanged needs no vector or payload work for search; its points keep the old `revision_id`,
+  which no search path reads (the revision shown comes from the article store).
+* **Logs and errors carry counts and page ids**, never a title or text (titles are content).
+
+Non-obvious constraints of `reconcile`:
 
 * **Reuse is keyed on the exact embedded text, not on chunk numbers.** A vector is a function of
   `embed.passage_embedding_text` (title, heading and passage). A heading-aware cut renumbers every
@@ -45,19 +99,174 @@ See docs/DESIGN.md section 12.6 and docs/ROADMAP.md, "The semantic catch-up".
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import Any
+import asyncio
+import contextlib
+import heapq
+import itertools
+import json
+import logging
+import math
+import os
+import random
+import shutil
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable, Generator, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field, replace
+from functools import partial
+from operator import itemgetter
+from pathlib import Path
+from typing import IO, Any, Final, Literal, NamedTuple
 
-from wiki_mirror.embed import embed_hash, embeddable_passages, semantic_payload
-from wiki_mirror.records import Article, passage_point_id
+from qdrant_client import QdrantClient, models
+from qdrant_client.http.exceptions import ResponseHandlingException
+
+from wiki_mirror.build import ensure_free_space
+from wiki_mirror.config import MirrorConfig
+from wiki_mirror.embed import (
+    _COUNT_TIMEOUT_SECONDS,
+    _OWN_COLLECTION,
+    _PROGRESS_SECONDS,
+    _UPSERT_POINTS,
+    _WINDOWS_QUEUED,
+    SEGMENT_DISK_FACTOR,
+    SEMANTIC_MAX_SEGMENT_KB,
+    SEMANTIC_OPTIMIZATION_THREADS,
+    TEXT_FORM,
+    Embedder,
+    EmbedError,
+    EmbedRefused,
+    _alias_target,
+    _duration,
+    _EmbedState,
+    _fsync_directory,
+    _read_state,
+    _refuse_unless_same_vectors,
+    _start_requests,
+    _write_state,
+    checked_vectors,
+    collection_name,
+    embed_hash,
+    embeddable_passages,
+    semantic_payload,
+    semantic_state_file,
+)
+from wiki_mirror.index import _UPSERT_ATTEMPTS, _UPSERT_RETRY_SECONDS, chunker_fingerprint
+from wiki_mirror.records import Article, ArticleSource, passage_point_id
+from wiki_mirror.store import ArticleSignature, ArticleStore, StoreError
 from wiki_mirror.text.sanitize import Chunk
 
 __all__ = [
+    "CatchUpReport",
     "HeldPoint",
+    "Mode",
     "PageOps",
+    "choose_mode",
     "reconcile",
+    "run_catch_up",
 ]
+
+logger = logging.getLogger("wiki_mirror.catchup")
+
+#: What `choose_mode` decides: embed everything into a new collection, bring the existing one
+#: forward, or leave it be.
+Mode = Literal["full", "catch_up", "nothing"]
+
+#: The most that may be added, removed, renamed or changed in text, as a share of the old store's
+#: articles, before a catch-up refuses to plan (`_plan`). Measured on the reference box
+#: (2026-11-29, M0): 12.25% of the articles changed their text between the October and November
+#: snapshots, and October to December is expected at 20% to 25%. A parser, sanitizer or title
+#: change touches nearly every article, and a truncated target store shows as mass removal;
+#: 40% sits between the two with room either side. No override: past it, the remedy is a full run.
+_VALVE_FRACTION: Final = 0.40
+
+#: The embed trip (`_check_trip`): once the passages written so far (`catchup_embedded` +
+#: `catchup_moved` + `catchup_kept`, persisted in the state, so a rerun after a trip refuses at
+#: once) reach `_TRIP_AFTER_PASSAGES`, refuse if more than `_TRIP_FRACTION` of them needed an
+#: embedding. 180,000 is about 20,000 changed pages at M5's 8.9 new passages a changed page
+#: (2026-11-29, 30,235 sampled pages, October to November: 32,343 passages on 3,633 changed
+#: pages), enough for the ratio to settle. M5 measured 20.3% embedded; 60% is three times that.
+#: It catches a change that alters most chunks without changing most pages' text hashes much,
+#: which the valve cannot see before any text is cut. The counters also hold the passages of
+#: added and renamed pages (every one an embedding); those cluster late in page-id order (new
+#: pages have the highest ids) and are a small share (M0: 19,602 added and 1,863 renamed pages
+#: against 888,717 changed in text).
+_TRIP_AFTER_PASSAGES: Final = 180_000
+_TRIP_FRACTION: Final = 0.60
+
+#: How long to wait, after verify is clean and the count right, before the catch-up is recorded
+#: as done, so that what verify read is on disk and not only acknowledged. Qdrant flushes its
+#: segments every `flush_interval_sec` (default 5 s) and ZFS commits a transaction group every
+#: `zfs_txg_timeout` (default 5 s); 60 s is those two with a wide margin. A write acknowledged
+#: with `wait=True` can be lost in a power cut until then (the premise of
+#: `embed._verified_checkpoint`), and a catch-up that moved `applied_snapshot` over a lost
+#: write would carry the loss into every later month. The count is taken again after the wait.
+_SETTLE_SECONDS: Final = 60.0
+
+#: Unlisted pages whose points are checked in verify (`_audit_residue`). A sample of this size
+#: finds damage on one page in a thousand with high odds and costs a few seconds.
+_AUDIT_PAGES: Final = 1_000
+
+#: Most listed pages in one window (the commit unit). A window closes sooner once it holds
+#: `_WINDOW_VECTOR_BATCHES` requests' worth of vectors: most changed pages need only a few
+#: embeddings (M5: 1.8 a changed page), so the full run's 64 articles would starve the embedder.
+_WINDOW_PAGES: Final = 256
+
+#: A window closes once it holds this many embedding requests' worth of vectors (`embedding_batch`
+#: texts each): texts to embed plus vectors read for moves, both held in memory until committed.
+_WINDOW_VECTOR_BATCHES: Final = 4
+
+#: Listed pages whose held points are read by one scroll while a window is built: small enough
+#: that the pages read past the point where a window closes (and read again for the next) stay few.
+_SCROLL_PAGES: Final = 64
+
+#: Points per scroll request. A payload is some 150 bytes, so a request stays a few hundred KB.
+_SCROLL_POINTS: Final = 1_000
+
+#: Points per retrieve request: a vector is about 10 KB as JSON, as in `embed._UPSERT_POINTS`.
+_RETRIEVE_POINTS: Final = 128
+
+#: Payload updates per `batch_update_points` request, and point ids per delete request.
+_PAYLOAD_OPERATIONS: Final = 256
+_DELETE_POINTS: Final = 1_000
+
+#: Bytes in the "KB" of Qdrant's `max_segment_size` (1024), and in the "GB" of
+#: `build.ensure_free_space` (1024 cubed), as in `maintain._REBUILD_ROOM_GB`.
+_QDRANT_KB_BYTES: Final = 1024
+_GB_BYTES: Final = 1024**3
+
+#: Free disk, in GB beyond the floor, that a catch-up needs: every rewritten point moves into an
+#: appendable segment, and the worst transient is the optimizer vacuuming
+#: `SEMANTIC_OPTIMIZATION_THREADS` segments at once, each writing a new segment of up to the cap
+#: (`SEGMENT_DISK_FACTOR` times it on disk) before it deletes the old ones. Derived like
+#: `maintain._REBUILD_ROOM_GB`, so it follows the cap: about 24.2 GB, 25 rounded up.
+_ROOM_GB: Final = math.ceil(
+    SEMANTIC_OPTIMIZATION_THREADS
+    * SEMANTIC_MAX_SEGMENT_KB
+    * _QDRANT_KB_BYTES
+    * SEGMENT_DISK_FACTOR
+    / _GB_BYTES
+)
+
+#: The kinds a change-list line carries. `added`, `removed` and `changed` (text) and `renamed`
+#: (title only) and `disambiguation` (flag only) are what the two stores differ by; `recheck` is a
+#: page that only the old list of a superseded target named (`_plan`).
+_KINDS: Final = ("added", "removed", "changed", "renamed", "disambiguation", "recheck")
+
+#: Kinds that need an embedding or a deletion, counted by the valve. A disambiguation flip only
+#: rewrites payloads.
+_VALVE_KINDS: Final = ("added", "removed", "changed", "renamed")
+
+#: The phases a pending catch-up's state can be in (`embed._EmbedState.catchup_phase`).
+_PHASES: Final = ("apply", "verify")
+
+#: The prefix and suffix of a change list's file name, `catchup_<born>_<A>_<T>.list`.
+_LIST_PREFIX: Final = "catchup_"
+_LIST_SUFFIX: Final = ".list"
+
+#: Pages compared between looks at the clock while planning, so the loop does not call it per page.
+_PLAN_CLOCK_EVERY: Final = 10_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,3 +456,1806 @@ def _stored_payload(page_id: int, point: HeldPoint) -> dict[str, Any]:
     if point.embed_hash is not None:
         payload["embed_hash"] = point.embed_hash
     return payload
+
+
+# -- choosing the mode ----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Resolved:
+    """The semantic collection a catch-up works on, and the state file that describes it."""
+
+    #: The concrete collection the alias `wikipedia_semantic` points at.
+    name: str
+    #: Its born tag: the `<born>` of `name`, which also names its state file.
+    born: str
+    state: _EmbedState
+    state_path: Path
+
+
+def choose_mode(
+    config: MirrorConfig, client: QdrantClient, target_store: ArticleSource, *, full: bool
+) -> Mode:
+    """Decide whether the semantic index needs a full run, a catch-up, or nothing.
+
+    The first row that applies wins:
+
+    1. `full` (the operator's `--full`): `"full"`.
+    2. `wikipedia_semantic_<T>` exists with an incomplete state: `"full"`, which resumes that
+       explicit full run.
+    3. The alias `wikipedia_semantic` is not set: `"full"`, the first run.
+    4. The alias's collection has no readable, complete state: refuse.
+    5. Its vectors were made with other settings than the configuration's: refuse.
+    6. Its `applied_snapshot` is later than T (the keyword index was rolled back): refuse.
+    7. It reflects T and no catch-up is pending: `"nothing"`.
+    8. The article store of its `applied_snapshot` does not open: refuse.
+    9. Otherwise `"catch_up"`.
+
+    Args:
+        config: Service settings (`data_dir`, `snapshot_identifier`, the embedding settings).
+        client: A Qdrant client for the loopback server.
+        target_store: The store of T, the snapshot the keyword index serves.
+        full: The operator asked for a full run.
+
+    Returns:
+        What to run.
+
+    Raises:
+        EmbedRefused: Rows 4, 5, 6 and 8. The message names the way out, usually `embed --full`.
+    """
+    tag = target_store.snapshot.tag
+    if full:
+        return "full"
+    if client.collection_exists(collection_name(tag)):
+        own = _read_state(semantic_state_file(config.data_dir, tag), tag)
+        if own is not None and not own.complete:
+            return "full"
+    if _alias_target(client) is None:
+        return "full"
+    state = _resolve(config, client, tag).state
+    if state.applied_snapshot == tag and not state.catchup_target:
+        return "nothing"
+    _open_old_store(config, state.applied_snapshot).close()
+    return "catch_up"
+
+
+def _resolve(config: MirrorConfig, client: QdrantClient, tag: str) -> _Resolved:
+    """The collection the alias points at and its state, if a catch-up to `tag` may use them.
+
+    The rows 4 to 6 of `choose_mode`, shared with `run_catch_up` so a catch-up started without
+    `choose_mode` is held to the same conditions.
+
+    Raises:
+        EmbedRefused: There is no alias, the collection is not one this stage created, its state
+            is unreadable or not complete, its settings differ from the configuration's, or it
+            reflects a snapshot later than `tag`.
+    """
+    name = _alias_target(client)
+    if name is None:
+        msg = (
+            "there is no semantic collection to bring forward (the alias is not set); "
+            "run `embed --full`"
+        )
+        raise EmbedRefused(msg)
+    found = _OWN_COLLECTION.fullmatch(name)
+    state = None
+    state_path = semantic_state_file(config.data_dir, found[1] if found else "")
+    if found is not None:
+        state = _read_state(state_path, found[1])
+    if state is None or not state.complete or not state.applied_snapshot:
+        msg = (
+            f"{name} has no readable, complete state ({state_path.name}), so what its vectors "
+            "reflect is unknown; run `embed --full`"
+        )
+        raise EmbedRefused(msg)
+    wanted = _EmbedState(
+        born=state.born,
+        last_page_id=-1,
+        articles=0,
+        passages=0,
+        over_stride=0,
+        empty=0,
+        complete=False,
+        chunker=chunker_fingerprint(),
+        model=config.embedding_model,
+        dimensions=config.embedding_dimensions,
+        text_form=TEXT_FORM,
+    )
+    try:
+        _refuse_unless_same_vectors(state, wanted, name, state_path)
+    except EmbedError as exc:
+        msg = f"{exc}; `embed --full` builds a new collection with the current settings"
+        raise EmbedRefused(msg) from exc
+    # Snapshot tags are `YYYYMMDD`, which compare as dates do.
+    if state.applied_snapshot > tag:
+        msg = (
+            f"{name} reflects snapshot {state.applied_snapshot}, later than the {tag} the "
+            "keyword index serves (it was rolled back); run `embed --full` to rebuild from it"
+        )
+        raise EmbedRefused(msg)
+    return _Resolved(name, state.born, state, state_path)
+
+
+def _open_old_store(config: MirrorConfig, applied: str) -> ArticleStore:
+    """Open the article store of the snapshot the collection reflects.
+
+    The catch-up reads the old text from it, to tell which held point was made from which
+    passage (`reconcile`) and what changed. It is required: with no weaker fallback, a missing
+    store means a full run.
+
+    Args:
+        config: Service settings.
+        applied: The collection's `applied_snapshot`.
+
+    Returns:
+        The store, read-only; the caller closes it.
+
+    Raises:
+        EmbedRefused: No complete store of that snapshot is under `data_dir`.
+    """
+    # Imported here, not at the top, as in `embed.open_source_store`: `serving` follows the
+    # semantic alias and so imports `embed`.
+    from wiki_mirror.serving import open_store_for_snapshot
+
+    try:
+        return open_store_for_snapshot(config, applied)
+    except StoreError as exc:
+        msg = (
+            f"the article store of snapshot {applied}, which the semantic collection reflects, "
+            f"cannot be opened ({exc}); a catch-up needs it to tell what changed, so run "
+            "`embed --full`"
+        )
+        raise EmbedRefused(msg) from exc
+
+
+# -- the report -----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CatchUpReport:
+    """What a catch-up did, or on a dry run would do: counts only, nothing about any page."""
+
+    #: `"catch_up"`, or `"nothing"` when the collection already reflects the target.
+    mode: Mode
+    #: The snapshot tag the collection is brought to.
+    target: str
+    #: The snapshot tag the collection reflected when the run began.
+    applied: str
+    #: Listed pages by kind (`_KINDS`); empty when nothing was planned.
+    listed: dict[str, int]
+    #: Vectors embedded, vectors moved to another point id, points kept under their id with a new
+    #: payload, and points deleted. Cumulative over every run of this catch-up, as the state holds.
+    embedded: int
+    moved: int
+    kept: int
+    deleted: int
+    #: The exact number of points in the collection: at the end of the run, or before it on a
+    #: dry run.
+    passages: int
+    #: Seconds this run took, by the injected clock.
+    seconds: float
+    #: Nothing was written.
+    dry_run: bool
+
+
+def _report(
+    state: _EmbedState,
+    target: str,
+    applied: str,
+    listed: dict[str, int],
+    passages: int,
+    seconds: float,
+    *,
+    dry_run: bool,
+) -> CatchUpReport:
+    """A report of a catch-up that planned or ran, with the counters the state holds."""
+    return CatchUpReport(
+        mode="catch_up",
+        target=target,
+        applied=applied,
+        listed=dict(listed),
+        embedded=state.catchup_embedded,
+        moved=state.catchup_moved,
+        kept=state.catchup_kept,
+        deleted=state.catchup_deleted,
+        passages=passages,
+        seconds=seconds,
+        dry_run=dry_run,
+    )
+
+
+# -- the change list ------------------------------------------------------------------------------
+
+
+class _Entry(NamedTuple):
+    """One line of the change list: a page that needs work."""
+
+    page_id: int
+    #: One of `_KINDS`.
+    kind: str
+    #: The page's `text_hash`, `revision_id` and disambiguation flag in the target store; None
+    #: when the page is not in it. The payload of every point of a listed page ends up with
+    #: exactly these (`index.passage_payload`), so verify can judge a page from its points'
+    #: payloads without reading either store, a renamed or flag-only page included (its
+    #: `text_hash` does not change, but its revision and flag do, or its embed hash does).
+    target_hash: int | None
+    target_revision: int | None
+    target_disambiguation: bool | None
+
+
+@dataclass(frozen=True)
+class _ListHeader:
+    """The first line of a change list: which catch-up it belongs to and how big it is."""
+
+    #: The snapshot tag the collection reflected when the list was planned (A).
+    applied: str
+    #: The snapshot tag it is brought to (T).
+    target: str
+    #: Listed pages by kind.
+    counts: dict[str, int]
+    #: The unlisted pages verify audits, ascending (`_AUDIT_PAGES`, chosen by the plan).
+    audit: tuple[int, ...]
+
+    @property
+    def total(self) -> int:
+        """The number of listed pages."""
+        return sum(self.counts.values())
+
+    def as_json(self) -> str:
+        """The header line, without its newline."""
+        return json.dumps(
+            {
+                "applied": self.applied,
+                "target": self.target,
+                "counts": self.counts,
+                "audit": list(self.audit),
+            }
+        )
+
+
+def _list_path(data_dir: Path, born: str, applied: str, target: str) -> Path:
+    """Where the change list of the catch-up `applied` to `target` of collection `born` lives."""
+    return data_dir / "state" / f"{_LIST_PREFIX}{born}_{applied}_{target}{_LIST_SUFFIX}"
+
+
+def _read_header(path: Path, applied: str, target: str) -> _ListHeader:
+    """Read a change list's header and check it belongs to the catch-up `applied` to `target`.
+
+    Raises:
+        EmbedRefused: The file is missing or unreadable, or names another catch-up. A pending
+            catch-up cannot go on without its list: which pages hold new text is not recorded
+            anywhere else.
+    """
+    try:
+        with path.open("r", encoding="utf-8") as lines:
+            raw = json.loads(lines.readline())
+        header = _ListHeader(
+            applied=str(raw["applied"]),
+            target=str(raw["target"]),
+            counts={str(kind): int(count) for kind, count in raw["counts"].items()},
+            audit=tuple(int(page_id) for page_id in raw["audit"]),
+        )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        msg = (
+            f"the change list {path.name} of the pending catch-up is missing or unreadable, and "
+            "without it the pages already rewritten cannot be found; run `embed --full`"
+        )
+        raise EmbedRefused(msg) from exc
+    if header.applied != applied or header.target != target:
+        msg = f"the change list {path.name} is for another catch-up; run `embed --full`"
+        raise EmbedRefused(msg)
+    return header
+
+
+def _iter_list(path: Path, after: int = -1) -> Generator[_Entry]:
+    """Stream the listed pages with a page id above `after`, in ascending order.
+
+    Never holds more than a line: the list has about a million lines on the real corpus and the
+    embed unit's memory is capped. The caller closes the generator (`contextlib.closing`) when it
+    stops early.
+
+    Raises:
+        EmbedRefused: A line cannot be read or the ids do not ascend: the file is damaged.
+    """
+    previous = -1
+    with path.open("r", encoding="utf-8") as lines:
+        next(lines, None)  # the header
+        for line in lines:
+            try:
+                page, kind, digest, revision, flag = line.split()
+                page_id = int(page)
+                if kind not in _KINDS or page_id <= previous or flag not in ("0", "1", "-"):
+                    # One handler below for every way a line can be wrong.
+                    raise ValueError(kind)
+                previous = page_id
+                if page_id <= after:
+                    continue
+                entry = _Entry(
+                    page_id,
+                    kind,
+                    None if digest == "-" else int(digest),
+                    None if revision == "-" else int(revision),
+                    None if flag == "-" else flag == "1",
+                )
+            except ValueError as exc:
+                msg = f"the change list {path.name} is damaged; run `embed --full`"
+                raise EmbedRefused(msg) from exc
+            yield entry
+
+
+def _count_through(path: Path, last_page_id: int) -> int:
+    """How many listed pages have a page id at or below `last_page_id` (progress after a resume)."""
+    count = 0
+    with contextlib.closing(_iter_list(path)) as entries:
+        for entry in entries:
+            if entry.page_id > last_page_id:
+                break
+            count += 1
+    return count
+
+
+def _publish_list(path: Path, header: _ListHeader, body: Path, scratch: Path) -> None:
+    """Write the change list atomically and durably.
+
+    The header then the body's lines, the file fsynced, renamed into place, and the directory
+    fsynced so the rename itself survives a power cut: the state names this list next, and a
+    state that outlived a list that did not would leave a pending catch-up nobody can resume.
+
+    Args:
+        path: The list's final name.
+        header: Its first line.
+        body: The entries, written while the plan ran (the header's counts and audit sample are
+            known only at its end).
+        scratch: Where the file is assembled before the rename.
+    """
+    with scratch.open("w", encoding="utf-8") as out, body.open("r", encoding="utf-8") as lines:
+        out.write(header.as_json() + "\n")
+        shutil.copyfileobj(lines, out)
+        out.flush()
+        os.fsync(out.fileno())
+    scratch.replace(path)
+    _fsync_directory(path.parent)
+
+
+# -- the plan -------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Plan:
+    """What the merge of the two stores found."""
+
+    counts: dict[str, int]
+    #: The unlisted pages chosen for the audit, in no particular order.
+    audit: list[int]
+    #: The articles in the old store.
+    old_total: int
+
+
+def _classify(
+    old: ArticleSignature | None, new: ArticleSignature | None, *, rechecked: bool
+) -> str | None:
+    """The kind of work a page needs, or None if it needs none.
+
+    Args:
+        old: The page's signature in the store of the snapshot the collection reflects.
+        new: Its signature in the target store.
+        rechecked: The page is in the list of a superseded target (`_plan`).
+
+    Returns:
+        One of `_KINDS`; None for a page the two stores agree on in text, title and flag. That
+        includes a page whose revision id alone differs (module docstring).
+    """
+    if old is None and new is None:
+        return "recheck"
+    if old is None:
+        return "added"
+    if new is None:
+        return "removed"
+    if old.text_hash != new.text_hash:
+        return "changed"
+    if old.title != new.title:
+        return "renamed"
+    if old.is_disambiguation != new.is_disambiguation:
+        return "disambiguation"
+    return "recheck" if rechecked else None
+
+
+def _merged(
+    old_store: ArticleStore, target_store: ArticleStore, listed: Iterator[int]
+) -> Iterator[tuple[int, ArticleSignature | None, ArticleSignature | None, bool]]:
+    """Merge the two stores' signatures and a list of page ids, by page id, one page at a time.
+
+    Three ascending streams read once each, sequentially: the measured way to diff the stores
+    (module docstring). Nothing is held but the heads of the streams.
+
+    Args:
+        old_store: The store of the snapshot the collection reflects.
+        target_store: The target store.
+        listed: Ascending page ids of a superseded catch-up's list.
+
+    Yields:
+        `(page id, old signature or None, new signature or None, in the listed ids)`.
+    """
+    streams: tuple[Iterator[tuple[int, str, ArticleSignature | None]], ...] = (
+        ((sig.page_id, "old", sig) for sig in old_store.iter_signatures()),
+        ((sig.page_id, "new", sig) for sig in target_store.iter_signatures()),
+        ((page_id, "listed", None) for page_id in listed),
+    )
+    merged = heapq.merge(*streams, key=itemgetter(0))
+    for page_id, group in itertools.groupby(merged, key=itemgetter(0)):
+        old = new = None
+        rechecked = False
+        for _, source, signature in group:
+            if source == "old":
+                old = signature
+            elif source == "new":
+                new = signature
+            else:
+                rechecked = True
+        yield page_id, old, new, rechecked
+
+
+def _plan(
+    old_store: ArticleStore,
+    target_store: ArticleStore,
+    tag: str,
+    old_list: Path | None,
+    body: Path | None,
+    clock: Callable[[], float],
+    progress_seconds: float,
+) -> _Plan:
+    """Compare the two stores and write the pages that need work to `body`, one line each.
+
+    A page is listed when its text changed, it was renamed, added, removed or flipped
+    disambiguation, or it is in `old_list` (the list of the target this one supersedes) without
+    being in the diff: Qdrant may hold the old target's text for it, so it is rechecked
+    (kind `recheck`). The unlisted pages present in both stores feed a reservoir sample of
+    `_AUDIT_PAGES`, seeded by the target's tag so a re-plan of the same stores audits the same
+    pages. Runs in a thread; it is minutes of sequential reads.
+
+    Args:
+        old_store: The store of the snapshot the collection reflects.
+        target_store: The target store.
+        tag: The target's snapshot tag (the sample's seed).
+        old_list: The superseded list, or None.
+        body: Where to write the entries; None writes nothing (a dry run).
+        clock: Monotonic seconds, for progress lines.
+        progress_seconds: Seconds between progress lines.
+
+    Returns:
+        The counts, the audit sample and the old store's article count.
+
+    Raises:
+        EmbedRefused: `old_list` is damaged.
+    """
+    counts = dict.fromkeys(_KINDS, 0)
+    sample: list[int] = []
+    unlisted = old_total = compared = 0
+    rng = random.Random(tag)  # noqa: S311 - a reproducible audit sample, not a secret
+    listed_ids = (
+        (entry.page_id for entry in _iter_list(old_list)) if old_list is not None else iter(())
+    )
+    last_look = clock()
+    sink: AbstractContextManager[IO[str] | None] = (
+        body.open("w", encoding="utf-8") if body is not None else contextlib.nullcontext()
+    )
+    with sink as out:
+        for page_id, old, new, rechecked in _merged(old_store, target_store, listed_ids):
+            compared += 1
+            if old is not None:
+                old_total += 1
+            if compared % _PLAN_CLOCK_EVERY == 0 and clock() - last_look >= progress_seconds:
+                last_look = clock()
+                logger.info("catch-up plan: %d pages compared", compared)
+            kind = _classify(old, new, rechecked=rechecked)
+            if kind is None:
+                # Present in both stores and the same: a candidate for the audit. Algorithm R:
+                # the n-th candidate replaces a random sample member with probability k/n.
+                unlisted += 1
+                if len(sample) < _AUDIT_PAGES:
+                    sample.append(page_id)
+                elif (slot := rng.randrange(unlisted)) < _AUDIT_PAGES:
+                    sample[slot] = page_id
+                continue
+            counts[kind] += 1
+            if out is not None:
+                target = (
+                    "- - -"
+                    if new is None
+                    else f"{new.text_hash} {new.revision_id} {int(new.is_disambiguation)}"
+                )
+                out.write(f"{page_id} {kind} {target}\n")
+    return _Plan(counts, sample, old_total)
+
+
+def _check_valve(plan: _Plan, applied: str, tag: str) -> None:
+    """Refuse a plan that needs real work on more than `_VALVE_FRACTION` of the old articles.
+
+    Counts the kinds in `_VALVE_KINDS`: pages whose text changed, that were renamed (every
+    passage embeds the title), added or removed. A disambiguation flip is payload-only and not
+    counted; neither is a `recheck`, which exists only because an earlier target touched the page.
+
+    Raises:
+        EmbedRefused: Over the valve. Nothing has been written; the message holds counts.
+    """
+    needing = sum(plan.counts[kind] for kind in _VALVE_KINDS)
+    if needing > _VALVE_FRACTION * max(plan.old_total, 1):
+        msg = (
+            f"{needing} of the {plan.old_total} articles of snapshot {applied} were changed in "
+            f"text, renamed, added or removed by snapshot {tag}, more than the "
+            f"{_VALVE_FRACTION:.0%} a month's edits explain; a change this large usually means "
+            "the parser or the store changed, not Wikipedia, so nothing was written. Run "
+            "`embed --full`"
+        )
+        raise EmbedRefused(msg)
+
+
+def _exact_count(client: QdrantClient, name: str) -> int:
+    """The exact number of points in the collection (26 s on 41 million points)."""
+    result = _retried(
+        partial(client.count, collection_name=name, exact=True, timeout=_COUNT_TIMEOUT_SECONDS),
+        "count",
+    )
+    return int(result.count)
+
+
+def _checked_base(client: QdrantClient, name: str, state: _EmbedState) -> int:
+    """The collection's exact point count, which must equal what the state says it holds.
+
+    Raises:
+        EmbedRefused: It does not: the index was damaged after its run completed (a lost write,
+            a point deleted by hand), and a catch-up built on it would carry the damage forward
+            (docs/DESIGN.md section 12.7, "the audit fails"). The message names both numbers.
+    """
+    count = _exact_count(client, name)
+    if count != state.passages:
+        msg = (
+            f"{name} holds {count} points but its state says {state.passages}; the collection "
+            "was changed or damaged since its run completed, so it cannot be brought forward. "
+            "Run `embed --full`"
+        )
+        raise EmbedRefused(msg)
+    return count
+
+
+async def _plan_and_write(
+    config: MirrorConfig,
+    client: QdrantClient,
+    resolved: _Resolved,
+    target_store: ArticleStore,
+    old_store: ArticleStore,
+    tuning: _Tuning,
+    list_path: Path,
+    *,
+    dry_run: bool,
+) -> tuple[_ListHeader, _EmbedState]:
+    """Plan the catch-up and, unless `dry_run`, write its change list and then its state.
+
+    The disk floor and the base count come first: they are cheap and the plan is not. The plan
+    writes its lines to a scratch file; the valve is checked at its end, so a refused plan leaves
+    nothing behind. The list is renamed into place before the state names it, so a crash between
+    the two leaves a list nobody points at, which the next plan overwrites. When a catch-up to
+    another target is pending, the plan is a re-plan (module docstring): the base count is the one
+    recorded before anything was written, since the collection now holds partly applied text, and
+    the superseded list is deleted once the new state is in place.
+
+    Returns:
+        The header of the list, and the state to carry on from (the new pending state, or the old
+        one on a dry run).
+
+    Raises:
+        EmbedRefused: The valve, a base count that is not the state's, or a superseded list that
+            is missing.
+        BuildError: The disk is below the floor and the room the rewritten segments need.
+    """
+    state = resolved.state
+    applied, tag = state.applied_snapshot, target_store.snapshot.tag
+    ensure_free_space(
+        config.data_dir,
+        config.min_free_disk_gb,
+        f"the catch-up of {resolved.name}",
+        room_gb=_ROOM_GB,
+    )
+    old_list: Path | None = None
+    if state.catchup_target:
+        old_list = _list_path(config.data_dir, resolved.born, applied, state.catchup_target)
+        _read_header(old_list, applied, state.catchup_target)
+        if state.catchup_base < 0:
+            msg = f"{resolved.name} has a catch-up pending but no base count; run `embed --full`"
+            raise EmbedRefused(msg)
+        base = state.catchup_base
+        logger.info(
+            "catch-up %s: the target moved from %s to %s before the catch-up finished; planning "
+            "again, keeping every page of the earlier list",
+            resolved.name,
+            state.catchup_target,
+            tag,
+        )
+    else:
+        base = await asyncio.to_thread(_checked_base, client, resolved.name, state)
+    body = list_path.with_name(list_path.name + ".body")
+    scratch = list_path.with_name(list_path.name + ".tmp")
+    try:
+        plan = await asyncio.to_thread(
+            _plan,
+            old_store,
+            target_store,
+            tag,
+            old_list,
+            None if dry_run else body,
+            tuning.clock,
+            tuning.progress_seconds,
+        )
+        logger.info(
+            "catch-up %s: %s -> %s lists %s",
+            resolved.name,
+            applied,
+            tag,
+            ", ".join(f"{count} {kind}" for kind, count in plan.counts.items()),
+        )
+        _check_valve(plan, applied, tag)
+        header = _ListHeader(applied, tag, plan.counts, tuple(sorted(plan.audit)))
+        if dry_run:
+            return header, state
+        _publish_list(list_path, header, body, scratch)
+    finally:
+        body.unlink(missing_ok=True)
+        scratch.unlink(missing_ok=True)
+    planned = replace(
+        state,
+        catchup_target=tag,
+        catchup_phase="apply",
+        catchup_last_page_id=-1,
+        catchup_base=base,
+        catchup_expected=base,
+        catchup_embedded=0,
+        catchup_moved=0,
+        catchup_kept=0,
+        catchup_deleted=0,
+    )
+    _write_state(resolved.state_path, planned)
+    if old_list is not None:
+        old_list.unlink(missing_ok=True)
+    return header, planned
+
+
+# -- Qdrant calls ---------------------------------------------------------------------------------
+
+
+def _retried[T](call: Callable[[], T], what: str) -> T:
+    """Call a Qdrant operation, trying again when it fails in transport.
+
+    The way `index._upsert` does it, for every operation of the catch-up: they are all idempotent
+    (reads, and writes whose point ids and contents are functions of the text), and only a
+    transport failure (`ResponseHandlingException`: Qdrant unreachable, or blocked past the
+    client's timeout while its optimizer holds the segments) is retried. A refusal
+    (`UnexpectedResponse`) is a real error and propagates at once. The last try is not guarded.
+
+    Args:
+        call: The operation, with its arguments bound.
+        what: Its name, for the log line.
+
+    Raises:
+        ResponseHandlingException: Every try failed in transport. The checkpoint is intact.
+    """
+    for attempt in range(1, _UPSERT_ATTEMPTS):
+        try:
+            return call()
+        except ResponseHandlingException:
+            logger.warning(
+                "catch-up: %s try %d of %d failed in transport; retrying in %.0f s",
+                what,
+                attempt,
+                _UPSERT_ATTEMPTS,
+                _UPSERT_RETRY_SECONDS,
+            )
+            time.sleep(_UPSERT_RETRY_SECONDS)
+    return call()
+
+
+def _scroll_pages(
+    client: QdrantClient, name: str, page_ids: Sequence[int], fields: bool | list[str]
+) -> dict[int, list[tuple[int, dict[str, Any]]]]:
+    """The points the collection holds for some pages, by page: a filtered scroll, no vectors.
+
+    A filter on the `page_id` payload index, so only these pages' points are read.
+
+    Args:
+        client: A Qdrant client.
+        name: The collection.
+        page_ids: The pages.
+        fields: The payload keys to read (`page_id` among them), or True for the whole payload.
+
+    Returns:
+        `page_id -> [(point id, payload)]`; a page with no points is absent.
+
+    Raises:
+        EmbedRefused: A point has no readable `page_id`.
+    """
+    condition = models.Filter(
+        must=[models.FieldCondition(key="page_id", match=models.MatchAny(any=list(page_ids)))]
+    )
+    found: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+    offset: models.ExtendedPointId | None = None
+    while True:
+        points, offset = _retried(
+            partial(
+                client.scroll,
+                collection_name=name,
+                scroll_filter=condition,
+                limit=_SCROLL_POINTS,
+                offset=offset,
+                with_payload=fields,
+                with_vectors=False,
+            ),
+            "scroll",
+        )
+        for record in points:
+            payload = dict(record.payload or {})
+            try:
+                page_id = int(payload["page_id"])
+            except (KeyError, TypeError, ValueError) as exc:
+                msg = "a point of the semantic collection has no page id; run `embed --full`"
+                raise EmbedRefused(msg) from exc
+            found.setdefault(page_id, []).append((int(record.id), payload))
+        if offset is None:
+            return found
+
+
+def _held_points(page_id: int, points: Sequence[tuple[int, dict[str, Any]]]) -> list[HeldPoint]:
+    """The points a full scroll returned for a page, as `reconcile` takes them.
+
+    Raises:
+        EmbedRefused: A payload lacks a field the full run always writes: the collection is not
+            what this catch-up was built for.
+    """
+    try:
+        return [
+            HeldPoint(
+                point_id=point_id,
+                chunk=int(payload["chunk"]),
+                text_hash=int(payload["text_hash"]),
+                embed_hash=(
+                    int(payload["embed_hash"]) if payload.get("embed_hash") is not None else None
+                ),
+                revision_id=int(payload["revision_id"]),
+                section=str(payload["section"]),
+                disambiguation=bool(payload["disambiguation"]),
+            )
+            for point_id, payload in points
+        ]
+    except (KeyError, TypeError, ValueError) as exc:
+        msg = (
+            f"a point of page {page_id} has a payload this catch-up cannot read; "
+            "run `embed --full`"
+        )
+        raise EmbedRefused(msg) from exc
+
+
+# -- windows --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Tuning:
+    """The knobs of one run that tests turn: window sizes, the clock, the waiting and the log."""
+
+    window_pages: int
+    windows_queued: int
+    clock: Callable[[], float]
+    progress_seconds: float
+    #: Awaited for `_SETTLE_SECONDS` before the catch-up is recorded as done.
+    sleep: Callable[[float], Awaitable[None]]
+
+
+class _CatchUpProgress:
+    """Writes a progress line at most every `interval` seconds: counts and rates, never text."""
+
+    def __init__(
+        self,
+        clock: Callable[[], float],
+        interval: float,
+        total: int,
+        done: int,
+        state: _EmbedState,
+    ) -> None:
+        """Start measuring from now.
+
+        Args:
+            clock: Monotonic seconds.
+            interval: Seconds between lines.
+            total: Listed pages in all.
+            done: Listed pages already done when this run began (a resume).
+            state: The state when this run began.
+        """
+        self._clock = clock
+        self._interval = interval
+        self._total = total
+        self._done0 = done
+        self._began = self._last_time = clock()
+        self._last_written = _written(state)
+
+    def report(self, name: str, state: _EmbedState, done: int, what: str) -> None:
+        """Log a line if the interval has passed: pages done, the work counts, rates, time left.
+
+        Args:
+            name: The collection.
+            state: The state after the window just done.
+            done: Listed pages done, in this phase.
+            what: The verb of the phase, `applied` or `verified`.
+        """
+        now = self._clock()
+        if now - self._last_time < self._interval:
+            return
+        written = _written(state)
+        span = max(now - self._last_time, 1e-9)
+        pages_per_second = (done - self._done0) / max(now - self._began, 1e-9)
+        left = (
+            _duration((self._total - done) / pages_per_second)
+            if pages_per_second > 0
+            else "unknown"
+        )
+        logger.info(
+            "catch-up %s: %s %d of %d listed pages (%.1f%%); %d embedded, %d moved, %d kept, "
+            "%d deleted; %.0f passages/s over the last %.0f s; about %s left",
+            name,
+            what,
+            done,
+            self._total,
+            100 * done / max(self._total, 1),
+            state.catchup_embedded,
+            state.catchup_moved,
+            state.catchup_kept,
+            state.catchup_deleted,
+            (written - self._last_written) / span,
+            span,
+            left,
+        )
+        self._last_time = now
+        self._last_written = written
+
+
+def _written(state: _EmbedState) -> int:
+    """The passages a catch-up has written so far: embedded, moved and kept."""
+    return state.catchup_embedded + state.catchup_moved + state.catchup_kept
+
+
+@dataclass
+class _Context:
+    """What the phases of one catch-up run share: the handles, the list and the live state."""
+
+    config: MirrorConfig
+    client: QdrantClient
+    name: str
+    state_path: Path
+    list_path: Path
+    header: _ListHeader
+    target_store: ArticleStore
+    old_store: ArticleStore
+    embedder: Embedder
+    semaphore: asyncio.Semaphore
+    tuning: _Tuning
+    #: The state as last written; each checkpoint replaces it.
+    state: _EmbedState
+    #: Listed pages done in the apply phase, counting those done before a resume.
+    pages_done: int = 0
+    progress: _CatchUpProgress | None = None
+
+
+@dataclass
+class _Window:
+    """A group of consecutive listed pages: built together, committed whole and in order."""
+
+    #: The highest page id in the window: the checkpoint once it is written.
+    last_page_id: int = -1
+    pages: int = 0
+    #: The sum of the pages' `PageOps.delta`.
+    delta: int = 0
+    keep_updates: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
+    #: `(source id, destination id, payload)` of every move, until their vectors are read.
+    move_specs: list[tuple[int, int, dict[str, Any]]] = field(default_factory=list)
+    #: `(destination id, the source's vector, payload)`.
+    moves: list[tuple[int, list[float], dict[str, Any]]] = field(default_factory=list)
+    #: The embedded passages' point ids, payloads and texts, in request order.
+    embed_ids: list[int] = field(default_factory=list)
+    embed_payloads: list[dict[str, Any]] = field(default_factory=list)
+    texts: list[str] = field(default_factory=list)
+    deletes: list[int] = field(default_factory=list)
+    #: One task per request of `embedding_batch` texts, in order.
+    tasks: list[asyncio.Task[list[list[float]]]] = field(default_factory=list)
+
+    @property
+    def vectors(self) -> int:
+        """Vectors this window holds in memory until it is written: embeds and moves."""
+        return len(self.texts) + len(self.move_specs)
+
+    def add(self, entry: _Entry, ops: PageOps) -> None:
+        """Take one page's operations into the window."""
+        self.last_page_id = entry.page_id
+        self.pages += 1
+        self.delta += ops.delta
+        self.keep_updates.extend(ops.keep_updates)
+        self.move_specs.extend(ops.moves)
+        for point_id, text, payload in ops.embeds:
+            self.embed_ids.append(point_id)
+            self.embed_payloads.append(payload)
+            self.texts.append(text)
+        self.deletes.extend(ops.deletes)
+
+
+def _check_trip(name: str, state: _EmbedState) -> None:
+    """Refuse a catch-up whose passages so far needed far more embedding than edits explain.
+
+    Reads the persisted counters, not a count kept by the process, so it holds across restarts:
+    a run that tripped leaves counters that trip again on the next start, before anything is
+    built, instead of embedding another 180,000 passages first.
+
+    Raises:
+        EmbedRefused: `catchup_embedded + catchup_moved + catchup_kept` is at least
+            `_TRIP_AFTER_PASSAGES` and more than `_TRIP_FRACTION` of it is embeddings. Counts only.
+    """
+    written = _written(state)
+    if written >= _TRIP_AFTER_PASSAGES and state.catchup_embedded > _TRIP_FRACTION * written:
+        msg = (
+            f"{state.catchup_embedded} of the {written} passages written so far by the catch-up "
+            f"of {name} needed an embedding ({state.catchup_embedded / written:.0%}), more than "
+            f"the {_TRIP_FRACTION:.0%} that edits explain; the text was probably cut or parsed "
+            "differently. The collection stays at the old snapshot. Run `embed --full`"
+        )
+        raise EmbedRefused(msg)
+
+
+class _Entries:
+    """The list's entries as a stream a window builder takes from and can give back to.
+
+    A given-back entry keeps the points the builder had read from Qdrant for its page, so the
+    next window does not read them again. They cannot have changed meanwhile: windows never
+    share a page, and only a window's own commit writes its pages' points.
+    """
+
+    def __init__(self, source: Iterator[_Entry]) -> None:
+        """Wrap the ascending entries to come."""
+        self._source = source
+        self._returned: deque[_Entry] = deque()
+        self._held: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+
+    def take(self, count: int) -> list[_Entry]:
+        """Up to `count` entries, given-back ones first, in ascending order."""
+        taken: list[_Entry] = []
+        while len(taken) < count and self._returned:
+            taken.append(self._returned.popleft())
+        taken.extend(itertools.islice(self._source, count - len(taken)))
+        return taken
+
+    def give_back(
+        self,
+        entries: Sequence[_Entry],
+        held: Mapping[int, list[tuple[int, dict[str, Any]]]],
+    ) -> None:
+        """Put entries back at the front, with the points read for them, in order.
+
+        Args:
+            entries: The entries not used, ascending, all after the ones that were.
+            held: The points read for the block they came from, by page; a page with no points is
+                absent, and is remembered as having none.
+        """
+        self._returned.extendleft(reversed(entries))
+        for entry in entries:
+            self._held[entry.page_id] = held.get(entry.page_id, [])
+
+    def carried(self, entries: Sequence[_Entry]) -> dict[int, list[tuple[int, dict[str, Any]]]]:
+        """The points already read for the entries that were given back, by page, and forgotten."""
+        return {
+            entry.page_id: self._held.pop(entry.page_id)
+            for entry in entries
+            if entry.page_id in self._held
+        }
+
+
+def _reconcile_entry(
+    ctx: _Context, entry: _Entry, held: Sequence[tuple[int, dict[str, Any]]]
+) -> PageOps:
+    """The operations for one listed page: both articles from the stores, the held points given.
+
+    A removed page is not looked up in the target store, nor an added one in the old store.
+
+    Raises:
+        EmbedRefused: The target store's page is not the one the list was planned from (its
+            `text_hash` differs from the list's, or it is there when the list says it is not):
+            the store changed under the plan, and every write would be wrong.
+    """
+    target = None if entry.kind == "removed" else ctx.target_store.get(entry.page_id)
+    if (target.text_hash if target is not None else None) != entry.target_hash:
+        msg = (
+            f"page {entry.page_id} is not as the change list recorded it; the target store "
+            "changed after the plan. Run `embed --full`"
+        )
+        raise EmbedRefused(msg)
+    old = None if entry.kind == "added" else ctx.old_store.get(entry.page_id)
+    return reconcile(entry.page_id, target, old, _held_points(entry.page_id, held))
+
+
+def _build_window(ctx: _Context, entries: _Entries) -> _Window | None:
+    """Build the next window from the entries: reconcile its pages and read its moves' vectors.
+
+    Runs in a thread. Takes pages in blocks of `_SCROLL_PAGES`, reading what Qdrant holds for each
+    block in one scroll, and closes the window at `window_pages` pages or once it holds
+    `_WINDOW_VECTOR_BATCHES x embedding_batch` vectors, giving back the pages of a block it did
+    not use together with the points already read for them. Then one retrieve reads the vector of
+    every move's source, before any write of the window (a source may be overwritten or deleted
+    by the window itself).
+
+    Args:
+        ctx: The run's handles.
+        entries: The entries still to do.
+
+    Returns:
+        The window, without its embedding tasks; None when no entry is left.
+
+    Raises:
+        EmbedError: A move's source point is gone or its vector is malformed.
+    """
+    cap = _WINDOW_VECTOR_BATCHES * ctx.config.embedding_batch
+    window = _Window()
+    while window.pages < ctx.tuning.window_pages and window.vectors < cap:
+        block = entries.take(min(_SCROLL_PAGES, ctx.tuning.window_pages - window.pages))
+        if not block:
+            break
+        held = entries.carried(block)
+        unread = [entry.page_id for entry in block if entry.page_id not in held]
+        if unread:
+            held.update(_scroll_pages(ctx.client, ctx.name, unread, True))
+        for position, entry in enumerate(block):
+            window.add(entry, _reconcile_entry(ctx, entry, held.get(entry.page_id, ())))
+            if window.vectors >= cap:
+                entries.give_back(block[position + 1 :], held)
+                break
+    if window.pages == 0:
+        return None
+    window.moves = _read_move_vectors(ctx, window.move_specs)
+    window.move_specs = []
+    return window
+
+
+def _read_move_vectors(
+    ctx: _Context, specs: Sequence[tuple[int, int, dict[str, Any]]]
+) -> list[tuple[int, list[float], dict[str, Any]]]:
+    """Read the vector of every move's source point and pair it with the move's destination.
+
+    Float16 in Qdrant: read back exact, and stored again as float16, so a move copies the vector
+    it was made from (the on-box check of docs/ROADMAP.md; the in-memory test client keeps
+    float32 and cannot show it).
+
+    Raises:
+        EmbedError: A source point is no longer there, or its vector is not `embedding_dimensions`
+            finite numbers.
+    """
+    sources = sorted({source for source, _, _ in specs})
+    vectors: dict[int, list[float]] = {}
+    for first in range(0, len(sources), _RETRIEVE_POINTS):
+        records = _retried(
+            partial(
+                ctx.client.retrieve,
+                collection_name=ctx.name,
+                ids=sources[first : first + _RETRIEVE_POINTS],
+                with_payload=False,
+                with_vectors=True,
+            ),
+            "retrieve",
+        )
+        for record in records:
+            vectors[int(record.id)] = checked_vectors(
+                [record.vector], 1, ctx.config.embedding_dimensions
+            )[0]
+    missing = [source for source in sources if source not in vectors]
+    if missing:
+        msg = f"{len(missing)} points a move was to copy a vector from are no longer there"
+        raise EmbedError(msg)
+    return [(destination, vectors[source], payload) for source, destination, payload in specs]
+
+
+class _Commits:
+    """The windows built and not yet written, with at most one commit in flight, oldest first.
+
+    This is what lets the next window be built while the previous one is written, without
+    breaking the order the checkpoint needs:
+
+    * **Commits are strictly in window order and never overlap.** One commit task exists at a
+      time, always for the oldest window, and the next is started only after the previous one has
+      been awaited (`collect`). So "every listed page up to the checkpoint is fully written"
+      holds exactly as when commits were awaited inline, and a failed commit means nothing after
+      it is written.
+    * **Building a window while another is written is safe.** Windows never share a page (the
+      list has one line a page, ascending), and a page's points, which are all a window reads or
+      writes, are touched only by its own window: building window k+1 reads points that the
+      commit of window k does not write, and the vectors it reads for moves are of its own pages.
+    * **Memory is the same bound as before**: windows that exist (built, not yet written) never
+      exceed `windows_queued`, the one being written included.
+    """
+
+    def __init__(self, ctx: _Context, *, advance: bool) -> None:
+        """Start with no window."""
+        self._ctx = ctx
+        self._advance = advance
+        self.pending: deque[_Window] = deque()
+        self._inflight: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        """Start the commit of the oldest window if none is in flight."""
+        if self._inflight is None and self.pending:
+            self._inflight = asyncio.create_task(
+                _commit(self._ctx, self.pending[0], advance=self._advance)
+            )
+
+    def add(self, window: _Window) -> None:
+        """Queue a built window, and start writing it if nothing else is being written."""
+        self.pending.append(window)
+        self.start()
+
+    async def collect(self) -> None:
+        """Wait for the commit in flight, retire its window and start the next commit.
+
+        Raises:
+            Exception: Whatever the commit raised. Its window stays in `pending`, so `abort`
+                stops its requests too.
+        """
+        if self._inflight is None:
+            return
+        await self._inflight
+        self._inflight = None
+        self.pending.popleft()
+        self.start()
+
+    async def collect_if_done(self) -> None:
+        """Retire the commit in flight if it has finished, so a failure shows without waiting."""
+        if self._inflight is not None and self._inflight.done():
+            await self.collect()
+
+    async def drain(self) -> None:
+        """Write every queued window, in order."""
+        while self.pending:
+            self.start()
+            await self.collect()
+
+    async def abort(self) -> None:
+        """Stop the commit in flight and the embedding requests of every window not written.
+
+        A failure leaves requests in flight for windows that will never be written. They are
+        cancelled, and their exceptions collected so none is reported as never retrieved. A
+        write already handed to its thread finishes there; nothing is recorded for it, and it is
+        idempotent, like every write of a window repeated after a crash.
+        """
+        tasks: list[asyncio.Task[Any]] = [task for window in self.pending for task in window.tasks]
+        if self._inflight is not None:
+            tasks.append(self._inflight)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _run_windows(ctx: _Context, entries: Iterator[_Entry], *, advance: bool) -> None:
+    """Build windows from the entries, start their embeddings and commit them in order.
+
+    The pipeline of `embed._embed_articles`, with the writing overlapped too: a window is built
+    (in a thread) and its requests started on the shared semaphore, while the previous window is
+    written (`_Commits`); up to `windows_queued` windows exist at once, and when the queue is
+    full the oldest write is waited for. Reading, embedding and writing overlap, while the writes,
+    and the checkpoint, stay in window order. A failure cancels the requests of every window not
+    written, and nothing after a failed commit is written.
+
+    Args:
+        ctx: The run's handles and state.
+        entries: The pages to do, ascending.
+        advance: Move the checkpoint, the expected count and the counters after each window (the
+            apply phase). A repair leaves them alone: its pages were counted when applied.
+
+    Raises:
+        EmbedRefused: The target store is not the one the list was planned from, or, when
+            `advance`, the embed trip fired.
+        EmbedError: An embedding request failed for good, or the vectors do not match the texts.
+    """
+    stream = _Entries(entries)
+    commits = _Commits(ctx, advance=advance)
+    try:
+        while True:
+            window = await asyncio.to_thread(_build_window, ctx, stream)
+            if window is None:
+                break
+            window.tasks = _start_requests(
+                window.texts, ctx.embedder, ctx.semaphore, ctx.config.embedding_batch
+            )
+            window.texts = []
+            commits.add(window)
+            await commits.collect_if_done()
+            while len(commits.pending) >= ctx.tuning.windows_queued:
+                await commits.collect()
+        await commits.drain()
+    finally:
+        await commits.abort()
+
+
+async def _commit(ctx: _Context, window: _Window, *, advance: bool) -> None:
+    """Wait for a window's vectors and write it: upserts, payload updates, deletes, checkpoint.
+
+    In that order, each step complete (`wait=True`) before the next. All of it is idempotent, so
+    a crash anywhere repeats the window harmlessly; the checkpoint, written last, is what makes
+    the window done. Called for the oldest window only, which keeps the checkpoint honest.
+
+    Raises:
+        EmbedError: The vectors do not match the passages; nothing of this window was written.
+    """
+    replies = await asyncio.gather(*window.tasks)
+    vectors = [vector for reply in replies for vector in reply]
+    if len(vectors) != len(window.embed_ids):
+        # The client checks every reply; this guards a custom embedder, because zipping short
+        # would put vectors on the wrong points.
+        msg = f"got {len(vectors)} vectors for {len(window.embed_ids)} passages"
+        raise EmbedError(msg)
+    points = [
+        models.PointStruct(id=destination, vector=vector, payload=payload)
+        for destination, vector, payload in window.moves
+    ]
+    points.extend(
+        models.PointStruct(id=point_id, vector=vector, payload=payload)
+        for point_id, vector, payload in zip(
+            window.embed_ids, vectors, window.embed_payloads, strict=True
+        )
+    )
+    # In threads: a write can wait a minute on Qdrant's optimizer, and the requests of the
+    # windows behind this one must keep flowing meanwhile.
+    for first in range(0, len(points), _UPSERT_POINTS):
+        batch = points[first : first + _UPSERT_POINTS]
+        await asyncio.to_thread(
+            _retried,
+            partial(ctx.client.upsert, collection_name=ctx.name, points=batch, wait=True),
+            "upsert",
+        )
+    for first in range(0, len(window.keep_updates), _PAYLOAD_OPERATIONS):
+        operations: list[models.UpdateOperation] = [
+            models.SetPayloadOperation(
+                set_payload=models.SetPayload(payload=payload, points=[point_id])
+            )
+            for point_id, payload in window.keep_updates[first : first + _PAYLOAD_OPERATIONS]
+        ]
+        await asyncio.to_thread(
+            _retried,
+            partial(
+                ctx.client.batch_update_points,
+                collection_name=ctx.name,
+                update_operations=operations,
+                wait=True,
+            ),
+            "set payload",
+        )
+    for first in range(0, len(window.deletes), _DELETE_POINTS):
+        doomed: list[models.ExtendedPointId] = list(
+            window.deletes[first : first + _DELETE_POINTS]
+        )
+        await asyncio.to_thread(
+            _retried,
+            partial(
+                ctx.client.delete,
+                collection_name=ctx.name,
+                points_selector=models.PointIdsList(points=doomed),
+                wait=True,
+            ),
+            "delete",
+        )
+    if advance:
+        _advance(ctx, window)
+
+
+def _advance(ctx: _Context, window: _Window) -> None:
+    """Move the checkpoint past a window that is fully written, and log progress.
+
+    The checkpoint is the window's last page id, the expected point count grows by the window's
+    delta (from text, so the same on every repeat) and the counters by what the window wrote.
+    The state is written after the writes returned, never before. Then the embed trip is checked
+    against the counters just persisted, so that what trips it is on disk for the next start to
+    see.
+
+    Raises:
+        EmbedRefused: The embed trip (`_check_trip`).
+    """
+    state = ctx.state
+    ctx.state = replace(
+        state,
+        catchup_last_page_id=window.last_page_id,
+        catchup_expected=state.catchup_expected + window.delta,
+        catchup_embedded=state.catchup_embedded + len(window.embed_ids),
+        catchup_moved=state.catchup_moved + len(window.moves),
+        catchup_kept=state.catchup_kept + len(window.keep_updates),
+        catchup_deleted=state.catchup_deleted + len(window.deletes),
+    )
+    _write_state(ctx.state_path, ctx.state)
+    ctx.pages_done += window.pages
+    if ctx.progress is not None:
+        ctx.progress.report(ctx.name, ctx.state, ctx.pages_done, "applied")
+    _check_trip(ctx.name, ctx.state)
+
+
+# -- apply, verify, finish ------------------------------------------------------------------------
+
+
+async def _apply(ctx: _Context) -> None:
+    """Apply the listed pages past the checkpoint, then move the state on to the verify phase.
+
+    Raises:
+        EmbedRefused: The embed trip (a rerun after a trip refuses here, before building
+            anything), or the target store is not the one the list was planned from.
+        EmbedError: The embedding server failed for good; run again to resume.
+    """
+    _check_trip(ctx.name, ctx.state)
+    after = ctx.state.catchup_last_page_id
+    ctx.pages_done = _count_through(ctx.list_path, after) if after >= 0 else 0
+    ctx.progress = _CatchUpProgress(
+        ctx.tuning.clock,
+        ctx.tuning.progress_seconds,
+        ctx.header.total,
+        ctx.pages_done,
+        ctx.state,
+    )
+    logger.info(
+        "catch-up %s: applying %d listed pages, %d already done",
+        ctx.name,
+        ctx.header.total,
+        ctx.pages_done,
+    )
+    with contextlib.closing(_iter_list(ctx.list_path, after)) as entries:
+        await _run_windows(ctx, entries, advance=True)
+    ctx.state = replace(ctx.state, catchup_phase="verify", catchup_last_page_id=-1)
+    _write_state(ctx.state_path, ctx.state)
+
+
+def _residue(ctx: _Context, entries: Sequence[_Entry]) -> list[_Entry]:
+    """The listed pages whose held points do not match the target, from payloads alone.
+
+    A page disagrees when it holds a point whose `text_hash`, `revision_id` or `disambiguation`
+    is not the target's or that has no `embed_hash` (a point the catch-up wrote always has one),
+    or when it is not in the target and still holds any point. The revision and the flag are
+    there for a renamed or flag-only page, whose `text_hash` does not change: a write lost on it
+    shows as the old revision or flag (an edit that leaves the revision of a renamed page as it
+    was could not be seen; Wikipedia does not make one). A lost upsert of a brand-new id leaves
+    the page no point to disagree: the count finds it. Runs in a thread.
+    """
+    held = _scroll_pages(
+        ctx.client,
+        ctx.name,
+        [entry.page_id for entry in entries],
+        ["page_id", "text_hash", "embed_hash", "revision_id", "disambiguation"],
+    )
+    wrong: list[_Entry] = []
+    for entry in entries:
+        points = held.get(entry.page_id, [])
+        if entry.target_hash is None:
+            disagrees = bool(points)
+        else:
+            disagrees = any(
+                payload.get("text_hash") != entry.target_hash
+                or payload.get("embed_hash") is None
+                or payload.get("revision_id") != entry.target_revision
+                or payload.get("disambiguation") != entry.target_disambiguation
+                for _, payload in points
+            )
+        if disagrees:
+            wrong.append(entry)
+    return wrong
+
+
+def _audit_residue(ctx: _Context, page_ids: Sequence[int]) -> list[_Entry]:
+    """The audited pages whose held points are not exactly what a full run over the target writes.
+
+    Held ids must equal the ids of the page's passages in the target, every point must carry
+    the target's `text_hash`, and an `embed_hash`, where there is one, must be that passage's.
+    Runs in a thread.
+
+    Raises:
+        EmbedRefused: An audited page is not in the target store, so the header is not for it.
+    """
+    wrong: list[_Entry] = []
+    for first in range(0, len(page_ids), ctx.tuning.window_pages):
+        block = page_ids[first : first + ctx.tuning.window_pages]
+        held = _scroll_pages(
+            ctx.client, ctx.name, block, ["page_id", "chunk", "text_hash", "embed_hash"]
+        )
+        for page_id in block:
+            article = ctx.target_store.get(page_id)
+            if article is None:
+                msg = f"audited page {page_id} is not in the target store; run `embed --full`"
+                raise EmbedRefused(msg)
+            wanted = {
+                passage_point_id(page_id, chunk.index): embed_hash(article, chunk)
+                for chunk, _ in embeddable_passages(article)[0]
+            }
+            points = held.get(page_id, [])
+            if {point_id for point_id, _ in points} != set(wanted) or any(
+                payload.get("text_hash") != article.text_hash
+                or payload.get("embed_hash", wanted[point_id]) != wanted[point_id]
+                for point_id, payload in points
+            ):
+                wrong.append(
+                    _Entry(
+                        page_id,
+                        "recheck",
+                        article.text_hash,
+                        article.revision_id,
+                        article.is_disambiguation,
+                    )
+                )
+    return wrong
+
+
+async def _repair(ctx: _Context, entries: Sequence[_Entry], what: str) -> None:
+    """Reconcile pages again, from what the collection holds now (articles from both stores)."""
+    logger.warning(
+        "catch-up %s: %d %s pages do not match the target; reconciling them again",
+        ctx.name,
+        len(entries),
+        what,
+    )
+    await _run_windows(ctx, iter(entries), advance=False)
+
+
+def _refuse_residue(ctx: _Context, entries: Sequence[_Entry], what: str) -> EmbedRefused:
+    """The refusal for pages that still disagree after a repair; counts and page ids only."""
+    shown = ", ".join(str(entry.page_id) for entry in entries[:5])
+    more = ", ..." if len(entries) > 5 else ""
+    msg = (
+        f"{len(entries)} {what} pages of {ctx.name} still do not match snapshot "
+        f"{ctx.header.target} after a repair (page ids {shown}{more}); the collection stays "
+        "at the old snapshot. Run `embed --full`"
+    )
+    return EmbedRefused(msg)
+
+
+async def _audit(ctx: _Context) -> None:
+    """Check the audit sample, reconcile what disagrees and check it again.
+
+    Raises:
+        EmbedRefused: A sampled page still disagrees after the repair.
+    """
+    pages = list(ctx.header.audit)
+    wrong = await asyncio.to_thread(_audit_residue, ctx, pages)
+    if not wrong:
+        return
+    await _repair(ctx, wrong, "audited")
+    remaining = await asyncio.to_thread(_audit_residue, ctx, [entry.page_id for entry in wrong])
+    if remaining:
+        raise _refuse_residue(ctx, remaining, "audited")
+
+
+async def _verify(ctx: _Context) -> int:
+    """Check the collection against the target; repair what disagrees; return the exact count.
+
+    Every listed page's points are read (payload only) and judged by `_residue`; a block with
+    residue is reconciled again at once and read again. Then the audit sample, then the exact
+    point count. The caller compares the count with the expected one.
+
+    There is no checkpoint, and every call starts at the first listed page, on purpose: what a
+    pass read, and the writes of its repairs, may still be only in memory (module docstring), so
+    a verify that remembered how far it got would resume past pages whose confirmed writes a
+    power cut had lost. A crash costs one more pass; the state stays in phase `verify` so that
+    the apply is not repeated.
+
+    Returns:
+        The exact number of points in the collection.
+
+    Raises:
+        EmbedRefused: A page still disagrees after its repair.
+    """
+    done = 0
+    progress = _CatchUpProgress(
+        ctx.tuning.clock, ctx.tuning.progress_seconds, ctx.header.total, done, ctx.state
+    )
+    logger.info("catch-up %s: verifying %d listed pages", ctx.name, ctx.header.total)
+    with contextlib.closing(_iter_list(ctx.list_path)) as entries:
+        while block := list(itertools.islice(entries, ctx.tuning.window_pages)):
+            wrong = await asyncio.to_thread(_residue, ctx, block)
+            if wrong:
+                await _repair(ctx, wrong, "listed")
+                remaining = await asyncio.to_thread(_residue, ctx, wrong)
+                if remaining:
+                    raise _refuse_residue(ctx, remaining, "listed")
+            done += len(block)
+            progress.report(ctx.name, ctx.state, done, "verified")
+    await _audit(ctx)
+    return await asyncio.to_thread(_exact_count, ctx.client, ctx.name)
+
+
+async def _run_pending(ctx: _Context) -> int:
+    """Apply (unless it is done), verify, settle and recount, fixing a wrong count once each way.
+
+    A lost upsert of a brand-new point id leaves every page's payloads right and the count short,
+    and no payload read can find which page; the remedy is the whole list again, which is
+    idempotent and embeds only what is really missing. Once is enough to cure a lost write and
+    not enough to loop on a defect, so a second wrong count refuses. (A crash during the re-apply
+    forgets that it happened, and the next process may do it once more: bounded per process.)
+
+    A verify that is clean and a count that is right are not yet a catch-up that is safe to
+    record: they were read from what Qdrant acknowledged, which a power cut can still take back
+    (`_SETTLE_SECONDS`). So the run waits that long, counts again, and only a count that still
+    equals the expected one is returned. A count that moved meanwhile sends the run through
+    verify again, once; a second change refuses.
+
+    Returns:
+        The exact point count, equal to the expected one, after the settling wait.
+
+    Raises:
+        EmbedRefused: The count is still wrong after the re-apply or after the second settling
+            wait, or a page does not verify.
+    """
+    reapplied = resettled = False
+    while True:
+        if ctx.state.catchup_phase == "apply":
+            await _apply(ctx)
+        count = await _verify(ctx)
+        expected = ctx.state.catchup_expected
+        if count == expected:
+            logger.info(
+                "catch-up %s: verified; waiting %.0f s for what was written to reach the disk",
+                ctx.name,
+                _SETTLE_SECONDS,
+            )
+            await ctx.tuning.sleep(_SETTLE_SECONDS)
+            count = await asyncio.to_thread(_exact_count, ctx.client, ctx.name)
+            if count == expected:
+                return count
+            if resettled:
+                msg = (
+                    f"{ctx.name} held {expected} points when verified and {count} after waiting "
+                    "for them to reach the disk, twice; the collection stays at the old snapshot. "
+                    "Run `embed --full`"
+                )
+                raise EmbedRefused(msg)
+            resettled = True
+            logger.warning(
+                "catch-up %s: %d points after the wait where %d were counted before it; "
+                "verifying again",
+                ctx.name,
+                count,
+                expected,
+            )
+            continue
+        if reapplied:
+            msg = (
+                f"{ctx.name} holds {count} points after the whole change list was applied twice, "
+                f"where {expected} are expected, though every checked page matches snapshot "
+                f"{ctx.header.target}; the collection stays at the old snapshot. Run `embed --full`"
+            )
+            raise EmbedRefused(msg)
+        reapplied = True
+        logger.warning(
+            "catch-up %s: %d points where %d are expected and every listed page matches; "
+            "applying the whole list again",
+            ctx.name,
+            count,
+            expected,
+        )
+        ctx.state = replace(
+            ctx.state,
+            catchup_phase="apply",
+            catchup_last_page_id=-1,
+            catchup_expected=ctx.state.catchup_base,
+        )
+        _write_state(ctx.state_path, ctx.state)
+
+
+def _sweep_lists(directory: Path, born: str) -> None:
+    """Delete every change list (and scratch file of one) of collection `born`.
+
+    Only called when no catch-up is pending, so every such file is stale: the one just finished,
+    a superseded one a crash left, or one a crash left after the state was already written.
+    """
+    for stale in directory.glob(f"{_LIST_PREFIX}{born}_*"):
+        stale.unlink(missing_ok=True)
+
+
+def _finish(ctx: _Context, count: int) -> None:
+    """Record the catch-up as complete: the new snapshot, the exact count, no catch-up pending.
+
+    Writes the state with every catch-up field back to its default, then deletes the change lists
+    of this collection (this one, and any a crash left behind). `ctx.state` is left as it was, so
+    the caller can still report the counters. The collection, its settings and its alias are not
+    touched: the alias already points here, and an HNSW parameter change would rebuild every
+    segment.
+
+    Args:
+        ctx: The run.
+        count: The exact point count verify found, equal to the expected one.
+    """
+    state = ctx.state
+    done = replace(
+        state,
+        applied_snapshot=ctx.header.target,
+        passages=count,
+        articles=ctx.target_store.count(),
+        catchup_target="",
+        catchup_phase="",
+        catchup_last_page_id=-1,
+        catchup_base=-1,
+        catchup_expected=-1,
+        catchup_embedded=0,
+        catchup_moved=0,
+        catchup_kept=0,
+        catchup_deleted=0,
+    )
+    _write_state(ctx.state_path, done)
+    _sweep_lists(ctx.list_path.parent, state.born)
+    logger.info(
+        "catch-up %s complete: now reflects snapshot %s with %d points (%d embedded, %d moved, "
+        "%d kept, %d deleted)",
+        ctx.name,
+        done.applied_snapshot,
+        count,
+        state.catchup_embedded,
+        state.catchup_moved,
+        state.catchup_kept,
+        state.catchup_deleted,
+    )
+
+
+# -- the run --------------------------------------------------------------------------------------
+
+
+async def run_catch_up(
+    config: MirrorConfig,
+    client: QdrantClient,
+    target_store: ArticleStore,
+    embedder: Embedder | None,
+    *,
+    dry_run: bool = False,
+    clock: Callable[[], float] = time.monotonic,
+    window_pages: int = _WINDOW_PAGES,
+    windows_queued: int = _WINDOWS_QUEUED,
+    progress_seconds: float = _PROGRESS_SECONDS,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> CatchUpReport:
+    """Bring the semantic collection the alias points at from its snapshot to the target's.
+
+    Plans (or resumes) the catch-up, applies it window by window, verifies it and records it
+    done; see the module docstring. A pending catch-up to the same target resumes where its state
+    says; one to another target is planned again, keeping every page of the old list. A
+    collection that already reflects the target is left alone. The caller holds the build lock and
+    has chosen this mode with `choose_mode`; the conditions it relies on are checked again.
+
+    Args:
+        config: Service settings (`data_dir`, `min_free_disk_gb`, `embedding_*`).
+        client: A Qdrant client for the loopback server.
+        target_store: The store of the snapshot the keyword index serves (T), read in page-id
+            order and page by page. Must be an `ArticleStore`: the plan reads its signatures.
+        embedder: Provides one vector per text; closed by the caller. May be None only on a dry
+            run.
+        dry_run: Plan, log the counts and return, writing nothing (no list, no state).
+        clock: Monotonic seconds, for progress lines and the report.
+        window_pages: Most listed pages in one window.
+        windows_queued: Windows that may be in progress at once.
+        progress_seconds: Seconds between progress lines.
+        sleep: Awaited for `_SETTLE_SECONDS` once, between a clean verify and recording the
+            catch-up as done. Tests pass a recorder; nothing else waits.
+
+    Returns:
+        What was (or on a dry run would be) done: counts only.
+
+    Raises:
+        ValueError: `embedder` is None and `dry_run` is False.
+        EmbedRefused: The collection cannot be brought forward and a person must decide (the
+            conditions of `choose_mode`, the valve, the base count, the embed trip, a missing
+            change list, a verify that fails twice). The state is intact and applied_snapshot is
+            unchanged.
+        EmbedError: The embedding server failed for good, or a vector did not match its text.
+            The state is intact: run again to resume.
+        BuildError: The disk is below the floor and the room the rewritten segments need.
+        Exception: Whatever Qdrant or the stores raise. The state is intact: run again to resume.
+    """
+    if embedder is None and not dry_run:
+        msg = "a catch-up that writes needs an embedder; only a dry run may go without one"
+        raise ValueError(msg)
+    began = clock()
+    tag = target_store.snapshot.tag
+    resolved = _resolve(config, client, tag)
+    state = resolved.state
+    if state.applied_snapshot == tag and not state.catchup_target:
+        logger.info("catch-up %s: already reflects snapshot %s; nothing to do", resolved.name, tag)
+        if not dry_run:
+            # A crash after the state was written and before the lists were deleted left them.
+            _sweep_lists(resolved.state_path.parent, resolved.born)
+        return CatchUpReport(
+            mode="nothing",
+            target=tag,
+            applied=tag,
+            listed={},
+            embedded=0,
+            moved=0,
+            kept=0,
+            deleted=0,
+            passages=state.passages,
+            seconds=clock() - began,
+            dry_run=dry_run,
+        )
+    tuning = _Tuning(window_pages, windows_queued, clock, progress_seconds, sleep)
+    old_store = _open_old_store(config, state.applied_snapshot)
+    try:
+        return await _catch_up(
+            config,
+            client,
+            resolved,
+            target_store,
+            old_store,
+            embedder,
+            tuning,
+            began,
+            dry_run=dry_run,
+        )
+    finally:
+        old_store.close()
+
+
+async def _catch_up(
+    config: MirrorConfig,
+    client: QdrantClient,
+    resolved: _Resolved,
+    target_store: ArticleStore,
+    old_store: ArticleStore,
+    embedder: Embedder | None,
+    tuning: _Tuning,
+    began: float,
+    *,
+    dry_run: bool,
+) -> CatchUpReport:
+    """Plan or resume, then apply, verify and finish; the body of `run_catch_up`.
+
+    Raises:
+        EmbedRefused: A pending catch-up to this target whose list or state is missing or
+            inconsistent, and everything `run_catch_up` raises.
+    """
+    state = resolved.state
+    applied, tag = state.applied_snapshot, target_store.snapshot.tag
+    list_path = _list_path(config.data_dir, resolved.born, applied, tag)
+    if state.catchup_target == tag:
+        header = _read_header(list_path, applied, tag)
+        if state.catchup_phase not in _PHASES or state.catchup_base < 0:
+            msg = (
+                f"{resolved.name} has a catch-up to {tag} pending, but its state is "
+                "inconsistent; run `embed --full`"
+            )
+            raise EmbedRefused(msg)
+        logger.info(
+            "catch-up %s: resuming the %s phase of %s -> %s after page id %d",
+            resolved.name,
+            state.catchup_phase,
+            applied,
+            tag,
+            state.catchup_last_page_id,
+        )
+    else:
+        header, state = await _plan_and_write(
+            config, client, resolved, target_store, old_store, tuning, list_path, dry_run=dry_run
+        )
+    if dry_run or embedder is None:
+        return _report(
+            state,
+            tag,
+            applied,
+            header.counts,
+            state.passages,
+            tuning.clock() - began,
+            dry_run=True,
+        )
+    ctx = _Context(
+        config=config,
+        client=client,
+        name=resolved.name,
+        state_path=resolved.state_path,
+        list_path=list_path,
+        header=header,
+        target_store=target_store,
+        old_store=old_store,
+        embedder=embedder,
+        semaphore=asyncio.Semaphore(config.embedding_concurrency),
+        tuning=tuning,
+        state=state,
+    )
+    count = await _run_pending(ctx)
+    _finish(ctx, count)
+    return _report(
+        ctx.state, tag, applied, header.counts, count, tuning.clock() - began, dry_run=False
+    )

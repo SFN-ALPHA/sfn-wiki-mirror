@@ -71,9 +71,10 @@ Non-obvious constraints:
   separately: fewer segments, fewer reads per query (docs/DECISIONS.md D9). The maintenance job
   keeps the live collection equal to it.
 * **Local state, no build state.** Progress lives in `state/index_semantic_<born>.json`, written
-  atomically after every window. This stage never writes `build.json`: the index being served is
-  fine while an embedding run is failing, and `/v1/wiki/health` must not say otherwise. It does
-  hold the build lock, so a monthly build waits for it.
+  atomically and durably (temp file and directory fsynced, `_write_state`) after every window.
+  This stage never writes `build.json`: the index being served is fine while an embedding run is
+  failing, and `/v1/wiki/health` must not say otherwise. It does hold the build lock, so a
+  monthly build waits for it.
 
 See docs/DESIGN.md sections 5 and 12.
 """
@@ -84,6 +85,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import re
 import time
 import uuid
@@ -1472,8 +1474,31 @@ def _read_state(path: Path, born: str, *, quiet: bool = False) -> _EmbedState | 
 
 
 def _write_state(path: Path, state: _EmbedState) -> None:
-    """Write the state atomically (temp file, then rename) so a crash never tears it."""
+    """Write the state atomically and durably: temp file, fsync, rename, fsync of the directory.
+
+    The rename means a crash never tears the file. The two fsyncs mean that once this returns, a
+    power cut cannot bring back the previous state: the checkpoint is what a resume trusts, and
+    the point of the checks in `_verified_checkpoint` and in the catch-up's verify is that the
+    state is never behind Qdrant by accident of caching, nor ahead of it by a half-written file.
+    The cost is two fsyncs a window, negligible beside the window's upsert on local NVMe.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     scratch = path.with_suffix(path.suffix + ".tmp")
-    scratch.write_text(state.as_json(), encoding="utf-8")
+    with scratch.open("w", encoding="utf-8") as out:
+        out.write(state.as_json())
+        out.flush()
+        os.fsync(out.fileno())
     scratch.replace(path)
+    _fsync_directory(path.parent)
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Flush a directory's entries to disk, so a rename into it survives a power cut.
+
+    Also used by `catchup` after it renames the change list into place.
+    """
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
