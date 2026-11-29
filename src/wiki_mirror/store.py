@@ -51,6 +51,15 @@ Non-obvious constraints:
 * **Compressors are not thread-shared.** One `ZstdCompressor` and one `ZstdDecompressor` per
   store instance, used under the instance lock. A read-only store may be shared by the API's
   worker threads; every read takes the lock for the few hundred microseconds it needs.
+* **The signature scan reads a read-only store in parallel, and only a read-only one.**
+  `iter_signatures` is latency-bound on the live box (one thread, one SQLite page read at a time),
+  so it cuts the page-id space into fixed-size segments and reads them on several threads, each
+  with its own `immutable=1` connection to the same file, yielding the segments strictly in
+  page-id order with a bounded read-ahead. That is sound only because a read-only store never
+  changes; a writable (WAL, single-writer) store reads the same segments inline on the shared
+  connection under the lock, since a second connection to a store being written is outside what
+  this module promises. The worker connections need the file at the path it was opened from, and
+  they never touch the compressors above.
 * **Titles resolve in three steps** (see `by_title`): exact, case-insensitive, redirect.
 
 See docs/DESIGN.md sections 5 and 12.
@@ -61,7 +70,10 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Iterable, Iterator
+from collections import deque
+from collections.abc import Generator, Iterable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from itertools import islice
 from pathlib import Path
 from typing import Any, Final, NamedTuple
 
@@ -89,6 +101,40 @@ _ZSTD_LEVEL: Final = 9
 
 #: Rows fetched per round trip when streaming the whole store.
 _FETCH_BATCH: Final = 500
+
+#: Page ids per segment of the signature scan (`ArticleStore.iter_signatures`): one query, read
+#: whole by one worker. Page ids are sparse (the live box holds about 7.3 million articles per
+#: store over about 82 million ids, so a segment averages about 4,400 rows), and where they are
+#: dense a segment holds at most this many rows, which bounds what one worker buffers.
+_SIGNATURE_SEGMENT_IDS: Final = 50_000
+
+#: Threads reading signature segments at once on a read-only store. The one-thread scan on the
+#: live box is latency-bound, not throughput-bound: 6,250 SQLite page reads a second of about
+#: 13 KB (81 MB/s) at a queue depth near 1, which made the 7.3 million-article plan take about 28
+#: minutes. Each article's zstd text sits inline in its row, so the five signature columns are
+#: spread over the whole file and every leaf page costs a disk read. Measured there 2026-11-29 on
+#: the October store (16K-record ZFS dataset on NVMe), on fresh 2M-id slices spaced past the
+#: read-ahead so no trial was served from cache: 1 worker 122-131 MB/s (~11k rows/s); 4 workers
+#: 451-456 MB/s (36-40k rows/s); 8 workers 453-460 MB/s (32-34k rows/s); 12 and 16 workers
+#: ~290 MB/s (18-19k rows/s), where the threads convoy on the GIL that sqlite3 retakes per row.
+#: Four reaches the plateau with half the threads and memory of eight, and the catch-up runs two
+#: scans at once (eight threads), which is still on it.
+_SIGNATURE_SCAN_WORKERS: Final = 4
+
+#: Segments in flight or buffered per worker. Two keeps every worker busy while the consumer
+#: drains the head segment, and caps what a slow consumer can make the scan hold: the catch-up
+#: runs two scans at once under a 2 GB unit memory limit.
+_SIGNATURE_READAHEAD_PER_WORKER: Final = 2
+
+#: Thread-name prefix of the scan's worker pool, so a test (or `py-spy`) can tell its threads.
+_SCAN_THREAD_PREFIX: Final = "wiki-mirror-sigscan"
+
+#: One signature segment, `[lo, hi)` by page id. `ORDER BY page_id` is the table's own rowid
+#: order, so SQLite sorts nothing.
+_SIGNATURE_SEGMENT_SQL: Final = (
+    "SELECT page_id, title, revision_id, text_hash, is_disambiguation"
+    " FROM articles WHERE page_id >= ? AND page_id < ? ORDER BY page_id"
+)
 
 _SCHEMA: Final = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -172,12 +218,18 @@ class ArticleStore:
         conn: sqlite3.Connection,
         snapshot: SnapshotMeta,
         *,
+        path: Path,
         parser_version: int,
         readonly: bool,
         complete: bool = False,
     ) -> None:
-        """Wrap an open connection (use `create` or `open`)."""
+        """Wrap an open connection (use `create` or `open`).
+
+        `path` is the file `conn` was opened on: the signature scan's worker threads open their
+        own connections to it.
+        """
         self._conn = conn
+        self._path = path
         self._snapshot = snapshot
         self._parser_version = parser_version
         self._readonly = readonly
@@ -298,6 +350,7 @@ class ArticleStore:
         return cls(
             conn,
             snapshot_from_json(raw),
+            path=path,
             parser_version=int(parser),
             readonly=readonly,
             complete=complete,
@@ -550,35 +603,165 @@ class ArticleStore:
             yield from batch
             last = batch[-1].page_id
 
-    def iter_signatures(self, after: int | None = None) -> Iterator[ArticleSignature]:
+    def iter_signatures(
+        self,
+        after: int | None = None,
+        *,
+        workers: int | None = None,
+        segment_ids: int | None = None,
+    ) -> Generator[ArticleSignature, None, None]:
         """Every article's signature in ascending page-id order, without its text.
 
-        The cheap scan behind the semantic catch-up's diff (docs/ROADMAP.md): it reads five
-        small columns by keyset on page id, in bounded batches like `iter_articles`, but never
-        touches the zstd blob and runs no redirect query, so it costs a fraction of the CPU
-        across millions of rows and holds no more than one batch in memory.
+        The scan behind the semantic catch-up's diff (docs/ROADMAP.md). It reads five small
+        columns and never touches the zstd blob or the redirect table, but each article's blob
+        sits inline in its row, so on the live box the scan is bound by the latency of one page
+        read at a time, not by throughput (`_SIGNATURE_SCAN_WORKERS`). So the page-id space, from
+        `after + 1` (or the lowest id) up to the highest id present when the scan starts, is cut
+        into contiguous segments of `segment_ids` ids. Each segment is read whole by one
+        `page_id >= ? AND page_id < ?` query, and the segments are yielded strictly in order,
+        so the output is the same whichever way they were read: every article once, ascending.
+
+        **Read-only store (the catch-up's case): parallel.** `workers` threads each read segments
+        on their own `mode=ro&immutable=1` connection to the same file, so many page reads are
+        outstanding at once. That is sound only because a read-only store never changes.
+        **Writable store (the build's single writer, in WAL): inline.** The same segments are
+        read one at a time on the store's shared connection under its lock, with no thread and
+        no extra connection, because a second connection to a store being written is outside
+        what this module promises. `workers` is ignored there (as is `workers=1` anywhere),
+        and rows a writer adds above the highest id the scan started with are not seen.
+
+        Memory is bounded however slow the consumer is: at most `workers * 2` segments are
+        submitted or buffered ahead of the one being yielded
+        (`_SIGNATURE_READAHEAD_PER_WORKER`), so at most `(2 * workers + 1) * segment_ids` rows
+        are held, a few hundred bytes each, and far fewer where page ids are sparse. Each
+        worker's connection keeps SQLite's default small page cache, not the shared
+        connection's 64 MB: a scan reads every page once, so a big cache would only cost memory.
+
+        **Shutdown.** The threads and connections last as long as the iterator. When it is
+        exhausted, closed early (`close()`, or a `break` that drops it) or raises, the segments
+        not yet started are cancelled, those in flight finish (one segment's read each), the
+        threads are joined and every worker connection is closed, all before control returns.
+        An error in a worker (a failed read, a connection that cannot open) reaches the consumer
+        as that exception, after every row of the segments before it, never swallowed and
+        never as a hang.
 
         Args:
             after: Resume point: only articles with a page id strictly greater than this (a
                 checkpointed caller passes the last page id it finished). None starts from the
                 beginning.
+            workers: Reader threads on a read-only store; None takes `_SIGNATURE_SCAN_WORKERS`.
+                Exists so tests can force a worker count.
+            segment_ids: Page ids per segment; None takes `_SIGNATURE_SEGMENT_IDS`. Exists so
+                tests can force many small segments.
 
-        Yields:
-            One `ArticleSignature` per article, with the `text_hash` as stored.
+        Returns:
+            A generator of one `ArticleSignature` per article, with the `text_hash` as stored.
+            Close it (or exhaust it) to release the worker threads and connections promptly.
+
+        Raises:
+            ValueError: `workers` or `segment_ids` is below 1. Raised by this call, not by the
+                first row.
+            StoreError: (while iterating) a worker's connection cannot be opened, for instance
+                because the file is gone from the path the store was opened from.
+            sqlite3.Error: (while iterating) a segment's read failed.
         """
-        last = -1 if after is None else after
-        while True:
+        worker_count = _SIGNATURE_SCAN_WORKERS if workers is None else workers
+        segment_size = _SIGNATURE_SEGMENT_IDS if segment_ids is None else segment_ids
+        if worker_count < 1:
+            msg = f"workers must be a positive integer, not {worker_count}"
+            raise ValueError(msg)
+        if segment_size < 1:
+            msg = f"segment_ids must be a positive integer, not {segment_size}"
+            raise ValueError(msg)
+        segments = self._signature_segments(after, segment_size)
+        if self._readonly and worker_count > 1:
+            return self._scan_signatures_parallel(segments, worker_count)
+        return self._scan_signatures_inline(segments)
+
+    def _signature_segments(
+        self, after: int | None, segment_ids: int
+    ) -> Iterator[tuple[int, int]]:
+        """The half-open page-id ranges `[lo, hi)` a signature scan reads, in ascending order.
+
+        The ranges tile the ids from `after + 1` (or the lowest id) up to the highest id present
+        when the first one is asked for, so a gap longer than a segment costs a few empty ranges
+        and an empty store or an `after` past the highest id costs none. The lock is held only
+        for the two bound queries, never across a yield.
+        """
+        with self._lock:
+            # Two statements on purpose: SQLite answers a lone MIN or MAX over the rowid with one
+            # seek to an end of the b-tree, but both in one query scan the whole table, which is
+            # the cost this scan exists to avoid.
+            low = self._conn.execute("SELECT MIN(page_id) FROM articles").fetchone()[0]
+            high = self._conn.execute("SELECT MAX(page_id) FROM articles").fetchone()[0]
+        if low is None:
+            return
+        start = low if after is None else max(low, after + 1)
+        stop = high + 1
+        for lo in range(start, stop, segment_ids):
+            # Clamped, so no bound ever exceeds the highest id by more than one.
+            yield lo, min(lo + segment_ids, stop)
+
+    def _scan_signatures_inline(
+        self, segments: Iterator[tuple[int, int]]
+    ) -> Generator[ArticleSignature, None, None]:
+        """Read signature segments one at a time on the shared connection, under the lock.
+
+        The writable store's path and the single-worker one: the same segments and the same
+        query as the parallel scan, with no thread and no connection of its own to clean up. The
+        lock is held for one segment's read, not across the yields.
+        """
+        for lo, hi in segments:
             with self._lock:
-                rows = self._conn.execute(
-                    "SELECT page_id, title, revision_id, text_hash, is_disambiguation"
-                    " FROM articles WHERE page_id > ? ORDER BY page_id LIMIT ?",
-                    (last, _FETCH_BATCH),
-                ).fetchall()
-            if not rows:
-                return
-            for row in rows:
-                yield ArticleSignature(row[0], row[1], row[2], row[3], bool(row[4]))
-            last = rows[-1][0]
+                rows = _read_signature_segment(self._conn, lo, hi)
+            yield from rows
+
+    def _scan_signatures_parallel(
+        self, segments: Iterator[tuple[int, int]], workers: int
+    ) -> Generator[ArticleSignature, None, None]:
+        """Read signature segments on `workers` threads, yielded in order with bounded read-ahead.
+
+        Only for a read-only (immutable) store: each thread opens its own connection to the
+        file. The consumer submits segments until `workers * 2` are pending, then waits on the
+        oldest one, so no more than that is ever read ahead. Nothing is created until the first
+        row is asked for, and the `finally` releases everything on every way out.
+        """
+        local = threading.local()
+        opened: list[sqlite3.Connection] = []
+        opened_lock = threading.Lock()
+
+        def read(lo: int, hi: int) -> list[ArticleSignature]:
+            """Read one segment on this thread's own connection, opening it on first use."""
+            conn: sqlite3.Connection | None = getattr(local, "conn", None)
+            if conn is None:
+                # Opened here, not by an executor initializer: a failing initializer breaks the
+                # pool with `BrokenThreadPool`, hiding the real `StoreError` from the consumer.
+                conn = self._connect_readonly(self._path, immutable=True)
+                with opened_lock:
+                    opened.append(conn)
+                local.conn = conn
+            return _read_signature_segment(conn, lo, hi)
+
+        readahead = workers * _SIGNATURE_READAHEAD_PER_WORKER
+        pending: deque[Future[list[ArticleSignature]]] = deque()
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=_SCAN_THREAD_PREFIX)
+        try:
+            while True:
+                for lo, hi in islice(segments, readahead - len(pending)):
+                    pending.append(pool.submit(read, lo, hi))
+                if not pending:
+                    return
+                # The head's own exception, if it has one, is raised here, in order.
+                yield from pending.popleft().result()
+        finally:
+            # Waits for the reads in flight before any connection is closed: closing one under a
+            # running statement is what this ordering rules out. Every worker has exited by the
+            # time `opened` is read, so the list is complete.
+            try:
+                pool.shutdown(wait=True, cancel_futures=True)
+            finally:
+                for conn in opened:
+                    conn.close()
 
     def count(self) -> int:
         """Number of articles stored."""
@@ -637,6 +820,23 @@ def snapshot_from_json(raw: str) -> SnapshotMeta:
     except (KeyError, TypeError) as exc:
         msg = "not a snapshot description"
         raise ValueError(msg) from exc
+
+
+def _read_signature_segment(conn: sqlite3.Connection, lo: int, hi: int) -> list[ArticleSignature]:
+    """Every signature with `lo <= page_id < hi`, in page-id order, read whole on `conn`.
+
+    The one read both the inline and the parallel signature scans make. The rows are turned into
+    `ArticleSignature` here, on the worker, so the consumer that merges two scans in the
+    catch-up does the least work per row. sqlite3 releases the GIL while a statement steps,
+    which is what lets several of these overlap their disk reads.
+
+    Args:
+        conn: A connection to the article store; the caller owns it and, if it is shared, its lock.
+        lo: First page id of the segment (inclusive).
+        hi: End of the segment (exclusive).
+    """
+    rows = conn.execute(_SIGNATURE_SEGMENT_SQL, (lo, hi)).fetchall()
+    return [ArticleSignature(row[0], row[1], row[2], row[3], bool(row[4])) for row in rows]
 
 
 def _meta(conn: sqlite3.Connection, key: str) -> str | None:

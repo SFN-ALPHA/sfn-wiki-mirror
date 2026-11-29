@@ -376,7 +376,9 @@ collection (hours), a full run only for the first run or on `embed-now --full`. 
 * **Reading the stores' signatures was not cheap; solved.** Measured 2026-11-28 on the 128K dataset, a join of the
   two stores read 1.67 TB for 53 GB of files. *Measured 2026-11-29 on the 16K dataset:* a merged pass over both
   stores' `iter_signatures` takes 1,753 s, one store about 11 minutes. The diff reads the two stores that way
-  (point 2); the Qdrant payload scroll was rejected at about 315 GB of reads.
+  (point 2); the Qdrant payload scroll was rejected at about 315 GB of reads. *Then made parallel (2026-11-29):* the
+  one-thread scan was latency-bound (6,250 reads/s at a queue depth near 1), so it reads disjoint page-id segments
+  on 4 threads per store, measured on the box at 451-456 MB/s against 122-131 MB/s (more threads convoy on the GIL).
 * No collection setting changes during a catch-up (the full run's HNSW toggle would rebuild every segment, about
   6 hours). *Built:* a spy test shows it never updates or re-aliases the collection. A revision-only page is not
   listed and keeps A's `revision_id` in its payload, which nothing reads (search shows the revision from the store).

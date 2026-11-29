@@ -3,6 +3,13 @@
 Schema 2 (docs/DESIGN.md section 12.3) is qualified here too: the `text_hash` column is stored as
 given and read back as stored, an article whose hash is not its text's is refused, the parser
 version recorded at creation survives a reopen, and a schema-1 file is refused.
+
+The signature scan's parallel read of a read-only store is qualified with the worker threads and
+connections it opens: its output equals the single-worker scan's (ascending page id, every article
+once, `after` honoured), its read-ahead is bounded, and threads and connections are gone after an
+exhausted, closed-early, broken-out-of or failed scan. Those tests force small segments and a
+worker count, and find stragglers by thread-name prefix and a recorded connection list, never by
+timing.
 """
 
 from __future__ import annotations
@@ -10,7 +17,8 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +26,11 @@ import pytest
 
 from wiki_mirror.records import Article, SnapshotMeta, text_hash
 from wiki_mirror.store import (
+    _SCAN_THREAD_PREFIX,
+    ArticleSignature,
     ArticleStore,
     StoreError,
+    _read_signature_segment,
     snapshot_from_json,
     snapshot_to_json,
     store_path,
@@ -278,6 +289,292 @@ def test_iter_signatures_works_on_a_readonly_store(tmp_path: Path, snapshot: Sna
         (1, "One", 1, text_hash("Body of One at revision 1."), False),
         (2, "Two", 1, text_hash("Body of Two at revision 1."), True),
     ]
+
+
+#: Page ids for the parallel-scan tests, read in 3-id segments from the lowest id (so the grid is
+#: [1, 4), [4, 7), ...): a dense run, ids that open and that close a segment (10 and 12, 40 and
+#: 91), a segment boundary between neighbours (12 and 13), gaps far longer than a segment (13 to
+#: 40, 43 to 90) and a dense run at the end.
+_SPARSE_IDS = (1, 2, 3, 4, 5, 6, 7, 10, 12, 13, 40, 41, 43, 90, 91, 92, 93)
+
+#: What `_article(page_id, f"T{page_id}", is_disambiguation=page_id % 2 == 0)` signs as.
+_ScanRow = tuple[int, str, int, int, bool]
+
+
+def _scan_row(page_id: int) -> _ScanRow:
+    """The signature of the article `serve` stores under this page id."""
+    body = f"Body of T{page_id} at revision 1."
+    return (page_id, f"T{page_id}", 1, text_hash(body), page_id % 2 == 0)
+
+
+@pytest.fixture
+def serve(
+    tmp_path: Path, snapshot: SnapshotMeta
+) -> Iterator[Callable[[Iterable[int]], ArticleStore]]:
+    """Build a store of the given page ids, finalize it and open it read-only (closed after)."""
+    opened: list[ArticleStore] = []
+
+    def serve_ids(page_ids: Iterable[int]) -> ArticleStore:
+        path = store_path(tmp_path / f"served{len(opened)}", snapshot)
+        built = ArticleStore.create(path, snapshot, parser_version=_PARSER)
+        built.add_many(
+            [_article(pid, f"T{pid}", is_disambiguation=pid % 2 == 0) for pid in page_ids]
+        )
+        built.finalize()
+        built.close()
+        served = ArticleStore.open(path, readonly=True)
+        opened.append(served)
+        return served
+
+    yield serve_ids
+    for served in opened:
+        served.close()
+
+
+def _record_connections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[sqlite3.Connection, Path, bool]]:
+    """Record every connection `ArticleStore._connect_readonly` opens from now on.
+
+    Call it after the store under test is open, so only the scan's own connections land in the
+    list. Each entry is the connection, the path it was opened on and the `immutable` flag.
+    """
+    opened: list[tuple[sqlite3.Connection, Path, bool]] = []
+    real = ArticleStore._connect_readonly
+
+    def record(path: Path, *, immutable: bool) -> sqlite3.Connection:
+        conn = real(path, immutable=immutable)
+        opened.append((conn, path, immutable))
+        return conn
+
+    monkeypatch.setattr(ArticleStore, "_connect_readonly", staticmethod(record))
+    return opened
+
+
+def _is_closed(conn: sqlite3.Connection) -> bool:
+    """Whether the connection has been closed (SQLite refuses any statement on it)."""
+    try:
+        conn.execute("SELECT 1")
+    except sqlite3.ProgrammingError:
+        return True
+    return False
+
+
+def _scan_threads() -> list[str]:
+    """Names of the signature scan's worker threads still alive."""
+    return [t.name for t in threading.enumerate() if t.name.startswith(_SCAN_THREAD_PREFIX)]
+
+
+def _assert_released(opened: list[tuple[sqlite3.Connection, Path, bool]]) -> None:
+    """Every recorded worker connection is closed and no scan thread is alive."""
+    assert all(_is_closed(conn) for conn, _, _ in opened)
+    assert _scan_threads() == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("segment_ids", [1, 3, 5, 1000])
+def test_iter_signatures_parallel_output_equals_single_worker_and_page_id_order(
+    serve: Callable[[Iterable[int]], ArticleStore], segment_ids: int
+) -> None:
+    served = serve(_SPARSE_IDS)
+    parallel = list(served.iter_signatures(workers=4, segment_ids=segment_ids))
+    single = list(served.iter_signatures(workers=1, segment_ids=segment_ids))
+    assert parallel == single == [_scan_row(pid) for pid in _SPARSE_IDS]
+    assert [sig.page_id for sig in parallel] == [a.page_id for a in served.iter_articles()]
+
+
+@pytest.mark.unit
+def test_iter_signatures_defaults_output_equals_forced_small_segments(
+    serve: Callable[[Iterable[int]], ArticleStore],
+) -> None:
+    served = serve(_SPARSE_IDS)
+    assert list(served.iter_signatures()) == list(served.iter_signatures(workers=4, segment_ids=3))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "after", [-5, 0, 1, 3, 4, 6, 7, 12, 13, 20, 39, 40, 42, 43, 89, 90, 92, 93, 94, 10_000]
+)
+def test_iter_signatures_parallel_after_starts_strictly_after_it(
+    serve: Callable[[Iterable[int]], ArticleStore], after: int
+) -> None:
+    served = serve(_SPARSE_IDS)
+    expected = [_scan_row(pid) for pid in _SPARSE_IDS if pid > after]
+    assert list(served.iter_signatures(after, workers=4, segment_ids=3)) == expected
+
+
+@pytest.mark.unit
+def test_iter_signatures_parallel_on_an_empty_readonly_store_yields_nothing_and_opens_nothing(
+    serve: Callable[[Iterable[int]], ArticleStore], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = serve([])
+    opened = _record_connections(monkeypatch)
+    assert list(served.iter_signatures(workers=4, segment_ids=3)) == []
+    assert opened == []
+    _assert_released(opened)
+
+
+@pytest.mark.unit
+def test_iter_signatures_parallel_past_the_last_page_opens_nothing(
+    serve: Callable[[Iterable[int]], ArticleStore], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = serve(_SPARSE_IDS)
+    opened = _record_connections(monkeypatch)
+    assert list(served.iter_signatures(93, workers=4, segment_ids=3)) == []
+    assert opened == []
+    _assert_released(opened)
+
+
+@pytest.mark.unit
+def test_iter_signatures_parallel_workers_use_immutable_connections_one_per_worker_at_most(
+    serve: Callable[[Iterable[int]], ArticleStore], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = serve(range(1, 61))
+    opened = _record_connections(monkeypatch)
+    assert len(list(served.iter_signatures(workers=4, segment_ids=3))) == 60
+    assert 1 <= len(opened) <= 4
+    assert {immutable for _, _, immutable in opened} == {True}
+    assert {path for _, path, _ in opened} == {served._path}
+    _assert_released(opened)
+
+
+@pytest.mark.unit
+def test_iter_signatures_parallel_reads_every_segment_exactly_once(
+    serve: Callable[[Iterable[int]], ArticleStore], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = serve(_SPARSE_IDS)
+    reads: list[int] = []
+
+    def counting(conn: sqlite3.Connection, lo: int, hi: int) -> list[ArticleSignature]:
+        reads.append(lo)
+        return _read_signature_segment(conn, lo, hi)
+
+    monkeypatch.setattr("wiki_mirror.store._read_signature_segment", counting)
+    assert len(list(served.iter_signatures(workers=4, segment_ids=3))) == len(_SPARSE_IDS)
+    assert sorted(reads) == list(range(1, 94, 3))
+
+
+@pytest.mark.unit
+def test_iter_signatures_parallel_readahead_never_exceeds_twice_the_workers(
+    serve: Callable[[Iterable[int]], ArticleStore], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = serve(range(1, 61))
+    reads: list[int] = []
+
+    def counting(conn: sqlite3.Connection, lo: int, hi: int) -> list[ArticleSignature]:
+        reads.append(lo)
+        return _read_signature_segment(conn, lo, hi)
+
+    monkeypatch.setattr("wiki_mirror.store._read_signature_segment", counting)
+    scan = served.iter_signatures(workers=2, segment_ids=3)
+    next(scan)
+    scan.close()
+    # 20 segments exist; a consumer that took one row has caused at most 2 workers * 2 reads.
+    assert 1 <= len(reads) <= 4
+
+
+@pytest.mark.unit
+def test_iter_signatures_parallel_close_early_releases_threads_and_connections(
+    serve: Callable[[Iterable[int]], ArticleStore], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = serve(range(1, 61))
+    opened = _record_connections(monkeypatch)
+    scan = served.iter_signatures(workers=4, segment_ids=3)
+    head = [next(scan), next(scan)]
+    scan.close()
+    assert head == [_scan_row(1), _scan_row(2)]
+    assert 1 <= len(opened) <= 4
+    _assert_released(opened)
+
+
+@pytest.mark.unit
+def test_iter_signatures_parallel_break_out_of_the_loop_releases_threads_and_connections(
+    serve: Callable[[Iterable[int]], ArticleStore], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = serve(range(1, 61))
+    opened = _record_connections(monkeypatch)
+    seen: list[int] = []
+    for sig in served.iter_signatures(workers=4, segment_ids=3):
+        seen.append(sig.page_id)
+        if len(seen) == 5:
+            break
+    assert seen == [1, 2, 3, 4, 5]
+    assert 1 <= len(opened) <= 4
+    _assert_released(opened)
+
+
+@pytest.mark.unit
+def test_iter_signatures_parallel_exhausted_scan_releases_threads_and_connections(
+    serve: Callable[[Iterable[int]], ArticleStore], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = serve(range(1, 61))
+    opened = _record_connections(monkeypatch)
+    assert len(list(served.iter_signatures(workers=4, segment_ids=3))) == 60
+    assert opened
+    _assert_released(opened)
+
+
+@pytest.mark.unit
+def test_iter_signatures_parallel_worker_read_error_reaches_the_consumer_after_earlier_rows(
+    serve: Callable[[Iterable[int]], ArticleStore], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = serve(range(1, 61))
+    opened = _record_connections(monkeypatch)
+
+    def failing(conn: sqlite3.Connection, lo: int, hi: int) -> list[ArticleSignature]:
+        if lo == 19:  # the seventh segment on the grid [1, 4), [4, 7), ...
+            raise sqlite3.OperationalError("disk I/O error")
+        return _read_signature_segment(conn, lo, hi)
+
+    monkeypatch.setattr("wiki_mirror.store._read_signature_segment", failing)
+    seen: list[int] = []
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        seen.extend(sig.page_id for sig in served.iter_signatures(workers=4, segment_ids=3))
+    assert seen == list(range(1, 19))
+    assert opened
+    _assert_released(opened)
+
+
+@pytest.mark.unit
+def test_iter_signatures_parallel_worker_connection_failure_reaches_the_consumer(
+    serve: Callable[[Iterable[int]], ArticleStore], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = serve(range(1, 61))
+
+    def refusing(path: Path, *, immutable: bool) -> sqlite3.Connection:
+        raise StoreError("cannot be opened read-only")
+
+    monkeypatch.setattr(ArticleStore, "_connect_readonly", staticmethod(refusing))
+    with pytest.raises(StoreError, match="cannot be opened read-only"):
+        list(served.iter_signatures(workers=4, segment_ids=3))
+    assert _scan_threads() == []
+
+
+@pytest.mark.unit
+def test_iter_signatures_on_a_writable_store_reads_inline_with_no_extra_connection(
+    store: ArticleStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.add_many(
+        [_article(pid, f"T{pid}", is_disambiguation=pid % 2 == 0) for pid in _SPARSE_IDS]
+    )
+    opened = _record_connections(monkeypatch)
+    scan = store.iter_signatures(workers=4, segment_ids=3)
+    first = next(scan)
+    assert _scan_threads() == []
+    assert [first, *scan] == [_scan_row(pid) for pid in _SPARSE_IDS]
+    assert opened == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("argument", "value"),
+    [("workers", 0), ("workers", -1), ("segment_ids", 0), ("segment_ids", -3)],
+)
+def test_iter_signatures_non_positive_workers_or_segment_ids_raise_value_error_at_the_call(
+    store: ArticleStore, argument: str, value: int
+) -> None:
+    with pytest.raises(ValueError, match=argument):
+        store.iter_signatures(**{argument: value})
 
 
 @pytest.mark.unit

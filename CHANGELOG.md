@@ -112,6 +112,12 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Changed
 
+- `ArticleStore.iter_signatures`, the scan behind the catch-up's plan, now reads a read-only store on several threads
+  (own immutable connections, disjoint page-id segments, yielded in page-id order with a bounded read-ahead), because
+  the one-thread scan was bound by the latency of one page read at a time (28 minutes for 7.3 million articles). The
+  output and the `after` resume are unchanged; a writable store still reads inline. Four workers, measured on the
+  box: 451-456 MB/s against 122-131 MB/s for one thread, the same as eight, and slower past that (the GIL). No
+  `deploy/FORMAT` change.
 - A keyword build's prune now also keeps the article store the semantic index is paired with
   ([D13](docs/DECISIONS.md#d13)): the store named by the `applied_snapshot` of the collection behind the alias
   `wikipedia_semantic` (its born tag's store when that state is unreadable). The coming in-place catch-up needs it to
