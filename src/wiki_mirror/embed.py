@@ -11,11 +11,16 @@ question embedded by `query_embed` using the model this stage recorded in the st
 
 Non-obvious constraints:
 
-* **A second collection beside the lexical one, with the same point ids and payload.**
-  `index.passage_payload` and `records.passage_point_id` are shared, so a later fusion joins the
-  two result lists on the point id. The lexical build skips a passage with no searchable term; this
-  one skips only a passage with no text at all, so the semantic collection can hold a few passages
-  the lexical one does not. Neither stage deletes the other's collection.
+* **A second collection beside the lexical one, with the same point ids and a payload that is
+  the lexical one plus `embed_hash`.** `index.passage_payload` and `records.passage_point_id` are
+  shared, so a later fusion joins the two result lists on the point id; search reads payload keys
+  by name, so the extra key changes nothing for it. `embed_hash` is `records.text_hash` of the
+  exact text the vector was made from (`embed_hash`, `semantic_payload`). It makes a point's
+  content explicit, which is what lets the catch-up (`catchup`) reuse a vector for any passage
+  whose embedded text is unchanged, under whatever point id it now has. The lexical build skips a
+  passage with no searchable term; this one skips only a passage with no text at all, so the
+  semantic collection can hold a few passages the lexical one does not. Neither stage deletes the
+  other's collection.
 * **The embedded text is `passage_embedding_text`** (title, heading and passage, as the evaluation
   measured, dense hit@5 0.953), recorded in the state as `TEXT_FORM`. The query side must embed
   its question as plain text, the form the evaluation used, and anything that changes the passage
@@ -102,7 +107,7 @@ from wiki_mirror.index import (
     indexed_chunker,
     passage_payload,
 )
-from wiki_mirror.records import Article, ArticleSource, passage_point_id
+from wiki_mirror.records import Article, ArticleSource, passage_point_id, text_hash
 from wiki_mirror.store import ArticleStore, StoreError
 from wiki_mirror.text.sanitize import Chunk
 
@@ -116,16 +121,20 @@ __all__ = [
     "SEMANTIC_QUANTIZATION",
     "TEXT_FORM",
     "EmbedError",
+    "EmbedRefused",
     "Embedder",
     "EmbeddingClient",
     "SemanticIndexInfo",
     "checked_vectors",
     "collection_name",
+    "embed_hash",
+    "embeddable_passages",
     "open_source_store",
     "passage_embedding_text",
     "run_embed",
     "semantic_index_complete",
     "semantic_index_info",
+    "semantic_payload",
     "semantic_state_file",
 ]
 
@@ -255,6 +264,21 @@ class EmbedError(BuildError):
     """The embedding stage cannot continue; the message says what to do and holds no secret."""
 
 
+class EmbedRefused(EmbedError):  # noqa: N818 - a refusal, named for the exit-2 verdict it maps to
+    """The stage refuses to run as configured, and running it again will not help.
+
+    Raised for a state a person must change (a catch-up with no store of the snapshot the
+    vectors reflect, settings that differ from the collection's, more changed articles than the
+    safety valve allows), as opposed to an `EmbedError` that a restart may cure (the embedding
+    server went away). The message names the way out, for example `embed --full`.
+
+    The exit-code contract: the `embed` command is to exit 2 on this (the mapping lives in
+    `__main__`), and `wiki-mirror-embed.service` has `RestartPreventExitStatus=2`, so systemd
+    does not restart a stage that would only refuse again. Any other `EmbedError` exits 1 and
+    is restarted from its checkpoint.
+    """
+
+
 class Embedder(Protocol):
     """What the stage needs of an embedding server: one vector per text, in order."""
 
@@ -328,6 +352,10 @@ class SemanticIndexInfo:
     applied_snapshot: str
     #: `index.chunker_fingerprint()` of the code that cut the passages.
     chunker: str
+    #: The snapshot a pending catch-up is bringing the collection to; empty when none is. While
+    #: it is set, `applied_snapshot` is still the old one and some points already hold the new
+    #: text, so the collection reflects neither store whole.
+    catchup_target: str = ""
 
 
 def semantic_index_info(
@@ -358,6 +386,7 @@ def semantic_index_info(
         dimensions=state.dimensions,
         applied_snapshot=state.applied_snapshot,
         chunker=state.chunker,
+        catchup_target=state.catchup_target,
     )
 
 
@@ -377,6 +406,65 @@ def passage_embedding_text(article: Article, chunk: Chunk) -> str:
         chunk: One of `index.indexable_chunks(article)`.
     """
     return chunk.indexed_text(article.title)
+
+
+def embed_hash(article: Article, chunk: Chunk) -> int:
+    """The fingerprint of the exact text a passage's vector is made from.
+
+    `records.text_hash` of `passage_embedding_text`: title, heading and passage. It names the
+    text a vector was embedded from, which is what the catch-up keys reuse on: a vector may stand
+    for any passage with the same `embed_hash`, whatever article version or chunk number it was
+    cut for. Every point written by the catch-up, and by a full run since, carries it in its
+    payload (`semantic_payload`).
+
+    Args:
+        article: The article the passage was cut from (only its title is used).
+        chunk: One of `index.indexable_chunks(article)`.
+
+    Returns:
+        A signed 64-bit integer, as `records.text_hash` gives.
+    """
+    return text_hash(passage_embedding_text(article, chunk))
+
+
+def semantic_payload(article: Article, chunk: Chunk) -> dict[str, Any]:
+    """The payload of a passage's point in the semantic collection.
+
+    The lexical collection's payload (`index.passage_payload`, untouched, so the two collections
+    stay joinable) plus `embed_hash`. The full run and the catch-up both build payloads here, so
+    the two paths cannot drift: a catch-up that has finished leaves exactly the points a full run
+    over the new store would write.
+
+    Args:
+        article: The article the chunk was cut from.
+        chunk: One of `index.indexable_chunks(article)`.
+    """
+    return passage_payload(article, chunk) | {"embed_hash": embed_hash(article, chunk)}
+
+
+def embeddable_passages(article: Article) -> tuple[list[tuple[Chunk, str]], int, int]:
+    """The passages of an article that get a vector, each with the text to embed.
+
+    The one definition of "the passages the semantic collection holds for an article", shared by
+    the full run (`_start_window`) and the catch-up's per-page reconcile: the lexical build's cut
+    (`index.indexable_chunks`) minus a passage whose embedding text is empty after `.strip()`,
+    which has nothing to embed. Their point ids are `records.passage_point_id(page, chunk.index)`
+    and are not contiguous.
+
+    Args:
+        article: The article, as the store holds it.
+
+    Returns:
+        The `(chunk, passage_embedding_text)` pairs in document order, the number of chunks dropped
+        for not fitting the point-id stride, and the number skipped for having no text.
+    """
+    chunks, over_stride = indexable_chunks(article)
+    passages: list[tuple[Chunk, str]] = []
+    for chunk in chunks:
+        text = passage_embedding_text(article, chunk)
+        if text.strip():
+            passages.append((chunk, text))
+    return passages, over_stride, len(chunks) - len(passages)
 
 
 # -- the embedding client -------------------------------------------------------------------
@@ -633,6 +721,26 @@ class _EmbedState:
     text_form: str
     #: The snapshot the vectors reflect; empty until the run completes.
     applied_snapshot: str = ""
+    #: The snapshot a catch-up is bringing the collection to; empty when none is pending. Set when
+    #: the catch-up's plan is written, cleared when it finishes and `applied_snapshot` moves.
+    catchup_target: str = ""
+    #: Where the pending catch-up is: `"apply"` (writing the change list), `"verify"` (checking
+    #: it) or empty (none pending).
+    catchup_phase: str = ""
+    #: Apply or verify checkpoint: every listed page with a page id at or below this is done in
+    #: this phase; -1 before the first window.
+    catchup_last_page_id: int = -1
+    #: The exact point count before the catch-up wrote anything; -1 until it is planned.
+    catchup_base: int = -1
+    #: What the point count must be at the checkpoint: `catchup_base` plus the passage deltas
+    #: (`catchup.PageOps.delta`, from the two stores' text) of the pages done; -1 until planned.
+    catchup_expected: int = -1
+    #: Counters for the log and the final report: vectors embedded, vectors moved to another
+    #: point id, points kept under their id (payload rewritten), points deleted.
+    catchup_embedded: int = 0
+    catchup_moved: int = 0
+    catchup_kept: int = 0
+    catchup_deleted: int = 0
 
     def as_json(self) -> str:
         """The state file's contents."""
@@ -650,6 +758,15 @@ class _EmbedState:
                 "dimensions": self.dimensions,
                 "text_form": self.text_form,
                 "applied_snapshot": self.applied_snapshot,
+                "catchup_target": self.catchup_target,
+                "catchup_phase": self.catchup_phase,
+                "catchup_last_page_id": self.catchup_last_page_id,
+                "catchup_base": self.catchup_base,
+                "catchup_expected": self.catchup_expected,
+                "catchup_embedded": self.catchup_embedded,
+                "catchup_moved": self.catchup_moved,
+                "catchup_kept": self.catchup_kept,
+                "catchup_deleted": self.catchup_deleted,
             }
         )
 
@@ -1119,20 +1236,13 @@ def _start_window(
     texts: list[str] = []
     over_stride = empty = 0
     for article in articles:
-        chunks, dropped = indexable_chunks(article)
+        passages, dropped, skipped = embeddable_passages(article)
         over_stride += dropped
-        for chunk in chunks:
-            text = passage_embedding_text(article, chunk)
-            if not text.strip():
-                empty += 1
-                continue
+        empty += skipped
+        for chunk, text in passages:
             point_ids.append(passage_point_id(article.page_id, chunk.index))
-            payloads.append(passage_payload(article, chunk))
+            payloads.append(semantic_payload(article, chunk))
             texts.append(text)
-    tasks = [
-        asyncio.create_task(_embed_batch(embedder, semaphore, texts[first : first + batch]))
-        for first in range(0, len(texts), batch)
-    ]
     return _Window(
         last_page_id=articles[-1].page_id,
         articles=len(articles),
@@ -1140,8 +1250,31 @@ def _start_window(
         empty=empty,
         point_ids=point_ids,
         payloads=payloads,
-        tasks=tasks,
+        tasks=_start_requests(texts, embedder, semaphore, batch),
     )
+
+
+def _start_requests(
+    texts: Sequence[str], embedder: Embedder, semaphore: asyncio.Semaphore, batch: int
+) -> list[asyncio.Task[list[list[float]]]]:
+    """Start one request task per `batch` texts, in order, all waiting on the shared semaphore.
+
+    The one place requests are created, for the full run's windows and the catch-up's alike, so
+    both honour `embedding_concurrency` and the order in which the semaphore admits requests. A
+    task's reply holds one vector per text of its slice, in order; the caller concatenates the
+    replies in task order to line the vectors up with `texts`. Must be called with a running
+    event loop.
+
+    Args:
+        texts: The texts to embed, in the order the caller wants the vectors back.
+        embedder: The embedding server (or a fake).
+        semaphore: Shared by every request in flight, across windows.
+        batch: Texts per request (`embedding_batch`).
+    """
+    return [
+        asyncio.create_task(_embed_batch(embedder, semaphore, list(texts[first : first + batch])))
+        for first in range(0, len(texts), batch)
+    ]
 
 
 async def _embed_batch(
@@ -1317,6 +1450,17 @@ def _read_state(path: Path, born: str, *, quiet: bool = False) -> _EmbedState | 
             dimensions=int(raw["dimensions"]),
             text_form=str(raw["text_form"]),
             applied_snapshot=str(raw.get("applied_snapshot") or ""),
+            # The catch-up fields are absent from a state written before the catch-up existed;
+            # their defaults mean "no catch-up pending".
+            catchup_target=str(raw.get("catchup_target") or ""),
+            catchup_phase=str(raw.get("catchup_phase") or ""),
+            catchup_last_page_id=int(raw.get("catchup_last_page_id", -1)),
+            catchup_base=int(raw.get("catchup_base", -1)),
+            catchup_expected=int(raw.get("catchup_expected", -1)),
+            catchup_embedded=int(raw.get("catchup_embedded", 0)),
+            catchup_moved=int(raw.get("catchup_moved", 0)),
+            catchup_kept=int(raw.get("catchup_kept", 0)),
+            catchup_deleted=int(raw.get("catchup_deleted", 0)),
         )
     except FileNotFoundError:
         return None

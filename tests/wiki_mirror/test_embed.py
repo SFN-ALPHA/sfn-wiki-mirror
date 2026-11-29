@@ -42,6 +42,7 @@ from tests.fixtures.wiki_mirror_fakes import (
     memory_client,
 )
 from wiki_mirror import embed, index
+from wiki_mirror.build import BuildError
 from wiki_mirror.config import MirrorConfig
 from wiki_mirror.embed import (
     ALIAS,
@@ -49,12 +50,14 @@ from wiki_mirror.embed import (
     TEXT_FORM,
     EmbeddingClient,
     EmbedError,
+    EmbedRefused,
+    embed_hash,
     open_source_store,
     passage_embedding_text,
     run_embed,
 )
-from wiki_mirror.index import indexable_chunks, run_index
-from wiki_mirror.records import Article, passage_point_id
+from wiki_mirror.index import indexable_chunks, passage_payload, run_index
+from wiki_mirror.records import Article, passage_point_id, text_hash
 from wiki_mirror.text.sanitize import ChunkConfig
 
 pytestmark = pytest.mark.contract
@@ -1108,6 +1111,124 @@ def test_run_embed_state_records_what_the_vectors_are_made_of(tmp_path: Path) ->
     assert KEY not in json.dumps(state)
 
 
+# -- the embed hash: what a vector was made from ------------------------------------------------
+
+
+def test_full_run_payload_carries_the_embed_hash_of_the_embedded_text(tmp_path: Path) -> None:
+    articles = _articles(3)
+    client = memory_client()
+    _run(_config(tmp_path), client, FakeSource(articles), _Embedder())
+    expected = {
+        passage_point_id(article.page_id, chunk.index): passage_payload(article, chunk)
+        | {"embed_hash": text_hash(passage_embedding_text(article, chunk))}
+        for article in articles
+        for chunk in indexable_chunks(article)[0]
+    }
+    got = {int(point.id): point.payload for point in _points(client, _COLLECTION)}
+    assert got == expected
+    assert len({payload["embed_hash"] for payload in got.values()}) == len(got) > 3
+
+
+def test_embed_hash_follows_the_title_and_the_passage_but_not_the_revision() -> None:
+    article = make_article(5, "Zebra", {"": f"Stripes. {_FILLER}", "Habitat": f"Plains. {_FILLER}"})
+    renamed = make_article(5, "Okapi", {"": f"Stripes. {_FILLER}", "Habitat": f"Plains. {_FILLER}"})
+    newer = make_article(
+        5, "Zebra", {"": f"Stripes. {_FILLER}", "Habitat": f"Plains. {_FILLER}"}, revision_id=99
+    )
+    chunk, renamed_chunk, newer_chunk = (
+        indexable_chunks(a)[0][1] for a in (article, renamed, newer)
+    )
+    assert embed_hash(newer, newer_chunk) == embed_hash(article, chunk)
+    assert embed_hash(renamed, renamed_chunk) != embed_hash(article, chunk)
+
+
+def test_start_requests_splits_the_texts_into_batches_and_keeps_their_order() -> None:
+    embedder = _Embedder()
+    texts = [f"text {n}" for n in range(5)]
+
+    async def go() -> list[list[list[float]]]:
+        semaphore = asyncio.Semaphore(1)
+        tasks = embed._start_requests(texts, embedder, semaphore, 2)
+        assert len(tasks) == 3
+        return list(await asyncio.gather(*tasks))
+
+    replies = asyncio.run(go())
+    assert [len(reply) for reply in replies] == [2, 2, 1]
+    assert [vector for reply in replies for vector in reply] == [_vector_for(t) for t in texts]
+    assert embedder.requests == [texts[0:2], texts[2:4], texts[4:5]]
+
+
+# -- the state file, and the catch-up's place in it ---------------------------------------------
+
+
+def _legacy_state_json() -> dict[str, Any]:
+    """A state file as written before the catch-up existed: no `catchup_*` key at all."""
+    return {
+        "born": "20261001",
+        "last_page_id": 8,
+        "articles": 8,
+        "passages": 16,
+        "over_stride": 0,
+        "empty": 0,
+        "complete": True,
+        "chunker": index.chunker_fingerprint(),
+        "model": "bge-m3",
+        "dimensions": DIMS,
+        "text_form": TEXT_FORM,
+        "applied_snapshot": "20261001",
+    }
+
+
+def test_state_file_without_catchup_fields_reads_with_defaults(tmp_path: Path) -> None:
+    path = _state_file(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(_legacy_state_json()), encoding="utf-8")
+    state = embed._read_state(path, "20261001")
+    assert state is not None
+    assert (state.complete, state.applied_snapshot, state.passages) == (True, "20261001", 16)
+    assert (state.catchup_target, state.catchup_phase) == ("", "")
+    assert (state.catchup_last_page_id, state.catchup_base, state.catchup_expected) == (-1, -1, -1)
+    assert (state.catchup_embedded, state.catchup_moved) == (0, 0)
+    assert (state.catchup_kept, state.catchup_deleted) == (0, 0)
+
+
+def test_state_catchup_fields_round_trip(tmp_path: Path) -> None:
+    path = _state_file(tmp_path)
+    state = embed._EmbedState(
+        born="20261001",
+        last_page_id=8,
+        articles=8,
+        passages=16,
+        over_stride=0,
+        empty=0,
+        complete=True,
+        chunker=index.chunker_fingerprint(),
+        model="bge-m3",
+        dimensions=DIMS,
+        text_form=TEXT_FORM,
+        applied_snapshot="20261001",
+        catchup_target="20261201",
+        catchup_phase="verify",
+        catchup_last_page_id=4_321,
+        catchup_base=16,
+        catchup_expected=19,
+        catchup_embedded=5,
+        catchup_moved=2,
+        catchup_kept=7,
+        catchup_deleted=1,
+    )
+    embed._write_state(path, state)
+    assert embed._read_state(path, "20261001") == state
+
+
+def test_embed_refused_is_an_embed_error() -> None:
+    assert issubclass(EmbedRefused, EmbedError)
+    assert issubclass(EmbedRefused, BuildError)
+    refusal = EmbedRefused("no store of the applied snapshot; run embed --full")
+    with pytest.raises(EmbedError, match="embed --full"):
+        raise refusal
+
+
 # -- whether a collection's load has finished ---------------------------------------------------
 
 
@@ -1232,6 +1353,19 @@ def test_semantic_index_info_with_another_snapshots_state_is_none(tmp_path: Path
     state["born"] = "20260901"
     _state_file(tmp_path).write_text(json.dumps(state), encoding="utf-8")
     assert embed.semantic_index_info(tmp_path / "data", _COLLECTION) is None
+
+
+def test_semantic_index_info_reports_the_catchup_target(tmp_path: Path) -> None:
+    _run(_config(tmp_path), memory_client(), FakeSource(_articles(3)), _Embedder())
+    done = embed.semantic_index_info(tmp_path / "data", _COLLECTION)
+    assert done is not None
+    assert done.catchup_target == ""
+    state = _state(tmp_path)
+    state["catchup_target"] = "20261201"
+    _state_file(tmp_path).write_text(json.dumps(state), encoding="utf-8")
+    pending = embed.semantic_index_info(tmp_path / "data", _COLLECTION)
+    assert pending is not None
+    assert (pending.catchup_target, pending.applied_snapshot) == ("20261201", "20261001")
 
 
 @pytest.mark.parametrize("name", ["wikipedia_lexical_20261001", "wikipedia_semantic_../x"])
@@ -1384,7 +1518,13 @@ def test_run_embed_points_have_the_ids_and_payloads_the_lexical_build_gives_the_
     lexical_points = _points_without_vectors(client, "wikipedia_lexical_20261001")
     lexical = [(p.id, p.payload) for p in lexical_points]
     semantic = [(p.id, p.payload) for p in _points(client, _COLLECTION)]
-    assert semantic == lexical
+    # The semantic payload is the lexical one plus the embed hash, and nothing else.
+    assert all("embed_hash" in payload for _, payload in semantic)
+    without_hash = [
+        (point_id, {key: value for key, value in payload.items() if key != "embed_hash"})
+        for point_id, payload in semantic
+    ]
+    assert without_hash == lexical
     assert {payload["disambiguation"] for _, payload in semantic} == {True, False}
 
 
