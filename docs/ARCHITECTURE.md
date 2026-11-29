@@ -39,13 +39,14 @@ flowchart LR
 | Parse | `parse.py`, `build.run_parse` | Turns each chunk's Parsoid HTML into plain text with section headings, infobox key-value blocks and category lists; drops reference lists, navigation boxes and "See also" link farms. Workers are spawned processes, one chunk each, streaming to a zstd spool; the parent is the single SQLite writer. |
 | Article store | `store.py`, `records.py` | One SQLite file per snapshot, `articles/<identifier>_<yyyymmdd>.db`. Compressed text, title and redirect-alias indexes, a per-article `text_hash`. Highest revision wins on duplicates. A finished store is immutable and opened read-only. |
 | Keyword index | `index.py`, `passages.py` | Cuts every article into passages with the vendored chunker and encodes each with the vendored hashed-BM25 sparse encoder, then upserts them into Qdrant. Checkpointed; ends by pointing the alias at the new collection. |
-| Semantic index (embedding run) | `embed.py` | Cuts the same passages as the keyword index, asks an Ollama-compatible embedding server for a vector each, and upserts them into `wikipedia_semantic_<born>` in windows of 64 articles with a checkpoint (`state/index_semantic_<born>.json`). Resumable, and a resume verifies the checkpoint against Qdrant. Started by hand (`wiki-mirror embed-now`) as `wiki-mirror-embed.service`. The API's `semantic` and `hybrid` search modes read the result ([D10](DECISIONS.md#d10)). The collection's layout (graph and binary copy on disk, optimizer threads, segment size cap) is the constants `SEMANTIC_HNSW`, `SEMANTIC_QUANTIZATION`, `SEMANTIC_OPTIMIZATION_THREADS` ([D8](DECISIONS.md#d8)) and `SEMANTIC_MAX_SEGMENT_KB` ([D9](DECISIONS.md#d9)). |
+| Semantic index (embedding run) | `embed.py` | Cuts the same passages as the keyword index, asks an Ollama-compatible embedding server for a vector each, and upserts them into `wikipedia_semantic_<born>` in windows of 64 articles with a checkpoint (`state/index_semantic_<born>.json`). Resumable, and a resume verifies the checkpoint against Qdrant. Every point carries `embed_hash`, the hash of the text it was embedded from. Started by hand (`wiki-mirror embed-now`) as `wiki-mirror-embed.service`; `embed` decides between this full run, a catch-up and nothing (next row). The API's `semantic` and `hybrid` search modes read the result ([D10](DECISIONS.md#d10)). The collection's layout (graph and binary copy on disk, optimizer threads, segment size cap) is the constants `SEMANTIC_HNSW`, `SEMANTIC_QUANTIZATION`, `SEMANTIC_OPTIMIZATION_THREADS` ([D8](DECISIONS.md#d8)) and `SEMANTIC_MAX_SEGMENT_KB` ([D9](DECISIONS.md#d9)). |
+| Semantic catch-up | `catchup.py` | Brings the existing semantic collection from the snapshot its state records to the one the keyword index serves, in place ([D14](DECISIONS.md#d14)). `choose_mode` picks full run, catch-up or nothing; the plan merges the two stores' signatures into a change list (`state/catchup_<born>_<A>_<T>.list`) behind a 40% safety valve; the apply reconciles each listed page against the points Qdrant holds (`reconcile`: keep, move a vector to another id, or embed, keyed on the exact embedded text) in windows with a checkpoint; verify re-reads every listed page and the exact point count; the finish moves `applied_snapshot`. Never recreates, updates or re-aliases the collection. A refusal (`EmbedRefused`) is exit 2. |
 | Maintenance job | `maintain.py`, `maintenance_record.py`, `wiki-mirror-maintain.{service,timer}` | Every 15 minutes, as `wikimirror-sync`: reads Qdrant's systemd unit and memory, resumes a paused (`grey`) mirror collection, keeps the semantic collection's live settings equal to the constants in `embed.py`, and writes `state/maintenance.json` for health and `wiki-mirror status`. |
 | Serving | `serving.py` | Holds the (collection, store) pair currently served, follows the alias and the index state, and hands requests a lease so a swap never closes a store under a reader. It also pairs the semantic index with the served store (usable only for the same snapshot) and keeps the plain reason when it is not. |
 | Search | `search.py` | The three search modes (`lexical`, `semantic`, `hybrid`) behind one result shape: query encoding, passage ranking from one or both collections, reciprocal rank fusion keyed on (point id, `text_hash`), article folding, exact-title priority, snippets cut from the store, windowed article reads. |
 | Query embedding | `query_embed.py` | A synchronous client that embeds one question through the embedding server, with the model and vector length the semantic index recorded in its state. One typed error, no retries, a 3 s connect and 15 s read timeout, one shared HTTP client, at most four embeddings at once and a 30 s pause after three unanswered calls in a row, the API's own key from `EMBEDDING_API_KEY`. |
 | API and MCP door | `api.py`, `mcp_server.py`, `keys.py` | FastAPI app with a pure-ASGI guard in front: authentication, request ids, JSON errors. `/mcp` is the MCP SDK's Streamable HTTP endpoint behind the same guard. |
-| CLI | `__main__.py`, `deploy/wiki-mirror` | `python -m wiki_mirror <download|parse|index|build|embed|maintain|serve|status|key>`; `wiki-mirror` is the operator wrapper. |
+| CLI | `__main__.py`, `deploy/wiki-mirror` | `python -m wiki_mirror <download|parse|index|build|embed|maintain|serve|status|key>` (`embed` takes `--full` or `--dry-run`); `wiki-mirror` is the operator wrapper. |
 | Update path | `deploy/update.sh`, `update_record.py` | Self-update from `main` (nightly, if the operator opted in) with a format guard and rollback; writes `state/update.json`. |
 
 DESIGN.md sections: the article store and index in [§5](DESIGN.md#5-the-design), the Enterprise snapshot in
@@ -78,8 +79,12 @@ command too, for resuming a failed one by hand.
 
 `python -m wiki_mirror embed`, run as `wiki-mirror-embed.service` (user `wikimirror-sync`, started by `wiki-mirror
 embed-now`, never enabled and with no timer, so a reboot does not restart it). It reads the store the live keyword
-collection serves, writes `wikipedia_semantic_<born>` and `state/index_semantic_<born>.json`, and at the end switches
-HNSW on and moves the alias `wikipedia_semantic`. It is not part of `build`.
+collection serves, and `catchup.choose_mode` decides what that takes. A **full run** (the first run, an unfinished
+one, or `embed --full`) writes `wikipedia_semantic_<born>` and `state/index_semantic_<born>.json`, and at the end
+switches HNSW on and moves the alias `wikipedia_semantic`. A **catch-up** (every month after the first) changes that
+collection in place and moves only its state's `applied_snapshot`, and **nothing** is the answer when the collection
+already reflects the served snapshot. `embed --dry-run` plans a catch-up and prints its counts without writing
+anything. It is not part of `build`.
 
 * **Same lock, same discipline.** It holds `state/build.lock`, so a build or the nightly update waits. It never
   writes `build.json`, so a failing embedding run does not turn health `degraded`.
@@ -90,8 +95,15 @@ HNSW on and moves the alias `wikipedia_semantic`. It is not part of `build`.
   after a power loss) steps the checkpoint back and rewrites the state before embedding resumes.
 * **No state, no deletion.** A collection without a usable state file is refused, never deleted. A state file
   without its collection starts over.
-* **Not built:** catching up after a monthly rebuild by embedding only changed articles (W3). Hybrid search is
-  built, but is not the default (see "Search modes" below).
+* **A catch-up is checkpointed too, and ends stricter.** Its state records the target, the phase (`apply`, then
+  `verify`), the last page applied and the expected point count. Verify has no checkpoint and a 60 s settle precedes
+  the final count, so a write lost in a power cut cannot be recorded as done.
+* **A refusal is exit 2**, not retried by the unit: the safety valve (more than 40% of the articles changed), the
+  embed trip, a point count that is not the state's, a missing store of the applied snapshot, settings that differ
+  from the collection's, a keyword index older than the semantic one, or a verify that failed twice. The message
+  names the way out, usually `embed --full`.
+* **Not built:** running the catch-up unattended after the monthly build (W3). Hybrid search is built, but is not
+  the default (see "Search modes" below).
 
 The operator's view is in [OPERATIONS.md](OPERATIONS.md#the-semantic-index-w2-the-first-embedding-run); the design in
 [DESIGN.md §12.5](DESIGN.md#125-first-semantic-build-w2).
@@ -200,11 +212,12 @@ A search never mixes snapshots. It queries the concrete collection it was paired
 a hit whose `text_hash` differs from the stored article's (logged with the page id only).
 
 The semantic index is paired with the served store in the same looks, and never raises. It is usable only when its
-alias exists, its state is readable and `complete`, its `applied_snapshot` is the served store's, it was cut by this
-code's chunker and `embedding_url` is set. Otherwise `semantic` and `hybrid` are unavailable with one plain reason
+alias exists, its state is readable and `complete`, no catch-up is pending in it, its `applied_snapshot` is the
+served store's, it was cut by this code's chunker and `embedding_url` is set. Otherwise `semantic` and `hybrid` are unavailable with one plain reason
 (health shows it), and `lexical` carries on. After a monthly build this is the normal state until the semantic
-catch-up ([ROADMAP.md](ROADMAP.md#the-semantic-catch-up)): the lexical index moves to the new snapshot at once, and
-the semantic one stays on the old.
+catch-up ([ROADMAP.md](ROADMAP.md#the-semantic-catch-up), built, run by the operator): the lexical index moves to the
+new snapshot at once, and the semantic one stays on the old. While the catch-up runs the reason says so, whichever
+snapshot is served, because its points hold both months.
 
 ### Search modes
 

@@ -1,12 +1,26 @@
-# The semantic index (W2): embed every passage into the wikipedia_semantic collection.
+# The semantic index (W2): bring the wikipedia_semantic collection up to the served snapshot.
 #
 # Started by hand with `wiki-mirror embed-now`, once a build has finished and the embedding
 # server is set up (docs/OPERATIONS.md, "The semantic index"). Never started by the installer and
-# no timer: the first run is about two days of the embedding server's time, and the operator
-# decides when it may have it.
-# `python -m wiki_mirror embed` is checkpointed after every window of 64 articles, so a stop,
-# a reboot or a failure resumes from the last checkpoint on the next start. The lexical index
-# keeps serving throughout; nothing reads the semantic collection yet.
+# no timer: the first run is about three days of the embedding server's time, a monthly catch-up
+# some hours, and the operator decides when it may have them.
+# `python -m wiki_mirror embed` decides by itself what is needed (catchup.choose_mode, D14): a
+# catch-up of the existing collection in place (every month after the first, embedding only what
+# changed), a full embedding (the first run, the resume of an unfinished one, or `--full`), or
+# nothing. It is checkpointed (after every window), so a stop, a reboot or a failure resumes from
+# the last checkpoint on the next start. The lexical index keeps serving throughout; semantic and
+# hybrid search answer 503 with a plain reason while a catch-up is pending, because the collection
+# then holds both months.
+#
+# **The one optional argument, `$EMBED_ARGS`.** `wiki-mirror embed-now --full` writes
+# `EMBED_ARGS=--full` to /run/wiki-mirror/embed.args (root-owned) before it starts the unit, and a
+# plain `embed-now` removes the file; systemd reads it as root, before it drops to the user, so
+# the unit's sandbox does not matter. `$EMBED_ARGS` in ExecStart is unquoted on purpose: empty
+# (no file, or no line in it) means no argument, and systemd splits the value into words. So a
+# retry after a failure (Restart=on-failure) keeps `--full`; a run that succeeds removes the file
+# (ExecStopPost), so a later bare start is a plain run; after a reboot /run is empty and the
+# program resumes an unfinished full collection by itself. `--dry-run` is never given here:
+# `wiki-mirror embed-now --dry-run` runs it in the foreground.
 #
 # Runs as `wikimirror-sync`, the identity that may reach the embedding server (nftables: the
 # server named in site.env). It reads the lexical collection's article store and writes only
@@ -15,15 +29,18 @@
 # wikimirror-sync; the `-` makes the file optional for a server without authentication). It is
 # never in a setting, a log line or the state file.
 #
-# **No start timeout**, as for the build: two days is the plan, and the bounds are inside the
-# program (a request is retried for 15 minutes and then fails the run).
+# **No start timeout**, as for the build: hours for a catch-up and days for a full run are the
+# plan, and the bounds are inside the program (a request is retried for 15 minutes and then
+# fails the run).
 #
 # **A failed run is retried, then it stops.** Restart=on-failure waits 15 minutes (RestartSec)
 # and runs it again - it resumes, so a retry costs only the windows that were in flight - for the
 # first run plus five retries within a day (StartLimitBurst / StartLimitIntervalSec). After that
 # the unit stays failed rather than hammering a server that is down all night;
-# `wiki-mirror embed-now` clears a spent limit and starts again. Exit 2 (a configuration error,
-# such as no embedding_url) is never retried.
+# `wiki-mirror embed-now` clears a spent limit and starts again. Exit 2 is never retried: a
+# configuration error (no embedding_url) or a refusal the program wants a person to decide (the
+# catch-up's safety valve, a store gone, a verify that failed twice; the log and
+# `wiki-mirror embed-now --dry-run` say which).
 #
 # It holds the build lock for as long as it runs, so the monthly build waits (and exits 1) until
 # it is done: one build-like job at a time.
@@ -42,7 +59,7 @@
 # docs/OPERATIONS.md.
 
 [Unit]
-Description=Wikipedia mirror semantic index (embed every passage)
+Description=Wikipedia mirror semantic index (catch up to the served snapshot, or embed in full)
 Documentation=file:///opt/wiki-mirror/docs/OPERATIONS.md
 After=network-online.target wiki-mirror-qdrant.service
 Wants=network-online.target
@@ -58,7 +75,16 @@ User=wikimirror-sync
 Group=wikimirror
 WorkingDirectory=/var/lib/wiki-mirror
 EnvironmentFile=-/etc/wiki-mirror/embedding.env
-ExecStart=/opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror embed
+# `embed-now --full`'s one argument; absent means none (see the header).
+EnvironmentFile=-/run/wiki-mirror/embed.args
+ExecStart=/opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror embed $EMBED_ARGS
+# Forget `--full` once a run has succeeded, so a later bare `systemctl start` is a plain run (and
+# not another three days). `+`: as root and outside the sandbox (/run is read-only to the unit,
+# and the file is root's). `$$` is systemd's escape for a literal `$`: systemd expands `$VAR` in
+# Exec lines itself, from the unit's own environment, where SERVICE_RESULT is not, so the shell
+# must be handed the name. A failure keeps the file (the retry runs with --full again), and so
+# does a refusal (exit 2): the next plain `embed-now` removes it.
+ExecStopPost=+/bin/sh -c 'if [ "$$SERVICE_RESULT" = success ]; then rm -f /run/wiki-mirror/embed.args; fi'
 # Group-readable output (the API user is in group wikimirror), nothing for anyone else.
 UMask=0027
 

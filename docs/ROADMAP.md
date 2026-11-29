@@ -1,6 +1,6 @@
 # Roadmap
 
-**Audience:** whoever plans the next piece of work. Status as of 2026-11-27. The phase names (W0 to W3) come from
+**Audience:** whoever plans the next piece of work. Status as of 2026-11-29. The phase names (W0 to W3) come from
 [DESIGN.md §7](DESIGN.md#7-phases) and [§12.8](DESIGN.md#128-phases-and-measurements); the decisions are in
 [DECISIONS.md](DECISIONS.md).
 
@@ -15,7 +15,7 @@
 | **Alerts** | Health's `status` is the one signal: it turns `degraded` on a failed build, a stale snapshot, a held, failed or rolled-back update, a long deferral, a stalled build and the maintenance causes, and an external monitor polls it ([D12](DECISIONS.md#d12), [OPERATIONS.md](OPERATIONS.md#alerts)) | **Built 2026-11-28** (pull, not push). The operator points a monitor at health with `wiki-mirror key add monitor`. Moved up from "later" by the November failure |
 | **Annotations** | What the parser drops today, kept beside the text: links, images, references, infobox fields, tables, math, quality signals and more; article reads return them | **Planned 2026-10-19**, [below](#article-annotations-and-the-reader); missed the 2026-11-02 build, target the 2027-01-02 build (or a hand-started rebuild) |
 | **Reader** | A web portal on the LAN: search, results, article text with clickable links, and a search lab that runs one question through `lexical`, `semantic` and `hybrid` side by side | **Next** (the operator's priority, 2026-11-28). Planned 2026-10-19, [below](#part-3-the-reader); it can start against today's article reads |
-| **W2** | Semantic index, hybrid search, query-focused snippet | **In progress.** Cut decided 2026-10-19 ([D5](DECISIONS.md#d5)); the embedding run is built ([D7](DECISIONS.md#d7)); the first full run started 2026-10-20 and finished 2026-10-22; the index moved to disk and a maintenance job was added on 2026-10-23 ([D8](DECISIONS.md#d8)), with the memory (7.4-7.5 GB pinned) and semantic latency measured and the cap set to 24G; `semantic` and `hybrid` search modes were built on 2026-10-23, opt-in, with the default still `lexical` ([D10](DECISIONS.md#d10)); the [semantic catch-up](#the-semantic-catch-up) (not built; until it exists those modes answer 503 once a new month is served, which is the case from the November swap on), the fusion-weight check, making hybrid the default and the focused snippet remain |
+| **W2** | Semantic index, hybrid search, query-focused snippet | **In progress.** Cut decided 2026-10-19 ([D5](DECISIONS.md#d5)); the embedding run is built ([D7](DECISIONS.md#d7)); the first full run started 2026-10-20 and finished 2026-10-22; the index moved to disk and a maintenance job was added on 2026-10-23 ([D8](DECISIONS.md#d8)), with the memory (7.4-7.5 GB pinned) and semantic latency measured and the cap set to 24G; `semantic` and `hybrid` search modes were built on 2026-10-23, opt-in, with the default still `lexical` ([D10](DECISIONS.md#d10)); the [semantic catch-up](#the-semantic-catch-up) is **built 2026-11-29** ([D14](DECISIONS.md#d14)) and not yet run: its first run is after the 2026-12-01 build, and until then those modes answer 503 once a new month is served, which is the case from the November swap on; the fusion-weight check, making hybrid the default and the focused snippet remain |
 | **W3** | Monthly in-place updates | Designed ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)); not started; no longer targets 2026-12-02 |
 
 Until W3 lands the monthly timer runs a full keyword build beside the live collection and swaps the alias, which
@@ -31,7 +31,8 @@ operator has put setting up the monitor aside for now); (3) **the [reader](#part
 operator's choice**: a web portal to browse the library and to try keyword, semantic and hybrid search by hand
 (the search lab); it needs neither annotations nor the catch-up to start; (4) the semantic catch-up, after the
 2026-12-01 build, bringing the semantic index from 2026-10-01 to 2026-12-01 in one run (its first increment, the
-store it needs, shipped 2026-11-28 as [D13](DECISIONS.md#d13)); until it runs, `semantic` and `hybrid` answer 503,
+store it needs, shipped 2026-11-28 as [D13](DECISIONS.md#d13); the engine and the `embed` command that calls it were
+built 2026-11-29, [D14](DECISIONS.md#d14), and wait for that build); until it runs, `semantic` and `hybrid` answer 503,
 so the search lab can try them only after it; (5) annotations, for the 2027-01-02 build, since they change the
 parser and so need a full parse; (6) the rest of W3.
 
@@ -348,33 +349,40 @@ five minutes can unload bge-m3 and let small GPUs sleep, so a resume may wait a 
 **Goal.** After a monthly keyword build, bring the existing semantic collection up to the new month in place,
 embedding only passages whose text changed. **Done when** the snapshot served is applied to
 `wikipedia_semantic_20261001` in hours rather than days, its index state's `applied_snapshot` reads that snapshot,
-and a verify pass finds every page of the store embedded as the store has it. **Target (revised 2026-11-28):** built
-after the 2026-12-01 build and run once from 2026-10-01 to 2026-12-01 (it was due 2026-10-30 and was not built).
-**Until it ships, do not run `wiki-mirror embed-now`:** today it would start a new three-day full run named for the
-snapshot served, holding the build lock for days.
+and a verify pass finds every page of the store embedded as the store has it.
 
-**Plan corrections (2026-11-28, from reading the code against the design below; the design is amended when the
-catch-up lands):**
+**Status: built 2026-11-29 ([D14](DECISIONS.md#d14)); first run after the 2026-12-01 build.** The engine is
+`catchup.py` and `wiki-mirror embed` calls it, so `embed-now` now decides by itself: a catch-up of the existing
+collection (hours), a full run only for the first run or on `embed-now --full`. The operator runs
+`wiki-mirror embed-now --dry-run` first and reads its counts, then `wiki-mirror embed-now`, once, from
+2026-10-01 to 2026-12-01 ([OPERATIONS.md](OPERATIONS.md#the-monthly-catch-up)). Until that run is done,
+`semantic` and `hybrid` answer 503, and while it runs they say the catch-up is in progress.
+
+**Plan corrections (2026-11-28) and what was built (2026-11-29):**
 
 * A page's point ids need not be contiguous (an empty passage is skipped, and the stride cut drops chunks), so a
   changed page's stale points are its held ids minus its new ids, not "the chunks beyond the new count".
-* The 25% safety valve needs a full counting pass before anything is embedded, and refusals exit 2 so the unit does
-  not retry them.
-* The full run's resume check counts points, which cannot see a lost write in an in-place update; the catch-up
-  ends with a verify pass over the whole store before `applied_snapshot` moves.
+  *Built that way:* `reconcile` deletes the held ids that are not new ids, and the point count it expects is worked
+  out from the two stores' text, never from what is held.
+* The safety valve needs a counting pass before anything is embedded, and refusals exit 2 so the unit does not retry
+  them. *Built:* the plan counts first and refuses before writing anything (40% of the articles, see point 5), and
+  `EmbedRefused` is exit 2.
+* The full run's resume check counts points, which cannot see a lost write in an in-place update. *Built:* verify
+  re-reads every listed page and the exact point count, has no checkpoint (it restarts from the first page), and a
+  60 s settle precedes the final count, because a write acknowledged by Qdrant can be lost in a power cut until it is
+  flushed.
 * Titles for renames come from the store of the semantic index's `applied_snapshot` (kept by D13), not "the
-  previous month's store".
-* **Reading the stores' signatures is not cheap, and is unsolved.** `text_hash` and `chars` sit after the
-  compressed text in each row, so reading them walks the row's overflow pages. Measured on the box 2026-11-28: a
-  join of the two stores read 1.67 TB from disk for 53 GB of files, and even two sequential scans in page-id order
-  (`ArticleStore.iter_signatures`) read about 25 times more from disk than they returned, before each was stopped.
-  To settle before the engine is coded: take the new snapshot's page ids, revisions and hashes from the lexical
-  collection's payloads and the titles from the store's covering title index, or (with the January full parse) put
-  a signature where it is cheap to read. First check whether the amplification is real or ZFS accounting.
+  previous month's store". *Built:* the store is required, and without it the catch-up refuses (exit 2).
+* **Reading the stores' signatures was not cheap; solved.** Measured 2026-11-28 on the 128K dataset, a join of the
+  two stores read 1.67 TB for 53 GB of files. *Measured 2026-11-29 on the 16K dataset:* a merged pass over both
+  stores' `iter_signatures` takes 1,753 s, one store about 11 minutes. The diff reads the two stores that way
+  (point 2); the Qdrant payload scroll was rejected at about 315 GB of reads.
 * No collection setting changes during a catch-up (the full run's HNSW toggle would rebuild every segment, about
-  6 hours); no payload write for a revision-only change except `disambiguation`, which search reads.
+  6 hours). *Built:* a spy test shows it never updates or re-aliases the collection. A revision-only page is not
+  listed and keeps A's `revision_id` in its payload, which nothing reads (search shows the revision from the store).
 * The semantic collection measured 2026-11-28: 10 segments, `deleted_threshold` 0.2, so the vacuum that rewrites a
-  segment comes only once a fifth of its points have been replaced.
+  segment comes only once a fifth of its points have been replaced. A catch-up rewrites about 22% of the points a
+  month, so expect the optimizer to vacuum most segments about monthly ([D14](DECISIONS.md#d14), the Qdrant cost).
 
 **Why it is needed.** Today `embed` after a new keyword build would start a second full collection named for the new
 month: about three days of embedding and another 85 GB, for a month in which perhaps 3 to 10% of the text changed.
@@ -387,56 +395,67 @@ never deletes the semantic collection or its state. Since 2026-11-28 it also kee
 index is paired with (point 6, [D13](DECISIONS.md#d13)), so the store the catch-up compares titles against survives
 however many builds pass first.
 
-**Design.**
+**Design (as built, 2026-11-29; [D14](DECISIONS.md#d14)).**
 
-1. **`embed` decides by itself whether to catch up.** When a complete semantic collection exists, its settings
-   (model, dimensions, chunker, text form) match the configuration, and its `applied_snapshot` is older than the
-   keyword index's, `embed` catches it up in place. A new full collection is started only by an explicit
-   `embed --full`. If the settings differ, `embed` refuses and names the difference instead of quietly starting a
-   multi-day run.
-2. **The diff reads Qdrant, not last month's store.** It streams the new article store and the semantic
-   collection's payloads (`page_id`, `chunk`, `text_hash`, `revision_id`, scrolled in page-id order) side by side.
-   What the collection actually holds is the truth about what was embedded, so nothing depends on a file that may
-   have been pruned.
-3. **What changed, and what is done about it.**
-   * **Text changed** (`text_hash` differs) or **added**: cut the new text with the same chunker, embed it, upsert
-     by point id, and delete that page's chunks beyond the new count.
-   * **Removed**: delete its points by a `page_id` filter.
-   * **Renamed with the same text**: the embedded text starts with the title (`chunk.indexed_text(title)`), and
-     `text_hash` covers the body only, so a moved page keeps its hash but its vectors carry the old title.
-     Compare titles against the previous month's store, which the keyword build keeps for one more month, and
-     re-embed a page whose title changed. If that store is gone, re-embed every page whose `revision_id` moved
-     (a few hundred thousand at most) and log the count.
-   * **New revision, same text and title**: update `revision_id` in the payload only (no embedding), so both
-     collections agree.
-4. **Resumable like the full run.** The state file records the target month and the last page id applied;
-   `applied_snapshot` moves only when the whole month is in. A crash resumes from the checkpoint, and
-   re-applying a page is idempotent because point ids are fixed.
-5. **A safety valve.** If more than 25% of articles show changed text, stop before embedding anything and say
-   so. That many changes means the text itself changed (a parser or sanitizer change), and an in-place re-embed of
-   most of the index should be a deliberate `embed --full`, not a side effect.
+1. **`embed` decides by itself whether to catch up** (`catchup.choose_mode`). With a complete semantic collection
+   whose settings (model, dimensions, chunker, text form) match the configuration and whose `applied_snapshot` is
+   older than the keyword index's, it catches the collection up in place; with the two equal and nothing pending, it
+   does nothing; with no semantic collection, or an unfinished full one, it runs a full embedding. A new full
+   collection is otherwise started only by an explicit `embed --full`. If the settings differ, `embed` refuses (exit
+   2) and names the difference instead of quietly starting a multi-day run.
+2. **The diff reads the two stores; Qdrant is read per changed page.** One merged pass over the signatures of the
+   store of the collection's `applied_snapshot` and the store being served lists what changed, into a change list on
+   local disk. The collection is asked only about the listed pages, by `page_id`, so what it actually holds decides
+   every write (a scroll of all payloads would be about 315 GB of reads).
+3. **What changed, and what is done about it: reuse is keyed on the exact embedded text.** A new passage takes the
+   vector of any held point of its page that was embedded from the same text (title, heading and passage), whatever
+   its id: unchanged text and id is a keep (payload only), the same text under another id is a move, anything else
+   is embedded; held ids that are no longer new ids are deleted. A removed page is deleted; a renamed page embeds
+   every passage (the title is in each); a disambiguation flip is a payload write; a new revision with the same
+   text is not listed. Every point written carries a new payload field, `embed_hash`. Measured 2026-11-29: of a
+   changed page's new passages, 76% keep, 4% move and 20% are embedded.
+4. **Resumable like the full run, with a stronger finish.** The state file records the target month, the phase
+   (`apply`, then `verify`), the last page id applied and the expected point count; `applied_snapshot` moves only
+   when verify is clean and a second exact count agrees after a 60 s settle. A crash resumes from the checkpoint,
+   and re-applying a page is idempotent because point ids and contents are functions of the text. A target that
+   changes while one is pending is planned again, keeping every page of the old list.
+5. **A safety valve, and an embed trip.** The plan refuses (exit 2, nothing written) when more than 40% of the old
+   store's articles need real work: one month measured 12.25% and October to December is expected at 20% to 25%,
+   while a parser or sanitizer change touches nearly everything. While applying, after 180,000 passages, it
+   refuses if more than 60% needed an embedding (M5 measured 20%). There is no override: past either, the remedy
+   is a deliberate `embed --full`.
 6. **Pruning keeps what the semantic index reflects.** *Built 2026-11-28 ([D13](DECISIONS.md#d13)), ahead of the
    rest.* `_prune_local` also keeps the article store named by
    the semantic collection's `applied_snapshot`, so a keyword build can never delete the store that a not yet
-   caught-up semantic index pairs with.
-7. **Run by hand the first time.** After the 2026-11-02 build, the operator runs `wiki-mirror embed-now` and
-   reads the counts it logs. W3 chains it after the keyword update so it runs unattended.
+   caught-up semantic index pairs with. The catch-up requires it.
+7. **Run by hand the first time, as a dry run first.** After the 2026-12-01 build, the operator runs
+   `wiki-mirror embed-now --dry-run`, which plans in the foreground and prints the counts without writing
+   anything, then `wiki-mirror embed-now`. W3 chains it after the keyword update so it runs unattended.
 
 **Cost.** Expected churn was 0.3 to 1 million passages a month ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)).
 **Measured 2026-11-28, October to November** (both stores compared page by page): 888,717 articles changed text
 (12.25% of 7,256,393), and they carry 6.68 billion of the 30.08 billion characters (22%), because edits favour long
 articles; 19,602 were added, 8,358 removed, 1,863 renamed with the same text, and 692,541 have a new revision with
 the same text (no work). Re-embedding whole changed pages would be about 9.4 million passages, some 15 hours at the
-175 passages/s of the first run, for one month. So the catch-up reuses vectors: the cut is heading-aware and
-sections never merge, so an edit re-cuts only its own section, and a changed page's chunks whose text is unchanged
-keep their vectors; only new chunk text is embedded. The 25% safety valve, which counts articles, also needs
-revisiting: one month measured 12.25%, so a two-month gap could near it.
+175 passages/s of the first run, for one month. So the catch-up reuses vectors, and **M5 (2026-11-29, every 240th
+page, 30,235 pages)** measured what that saves: of a changed page's new passages 76% keep their point, 4% move to
+another point id and 20% need an embedding, so about **1.6 million embeddings and 2.6 hours** for one month, and
+about 2.5 to 3 million (4 to 5 hours) for October to December in one run, plus a plan of about 30 minutes and the
+verify. The Qdrant side is dearer than the embedding: every point of a changed page is rewritten, about 9.4 million
+a month (22% of the collection), and 76% of those rewrites change only the article's hash; a per-passage hash would
+avoid them and is a later change (D14). The safety valve was set at 40% (point 5), above October to December's
+expected 20% to 25%.
 
 **What it relies on.** Annotation capture must leave the stored text byte-identical (Part 1 above). If it did not,
 every `text_hash` would change and the safety valve would stop the catch-up.
 
 **Until the catch-up has run, nothing serves stale vectors.** Hybrid search switches on only when the semantic
-collection covers `applied_snapshot` (W2 item 5), so in the meantime keyword search answers alone.
+collection covers `applied_snapshot` (W2 item 5) and no catch-up is pending in it, so in the meantime, and while one
+runs, keyword search answers alone and `semantic` and `hybrid` answer 503 with the reason.
+
+**Not yet measured (M4, on the box, with the first run):** that a moved vector read back from Qdrant equals the
+source's to the tolerance the tests use (Qdrant re-normalises it), the real cost of verify's payload reads (est. tens
+of GB, against 315 GB for a full scroll), and the vacuum's effect on disk and time after a catch-up.
 
 ## W3: monthly in-place updates
 

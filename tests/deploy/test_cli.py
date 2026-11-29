@@ -16,7 +16,12 @@ and the warning when the installed ruleset differs from the one the checkout ren
 as well as systemd's Result (and systemd's alone when the API does not answer), and flags a state
 left in progress with an idle unit and a free build lock (a real flock on a scratch lock file).
 `search` is qualified over a recording `curl`: the mode, the limit, the `--` that ends the
-options, and a service error's reason. The only wall clock is the child process's own, in
+options, and a service error's reason. `embed-now` is qualified over a recording `systemctl` and
+`runuser`: the plain start, `--full` (the one-line argument file the unit reads, 0644 whatever the
+umask, removed again by a plain start), `--dry-run` (the foreground plan as the sync user, the
+program's exit code passed on, no key file read, nothing started), and the refusals: a run or a
+build already going (a dry run refuses on any active state, a retry wait included), and an unknown
+or conflicting argument. The only wall clock is the child process's own, in
 "minutes ago".
 
 See deploy/README.md and docs/OPERATIONS.md ("The `wiki-mirror` commands").
@@ -165,11 +170,45 @@ def _systemd_stubs(installed: Installed, *, active: str = "inactive") -> Path:
     return log
 
 
+def _embed_env(installed: Installed) -> dict[str, str]:
+    """The paths `embed-now` writes and runs in, moved into the scratch box (it is not root's)."""
+    return {
+        "EMBED_ARGS_FILE": str(installed.root / "run" / "wiki-mirror" / "embed.args"),
+        "DATA_DIR": str(installed.root / "data"),
+        "SYNC_USER": "sync-stub",
+    }
+
+
+def _by_unit_systemd_stubs(installed: Installed, *, active: dict[str, str]) -> Path:
+    """Stub `systemctl` answering `is-active` per unit (default `inactive`); return the call log.
+
+    `active` maps a unit name to what it answers, for example `{"wiki-mirror-build.service":
+    "activating"}`. `show` answers nothing, so a unit that is active is never in `auto-restart`.
+    """
+    stubs = installed.root / "stubs"
+    answers = "".join(f"{unit}) echo {state} ;; " for unit, state in active.items())
+    _executable(
+        stubs / "systemctl",
+        '#!/bin/sh\necho "systemctl $*" >> "$(dirname "$0")/calls.log"\n'
+        f'case "$1" in is-active) case "$2" in {answers}*) echo inactive ;; esac ;; '
+        "show) echo ;; esac\n",
+    )
+    return stubs / "calls.log"
+
+
+def _runuser_stub(installed: Installed) -> None:
+    """Stub `runuser`: print what it was asked to run and where, and exit as STUB_RUNUSER_STATUS."""
+    _executable(
+        installed.root / "stubs" / "runuser",
+        '#!/bin/sh\necho "runuser $*"\necho "cwd $(pwd)"\nexit "${STUB_RUNUSER_STATUS:-0}"\n',
+    )
+
+
 def test_cli_embed_now_resets_the_start_limit_and_starts_the_embed_unit(
     installed: Installed,
 ) -> None:
     log = _systemd_stubs(installed)
-    result = installed.run("embed-now")
+    result = installed.run("embed-now", env=_embed_env(installed))
     assert result.returncode == 0, result.stderr
     calls = log.read_text(encoding="utf-8").splitlines()
     assert calls[-2:] == [
@@ -183,7 +222,7 @@ def test_cli_embed_now_while_a_run_is_going_refuses_and_starts_nothing(
     installed: Installed,
 ) -> None:
     log = _systemd_stubs(installed, active="active")
-    result = installed.run("embed-now")
+    result = installed.run("embed-now", env=_embed_env(installed))
     assert result.returncode == 1
     assert "already going" in result.stderr
     assert "start" not in log.read_text(encoding="utf-8")
@@ -193,6 +232,161 @@ def test_cli_embed_now_needs_root(installed: Installed) -> None:
     result = installed.run("embed-now", uid="1000")
     assert result.returncode == 1
     assert "needs root" in result.stderr
+
+
+def test_cli_embed_now_full_leaves_the_flag_for_the_unit_then_starts_it(
+    installed: Installed,
+) -> None:
+    log = _systemd_stubs(installed)
+    env = _embed_env(installed)
+    args_file = Path(env["EMBED_ARGS_FILE"])
+    result = installed.run("embed-now", "--full", env=env)
+    assert result.returncode == 0, result.stderr
+    # What the unit's `EnvironmentFile=-/run/wiki-mirror/embed.args` reads; the directory was made.
+    assert args_file.read_text(encoding="utf-8") == "EMBED_ARGS=--full\n"
+    assert args_file.stat().st_mode & 0o777 == 0o644
+    assert log.read_text(encoding="utf-8").splitlines()[-1] == (
+        "systemctl start --no-block wiki-mirror-embed.service"
+    )
+    assert "Full embedding run" in result.stdout
+    assert "wiki-mirror logs embed" in result.stdout
+
+
+def test_cli_embed_now_full_leaves_the_file_world_readable_whatever_the_umask(
+    installed: Installed,
+) -> None:
+    _systemd_stubs(installed)
+    env = _embed_env(installed)
+    # The file is written as root, whose umask may be 077; the unit's manager reads it as root,
+    # but the file is 0644 by decision (nothing in it is secret), not by the umask it was made in.
+    script = f'umask 077; exec "{installed.link}" embed-now --full'
+    environment = {
+        **os.environ,
+        "PATH": f"{installed.root / 'stubs'}:{os.environ['PATH']}",
+        "CONF_DIR": str(installed.root / "conf"),
+        "STUB_UID": "0",
+        **env,
+    }
+    environment.pop("APP_DIR", None)
+    result = subprocess.run(  # noqa: S603 - fixed argv, a repo script run through a symlink
+        [str(BASH), "-c", script],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert Path(env["EMBED_ARGS_FILE"]).stat().st_mode & 0o777 == 0o644
+
+
+def test_cli_plain_embed_now_removes_a_flag_left_by_an_earlier_full_run(
+    installed: Installed,
+) -> None:
+    _systemd_stubs(installed)
+    env = _embed_env(installed)
+    args_file = Path(env["EMBED_ARGS_FILE"])
+    assert installed.run("embed-now", "--full", env=env).returncode == 0
+    assert args_file.exists()
+    result = installed.run("embed-now", env=env)
+    assert result.returncode == 0, result.stderr
+    assert not args_file.exists()
+    assert "Full embedding run" not in result.stdout
+
+
+def test_cli_embed_now_full_while_a_run_is_going_refuses_and_leaves_no_flag(
+    installed: Installed,
+) -> None:
+    log = _systemd_stubs(installed, active="active")
+    env = _embed_env(installed)
+    result = installed.run("embed-now", "--full", env=env)
+    assert result.returncode == 1
+    assert "already going" in result.stderr
+    assert not Path(env["EMBED_ARGS_FILE"]).exists()
+    assert "start" not in log.read_text(encoding="utf-8")
+
+
+def test_cli_embed_now_while_a_build_is_running_refuses_and_starts_nothing(
+    installed: Installed,
+) -> None:
+    log = _by_unit_systemd_stubs(installed, active={"wiki-mirror-build.service": "activating"})
+    env = _embed_env(installed)
+    result = installed.run("embed-now", "--full", env=env)
+    assert result.returncode == 1
+    assert "a build is running" in result.stderr
+    assert not Path(env["EMBED_ARGS_FILE"]).exists()
+    assert "start" not in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("arguments", [("--force",), ("--full", "--dry-run"), ("--dry-run", "x")])
+def test_cli_embed_now_with_an_unknown_or_conflicting_argument_is_a_usage_error(
+    installed: Installed, arguments: tuple[str, ...]
+) -> None:
+    log = _systemd_stubs(installed)
+    result = installed.run("embed-now", *arguments, env=_embed_env(installed))
+    assert result.returncode == 1
+    assert "usage: wiki-mirror embed-now [--dry-run|--full]" in result.stderr
+    assert not log.exists(), "systemd was not asked anything"
+
+
+def test_cli_embed_now_dry_run_runs_the_plan_in_the_foreground_as_the_sync_user(
+    installed: Installed,
+) -> None:
+    log = _systemd_stubs(installed)
+    _runuser_stub(installed)
+    env = _embed_env(installed)
+    Path(env["DATA_DIR"]).mkdir()
+    result = installed.run("embed-now", "--dry-run", env=env)
+    assert result.returncode == 0, result.stderr
+    interpreter = installed.app / ".venv" / "bin" / "python"
+    assert result.stdout.splitlines() == [
+        f"runuser -u sync-stub -- env -i PATH=/usr/bin:/bin {interpreter} -I -m wiki_mirror "
+        f"--config {installed.root / 'conf' / 'mirror.yaml'} embed --dry-run",
+        f"cwd {env['DATA_DIR']}",
+    ]
+    # Nothing was started and no flag was left: it is not a run of the unit.
+    assert "start" not in log.read_text(encoding="utf-8")
+    assert not Path(env["EMBED_ARGS_FILE"]).exists()
+
+
+def test_cli_embed_now_dry_run_passes_the_programs_exit_code_on(installed: Installed) -> None:
+    _systemd_stubs(installed)
+    _runuser_stub(installed)
+    env = _embed_env(installed)
+    Path(env["DATA_DIR"]).mkdir()
+    # 2 is a refusal of the program (the safety valve, a store gone): the operator's script sees it.
+    result = installed.run("embed-now", "--dry-run", env={**env, "STUB_RUNUSER_STATUS": "2"})
+    assert result.returncode == 2
+
+
+def test_cli_embed_now_dry_run_never_reads_the_embedding_key_file(installed: Installed) -> None:
+    _systemd_stubs(installed)
+    _runuser_stub(installed)
+    env = _embed_env(installed)
+    Path(env["DATA_DIR"]).mkdir()
+    (installed.root / "conf" / "embedding.env").write_text(
+        "EMBEDDING_API_KEY=sentinel-key\n", encoding="utf-8"
+    )
+    result = installed.run("embed-now", "--dry-run", env=env)
+    assert result.returncode == 0, result.stderr
+    assert "sentinel-key" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("busy", ["wiki-mirror-embed.service", "wiki-mirror-build.service"])
+@pytest.mark.parametrize("state", ["active", "activating"])
+def test_cli_embed_now_dry_run_while_the_embed_or_build_unit_is_active_refuses_and_runs_nothing(
+    installed: Installed, busy: str, state: str
+) -> None:
+    # `activating` is a oneshot running its process, and also the wait between retries
+    # (auto-restart): a dry run must not start in either, or the unit would meet its lock.
+    _by_unit_systemd_stubs(installed, active={busy: state})
+    _runuser_stub(installed)
+    env = _embed_env(installed)
+    Path(env["DATA_DIR"]).mkdir()
+    result = installed.run("embed-now", "--dry-run", env=env)
+    assert result.returncode == 1
+    assert "runuser" not in result.stdout
+    assert "follow it with: wiki-mirror logs" in result.stderr
 
 
 def test_cli_logs_embed_shows_the_embed_units_journal(installed: Installed) -> None:
@@ -431,6 +625,20 @@ def test_cli_status_semantic_off_shows_the_modes_left_and_the_reason(installed: 
     out = _status(installed, health)
     assert "search modes: lexical" in out
     assert f"semantic and hybrid search are off: {_CATCH_UP_REASON}" in out
+
+
+def test_cli_status_semantic_off_during_a_catch_up_shows_its_target_in_the_reason(
+    installed: Installed,
+) -> None:
+    # The reason serving gives while `catchup_target` is set (serving._semantic_for): the
+    # health reply carries it unchanged, and `status` is where the operator reads it.
+    reason = (
+        "the semantic catch-up to snapshot 20261201 is in progress; "
+        "semantic and hybrid search come back when it finishes"
+    )
+    health = _health_body(semantic=_semantic(searchable_reason=reason), search_modes=["lexical"])
+    out = _status(installed, health)
+    assert f"semantic and hybrid search are off: {reason}" in out
 
 
 def test_cli_status_with_no_semantic_index_still_shows_the_search_modes(

@@ -14,18 +14,27 @@ holds it, and leaves that build's state alone) and exits 1 when the record canno
 the run raises. A stage records its failure while it still holds the build lock, so the
 maintenance job, which marks an in-progress state with no lock holder as interrupted, cannot
 replace the stage's own reason with its generic one.
+`embed` decides between a catch-up, a full run and nothing (`catchup.choose_mode`; its flags
+`--full` and `--dry-run`, which exclude each other): the stages are recorders in the wiring tests,
+and the real engine runs over two real stores and an in-memory Qdrant in the last group. Failure
+paths named there: every `EmbedRefused` is exit 2 and leaves the build state alone (through
+`choose_mode` and through the engine; and for real: over the safety valve, the store of the
+applied snapshot gone, settings that differ), a dry run where a full run would start (2), another
+embed failure (1), and a dry run that needs no key and writes no state and no change list.
 
 See docs/DESIGN.md section 6.
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import io
 import json
 import sqlite3
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -38,8 +47,10 @@ from qdrant_client.http.exceptions import ResponseHandlingException
 from tests.fixtures.qdrant_fakes import LEXICAL, SEMANTIC, FakeQdrant, lexical_info, semantic_info
 from tests.fixtures.wiki_mirror_fakes import (
     API_KEY,
+    TOPIC_DIMS,
     FakeState,
     FakeStateStore,
+    add_semantic_index,
     build_snapshot,
     index_articles,
     make_article,
@@ -56,12 +67,14 @@ from wiki_mirror.build import (
     read_build_state,
     write_build_state,
 )
-from wiki_mirror.embed import EmbedError
+from wiki_mirror.catchup import CatchUpReport
+from wiki_mirror.embed import EmbedError, EmbedRefused, semantic_state_file
 from wiki_mirror.keys import hash_key
 from wiki_mirror.maintain import QDRANT_TIMEOUT_SECONDS, UnitReading, run_maintenance
 from wiki_mirror.maintenance_record import QdrantUnitReport, read_maintenance_record
-from wiki_mirror.records import SnapshotMeta
+from wiki_mirror.records import Article, SnapshotMeta
 from wiki_mirror.serving import ServedSnapshot
+from wiki_mirror.store import store_path
 
 pytestmark = pytest.mark.unit
 
@@ -869,7 +882,7 @@ def test_a_failed_stage_is_not_overwritten_by_the_maintenance_job_afterwards(
 def test_a_failing_embed_records_nothing_even_under_the_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def failing(config: object) -> int:
+    def failing(*_args: object, **_kwargs: object) -> int:
         raise EmbedError("the embedding server went away")
 
     monkeypatch.setattr(cli, "_embed", failing)
@@ -887,7 +900,7 @@ def test_embed_without_an_embedding_url_exits_2_and_says_which_setting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     called: list[str] = []
-    monkeypatch.setattr(cli, "_embed", lambda config: called.append("embed"))
+    monkeypatch.setattr(cli, "_embed", lambda *_args, **_kwargs: called.append("embed"))
     code, _, err = _run(["--config", str(_settings(tmp_path)), "embed"])
     assert code == 2
     assert "embedding_url" in err
@@ -915,7 +928,7 @@ def test_a_second_embed_while_a_build_runs_exits_1_and_changes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     called: list[str] = []
-    monkeypatch.setattr(cli, "_embed", lambda config: called.append("embed"))
+    monkeypatch.setattr(cli, "_embed", lambda *_args, **_kwargs: called.append("embed"))
     with build_lock(tmp_path / "data"):
         code, _, err = _run(["--config", str(_settings(tmp_path, _EMBED_URL)), "embed"])
     assert code == 1
@@ -926,7 +939,7 @@ def test_a_second_embed_while_a_build_runs_exits_1_and_changes_nothing(
 def test_a_failing_embed_exits_1_and_leaves_the_build_state_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def failing(config: object) -> int:
+    def failing(*_args: object, **_kwargs: object) -> int:
         raise EmbedError("the embedding server went away")
 
     monkeypatch.setattr(cli, "_embed", failing)
@@ -960,13 +973,332 @@ def test_embed_stage_wires_the_store_the_bulk_timeout_and_the_environment_key(
 
     monkeypatch.setattr(cli, "QdrantClient", client)
     monkeypatch.setattr(cli, "open_source_store", lambda config, qdrant: _Closeable())
+    monkeypatch.setattr(cli, "choose_mode", lambda *_args, **_kwargs: "full")
     monkeypatch.setattr(cli, "run_embed", run)
     monkeypatch.setenv("EMBEDDING_API_KEY", "sentinel-key")
     config = make_config(tmp_path, embedding_url="http://100.64.0.9:8080")
-    assert cli._embed(config) == 7
+    assert cli._embed(config, io.StringIO()) == 7
     assert seen["timeout"] >= 60
     assert seen["key"] == "sentinel-key"
     assert closed == ["closed", "closed"]  # the store and the Qdrant client
+
+
+# -- embed: full run, catch-up, nothing, dry run --------------------------------------------------
+
+
+class _StubStore:
+    """Stands in for the article store of the served snapshot: it has a tag and can be closed."""
+
+    snapshot = make_snapshot("2026-12-01")
+
+    def close(self) -> None:
+        """Nothing to release."""
+
+
+class _EmbedWorld:
+    """What `_embed` touches, replaced by recorders, with `mode` as `choose_mode`'s answer."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, mode: str | Exception) -> None:
+        self.calls: list[str] = []
+        #: Raised by `run_catch_up` when set.
+        self.refuse: Exception | None = None
+        self.choose_args: dict[str, Any] = {}
+        self.embedder_seen: list[Any] = []
+        self.dry_run_seen: list[bool] = []
+        self.report = CatchUpReport(
+            mode="catch_up",
+            target="20261201",
+            applied="20261001",
+            listed={"added": 3, "changed": 40, "removed": 1},
+            embedded=11,
+            moved=5,
+            kept=30,
+            deleted=2,
+            passages=1234,
+            seconds=61.0,
+            dry_run=False,
+        )
+        self.mode = mode
+        monkeypatch.setattr(cli, "QdrantClient", lambda **_: self)
+        monkeypatch.setattr(cli, "open_source_store", lambda config, qdrant: _StubStore())
+        monkeypatch.setattr(cli, "choose_mode", self._choose)
+        monkeypatch.setattr(cli, "run_embed", self._run_embed)
+        monkeypatch.setattr(cli, "run_catch_up", self._run_catch_up)
+
+    def close(self) -> None:
+        """The Qdrant client's close."""
+
+    def _choose(self, config: object, client: object, store: object, *, full: bool) -> str:
+        self.choose_args = {"full": full}
+        if isinstance(self.mode, Exception):
+            raise self.mode
+        return self.mode
+
+    async def _run_embed(self, *_args: object, **_kwargs: object) -> int:
+        self.calls.append("run_embed")
+        return 99
+
+    async def _run_catch_up(
+        self,
+        config: object,
+        client: object,
+        store: object,
+        embedder: Any,
+        *,
+        dry_run: bool = False,
+    ) -> CatchUpReport:
+        self.calls.append("run_catch_up")
+        self.embedder_seen.append(embedder)
+        self.dry_run_seen.append(dry_run)
+        if self.refuse is not None:
+            raise self.refuse
+        return replace(self.report, dry_run=dry_run)
+
+
+def test_embed_with_nothing_to_do_prints_it_and_runs_neither_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "nothing")
+    out = io.StringIO()
+    assert cli._embed(make_config(tmp_path), out) == 0
+    assert world.calls == []
+    assert "reflects snapshot 20261201" in out.getvalue()
+
+
+def test_embed_catch_up_runs_the_engine_with_an_embedder_and_prints_counts_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "catch_up")
+    monkeypatch.setenv("EMBEDDING_API_KEY", "sentinel-key")
+    out = io.StringIO()
+    config = make_config(tmp_path, embedding_url="http://100.64.0.9:8080")
+    assert cli._embed(config, out) == 1234
+    assert world.calls == ["run_catch_up"]
+    assert world.dry_run_seen == [False]
+    assert world.embedder_seen[0]._api_key == "sentinel-key"
+    line = out.getvalue()
+    assert line == (
+        "catch-up 20261001 -> 20261201 done in 61 s: pages listed added=3 changed=40 removed=1; "
+        "embedded=11 moved=5 kept=30 deleted=2; 1234 points held now\n"
+    )
+    assert "sentinel-key" not in line
+
+
+def test_embed_dry_run_plans_without_an_embedder_and_without_a_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "catch_up")
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    out = io.StringIO()
+    assert cli._embed(make_config(tmp_path), out, dry_run=True) == 1234
+    assert world.calls == ["run_catch_up"]
+    assert world.embedder_seen == [None]
+    assert world.dry_run_seen == [True]
+    assert out.getvalue() == (
+        "catch-up 20261001 -> 20261201, dry run, nothing written: "
+        "pages listed added=3 changed=40 removed=1; 1234 points held now\n"
+    )
+
+
+def test_embed_full_mode_runs_the_full_stage_and_never_the_catch_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "full")
+    monkeypatch.setenv("EMBEDDING_API_KEY", "sentinel-key")
+    config = make_config(tmp_path, embedding_url="http://100.64.0.9:8080")
+    assert cli._embed(config, io.StringIO(), full=True) == 99
+    assert world.calls == ["run_embed"]
+    assert world.choose_args == {"full": True}
+
+
+def test_embed_dry_run_where_a_full_run_would_start_is_refused_and_starts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "full")
+    with pytest.raises(EmbedRefused, match="--dry-run plans a catch-up"):
+        cli._embed(make_config(tmp_path), io.StringIO(), dry_run=True)
+    assert world.calls == []
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [([], (False, False)), (["--full"], (True, False)), (["--dry-run"], (False, True))],
+)
+def test_embed_flags_reach_the_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str], expected: tuple[bool, bool]
+) -> None:
+    seen: list[tuple[bool, bool]] = []
+
+    def stage(config: object, out: object, *, full: bool, dry_run: bool) -> int:
+        seen.append((full, dry_run))
+        return 0
+
+    monkeypatch.setattr(cli, "_embed", stage)
+    assert _run(["--config", str(_settings(tmp_path, _EMBED_URL)), "embed", *flags])[0] == 0
+    assert seen == [expected]
+
+
+def test_embed_full_together_with_dry_run_exits_2_and_starts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called: list[str] = []
+    monkeypatch.setattr(cli, "_embed", lambda *_args, **_kwargs: called.append("embed"))
+    with pytest.raises(SystemExit) as raised:
+        _run(["--config", str(_settings(tmp_path, _EMBED_URL)), "embed", "--full", "--dry-run"])
+    assert raised.value.code == 2
+    assert called == []
+
+
+def test_embed_dry_run_where_a_full_run_would_start_exits_2_through_the_command_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "full")
+    code, _, err = _run(["--config", str(_settings(tmp_path, _EMBED_URL)), "embed", "--dry-run"])
+    assert code == 2
+    assert "--dry-run plans a catch-up" in err
+    assert world.calls == []
+
+
+@pytest.mark.parametrize("where", ["choose_mode", "run_catch_up"])
+def test_embed_refusal_exits_2_with_its_message_and_leaves_the_build_state_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    # The valve, a base count mismatch, a missing store of the applied snapshot, settings that
+    # differ, a keyword index older than the semantic one and a verify that failed twice are all
+    # `EmbedRefused` (qualified in test_catchup.py); what is qualified here is what the command
+    # line does with one: exit 2, so the unit's RestartPreventExitStatus=2 stops the retries.
+    refusal = EmbedRefused("the safety valve refused; run `embed --full`")
+    world = _EmbedWorld(monkeypatch, refusal if where == "choose_mode" else "catch_up")
+    world.refuse = refusal if where == "run_catch_up" else None
+    write_build_state(tmp_path / "data", BuildState(phase="serving"))
+    before = _state(tmp_path)
+    code, _, err = _run(["--config", str(_settings(tmp_path, _EMBED_URL)), "embed"])
+    assert code == 2
+    assert "the safety valve refused; run `embed --full`" in err
+    assert _state(tmp_path) == before
+    with build_lock(tmp_path / "data"):  # the lock was let go
+        pass
+
+
+def test_embed_catch_up_failing_for_another_reason_exits_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "catch_up")
+    world.refuse = EmbedError("the embedding server went away")
+    code, _, err = _run(["--config", str(_settings(tmp_path, _EMBED_URL)), "embed"])
+    assert code == 1
+    assert "went away" in err
+
+
+def test_embed_help_names_the_new_flags() -> None:
+    out = io.StringIO()
+    with pytest.raises(SystemExit) as raised, contextlib.redirect_stdout(out):
+        _run(["embed", "--help"])
+    assert raised.value.code == 0
+    assert "--full" in out.getvalue()
+    assert "--dry-run" in out.getvalue()
+
+
+# -- embed against the real engine ---------------------------------------------------------------
+
+#: The settings of the embed tests below: the fake model's length, no free-disk floor (the machine
+#: running the tests must not decide), and the embedding server's address (never called).
+_EMBED_SETTINGS = (
+    f"{_EMBED_URL}embedding_dimensions: {TOPIC_DIMS}\nmin_free_disk_gb: 0\n"
+)
+
+
+def _month(label: str, changed: Collection[int] = ()) -> list[Article]:
+    """Five articles; those in `changed` carry `label` in their text, so they differ by month."""
+    articles = []
+    for page_id in range(1, 6):
+        edition = label if page_id in changed else "base"
+        text = f"Page {page_id} is a planet, in the {edition} text."
+        articles.append(make_article(page_id, f"Page {page_id}", {"": text}))
+    return articles
+
+
+def _october_and_november(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: Collection[int]
+) -> Path:
+    """The state after a monthly build: a semantic index of October, the keyword index on November.
+
+    `cli` is given the one in-memory Qdrant client holding both. Returns the settings file.
+    """
+    config = make_config(tmp_path, embedding_dimensions=TOPIC_DIMS)
+    client = memory_client()
+    october, november = make_snapshot("2026-10-01"), make_snapshot("2026-11-01")
+    build_snapshot(config, client, _month("october"), october)
+    add_semantic_index(config, client, _month("october"), october)
+    build_snapshot(config, client, _month("november", changed), november)
+    monkeypatch.setattr(cli, "QdrantClient", lambda **_: client)
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    return _settings(tmp_path, _EMBED_SETTINGS)
+
+
+def _semantic_state_bytes(tmp_path: Path) -> bytes:
+    return semantic_state_file(tmp_path / "data", "20261001").read_bytes()
+
+
+def test_embed_dry_run_plans_the_catch_up_through_the_command_line_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _october_and_november(tmp_path, monkeypatch, changed={2})
+    before = _semantic_state_bytes(tmp_path)
+    code, out, err = _run(["--config", str(settings), "embed", "--dry-run"])
+    assert (code, err) == (0, "")
+    assert out == (
+        "catch-up 20261001 -> 20261101, dry run, nothing written: pages listed "
+        "added=0 removed=0 changed=1 renamed=0 disambiguation=0 recheck=0; "
+        "5 points held now\n"
+    )
+    assert _semantic_state_bytes(tmp_path) == before
+    assert list((tmp_path / "data" / "state").glob("catchup_*")) == []
+
+
+def test_embed_refuses_a_catch_up_over_the_safety_valve_with_exit_2_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _october_and_november(tmp_path, monkeypatch, changed={1, 2, 3, 4, 5})
+    before = _semantic_state_bytes(tmp_path)
+    code, _, err = _run(["--config", str(settings), "embed"])
+    assert code == 2
+    assert "`embed --full`" in err
+    assert _semantic_state_bytes(tmp_path) == before
+    assert list((tmp_path / "data" / "state").glob("catchup_*")) == []
+
+
+def test_embed_refuses_when_the_store_of_the_applied_snapshot_is_gone_with_exit_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _october_and_november(tmp_path, monkeypatch, changed={2})
+    store_path(tmp_path / "data", make_snapshot("2026-10-01")).unlink()
+    code, _, err = _run(["--config", str(settings), "embed"])
+    assert code == 2
+    assert "snapshot 20261001" in err
+
+
+def test_embed_refuses_when_the_settings_differ_from_the_collections_with_exit_2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _october_and_november(tmp_path, monkeypatch, changed={2})
+    settings = _settings(tmp_path, f"{_EMBED_SETTINGS}embedding_model: another-model\n")
+    code, _, err = _run(["--config", str(settings), "embed", "--dry-run"])
+    assert code == 2
+    assert "`embed --full`" in err
+
+
+def test_embed_with_a_collection_that_reflects_the_served_snapshot_says_so_and_exits_0(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path, embedding_dimensions=TOPIC_DIMS)
+    client = memory_client()
+    build_snapshot(config, client, _month("october"))
+    add_semantic_index(config, client, _month("october"))
+    monkeypatch.setattr(cli, "QdrantClient", lambda **_: client)
+    code, out, _ = _run(["--config", str(_settings(tmp_path, _EMBED_SETTINGS)), "embed"])
+    assert code == 0
+    assert out == "embed: the semantic index reflects snapshot 20261001\n"
 
 
 def test_status_runs_while_a_build_holds_the_lock(

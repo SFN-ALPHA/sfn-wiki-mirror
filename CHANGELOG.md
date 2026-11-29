@@ -11,6 +11,21 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Added
 
+- **The semantic catch-up** ([D14](docs/DECISIONS.md#d14), `catchup.py`,
+  [docs/OPERATIONS.md](docs/OPERATIONS.md#the-monthly-catch-up)): `wiki-mirror embed` now decides by itself between a
+  full run (the first run, an unfinished one, or `--full`), a catch-up and nothing, and a catch-up brings the existing
+  semantic collection to the served snapshot **in place**, embedding only text that is new. Measured October to
+  November: 12.25% of the articles changed, and of a changed page's new passages 76% keep their point, 4% move to
+  another id and 20% need an embedding, so about 1.6 million embeddings and 2.6 hours a month instead of about 9.4
+  million and 15. The diff reads the two article stores, Qdrant only per changed page; every point written carries a
+  new payload field, `embed_hash` (not a `deploy/FORMAT` change). A safety valve (more than 40% of the articles
+  changed) and an embed trip refuse, with exit 2 (`EmbedRefused`; the unit does not retry it) and no write; verify
+  restarts from its first page and a 60 s settle precedes the final count. `wiki-mirror embed-now --dry-run` plans in
+  the foreground, as the unit's user, and prints its counts only; `embed-now --full` passes `--full` to the unit through
+  `/run/wiki-mirror/embed.args` (the unit gains `EnvironmentFile=-/run/wiki-mirror/embed.args` and `$EMBED_ARGS` in its
+  `ExecStart`; an `ExecStopPost` removes the file after a successful run), and `embed-now` refuses while a build is running. `wiki-mirror update` copies the changed unit and
+  reloads systemd. While a catch-up is pending, `semantic` and `hybrid`
+  answer 503 with a reason that names the target, even if the keyword index is rolled back to the old snapshot.
 - `ArticleStore.iter_signatures`: every article's page id, title, revision id, stored `text_hash` and disambiguation
   flag in page-id order, without reading or decompressing its text, for the coming semantic catch-up's diff.
 - **Search modes** ([D10](docs/DECISIONS.md#d10), [docs/API.md](docs/API.md#post-v1wikisearch)):

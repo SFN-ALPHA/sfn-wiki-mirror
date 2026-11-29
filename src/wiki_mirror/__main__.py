@@ -3,8 +3,11 @@
 The one entry point on the mirror's container. The monthly job runs `build` (download, parse, index)
 as the `wikimirror-sync` user, which has internet but never serves; the systemd unit runs `serve` as
 `wikimirror`, which serves but has no internet. `download`, `parse` and `index` run one stage by
-hand, for resuming a stage that failed, `embed` (W2) embeds every passage into the semantic
-collection, run by `wiki-mirror-embed.service` once a build has finished, `maintain` heals Qdrant
+hand, for resuming a stage that failed, `embed` (W2) brings the semantic collection up to the
+snapshot the keyword index serves, run by `wiki-mirror-embed.service` once a build has finished
+(`catchup.choose_mode` decides: a catch-up of the existing collection in place, which is what
+every month after the first needs; a full embedding of every passage, for the first run or on
+`--full`; or nothing), `maintain` heals Qdrant
 (resumes paused collections, keeps the semantic collection's settings) and records what it saw,
 run every 15 minutes by `wiki-mirror-maintain.timer`, `status` shows where a build stands, and
 `key` manages the API keys of the other agents (reached as `wiki-mirror key add|list|revoke`).
@@ -13,7 +16,14 @@ Non-obvious constraints:
 
 * **Exit codes.** 0 success, 1 a stage failed (the log has the cause), 2 the configuration or
   the command line is wrong. systemd treats 2 as "do not retry": an unfixable start. `embed`
-  without `embedding_url` is such a case. `maintain` exits 0 whenever it wrote its record,
+  without `embedding_url` is such a case, and so is every `embed` that refuses to run
+  (`embed.EmbedRefused`: the catch-up's safety valve, a collection that does not match its state
+  or the configuration, a missing store of the snapshot the vectors reflect, a verify that
+  failed twice, or `--dry-run` where a full run would start): a restart would only refuse
+  again, and a person must decide (the message names the way out, usually `embed --full`).
+  `embed --full` and `embed --dry-run` exclude each other (argparse, exit 2). Any other embed
+  failure exits 1 and systemd restarts it from its checkpoint. `maintain` exits 0 whenever it
+  wrote its record,
   whatever problems the record holds (they are for health to show), and 1 only when the record
   could not be written or the run raised.
 * **`maintain` never waits for the build lock and leaves the build state alone, with one
@@ -79,13 +89,14 @@ from wiki_mirror.build import (
     run_parse,
     write_build_state,
 )
+from wiki_mirror.catchup import CatchUpReport, choose_mode, run_catch_up
 from wiki_mirror.config import (
     DEFAULT_CONFIG_PATH,
     MirrorConfig,
     MirrorConfigError,
     load_mirror_config,
 )
-from wiki_mirror.embed import EmbeddingClient, open_source_store, run_embed
+from wiki_mirror.embed import EmbeddingClient, EmbedRefused, open_source_store, run_embed
 from wiki_mirror.enterprise import EnterpriseClient
 from wiki_mirror.index import aliased_collection, applied_snapshot, run_index
 from wiki_mirror.keys import (
@@ -124,7 +135,10 @@ _COMMANDS = {
     "parse": "turn the downloaded chunks into the article store",
     "index": "load the article store's passages into Qdrant and swap the alias",
     "build": "download, parse and index: the monthly job",
-    "embed": "embed every passage into the semantic collection (W2); resumable",
+    "embed": (
+        "bring the semantic collection up to the served snapshot (W2): a catch-up in place, "
+        "or a full embedding for the first run or on --full; resumable"
+    ),
     "maintain": "heal Qdrant (resume paused collections, keep settings) and record its state",
     "serve": "run the HTTP API",
     "status": "show where the build stands and what is being served",
@@ -166,8 +180,20 @@ def main(
     )
     commands = parser.add_subparsers(dest="command", required=True)
     for name, summary in _COMMANDS.items():
-        commands.add_parser(name, help=summary)
-    key = commands.add_parser("key", help="manage the API keys of the other agents (as root)")
+        command = commands.add_parser(name, help=summary)
+        if name == "embed":
+            modes = command.add_mutually_exclusive_group()
+            modes.add_argument(
+                "--full",
+                action="store_true",
+                help="embed every passage into a new collection, whatever the existing one holds",
+            )
+            modes.add_argument(
+                "--dry-run",
+                action="store_true",
+                help="plan the catch-up and print its counts; write nothing, embed nothing",
+            )
+    key =commands.add_parser("key", help="manage the API keys of the other agents (as root)")
     key_commands = key.add_subparsers(dest="key_command", required=True)
     key_commands.add_parser("add", help="issue a key for a new agent").add_argument("name")
     key_commands.add_parser("list", help="the agents that have a key (names only)")
@@ -200,7 +226,8 @@ def main(
         "parse": _parse,
         "index": _index,
         "build": _build,
-        "embed": _embed,
+        # The flags exist on the `embed` parser only, so they are read when that stage runs.
+        "embed": lambda cfg: _embed(cfg, out, full=args.full, dry_run=args.dry_run),
     }
     before: BuildState | None = None
     try:
@@ -210,6 +237,12 @@ def main(
                 stages[args.command](config)
             except BuildLockedError:
                 raise  # not a stage's failure: handled below, nothing recorded
+            except EmbedRefused as exc:
+                # Before the generic handler: a refusal is an unfixable start (exit 2, which the
+                # unit does not restart), and like any embed outcome it leaves the build state be.
+                logger.error("%s refused: %s", args.command, exc)
+                err.write(f"wiki-mirror: {args.command}: {exc}\n")
+                return 2
             except Exception as exc:
                 # Handled INSIDE the lock, on purpose: the maintenance job marks a build state
                 # that is still in progress as interrupted once it can take the lock, so
@@ -341,13 +374,30 @@ def _index(config: MirrorConfig, store_file: Path | None = None) -> int:
         store.close()
 
 
-def _embed(config: MirrorConfig) -> int:
-    """Embed the passages of the store the live lexical collection serves; return the count.
+def _embed(config: MirrorConfig, out: TextIO, *, full: bool = False, dry_run: bool = False) -> int:
+    """Bring the semantic collection up to the snapshot the live lexical collection serves.
+
+    `catchup.choose_mode` decides what that takes: a full embedding run (`embed.run_embed`; the
+    first run, the resume of an unfinished one, or `full`), a catch-up in place
+    (`catchup.run_catch_up`), or nothing. A catch-up prints one line of counts on `out` when it
+    ends, so a foreground `--dry-run` shows its result; no title or text is ever printed.
 
     The embedding key is read from the process environment here (`EMBEDDING_API_KEY`), not from
-    the settings.
+    the settings. A dry run builds no embedding client and so needs no key.
+
+    Args:
+        config: Service settings.
+        out: Where the summary line is printed.
+        full: The operator asked for a full run (`embed --full`).
+        dry_run: Plan the catch-up and print its counts; write nothing (`embed --dry-run`).
+
+    Returns:
+        The number of passages in the collection afterwards; 0 when there was nothing to do.
 
     Raises:
+        EmbedRefused: The run cannot go ahead and a person must decide (exit 2): a refusal of
+            `choose_mode` or `run_catch_up`, or `dry_run` where a full run would start (a dry run
+            of a full run would be a run).
         EmbedError: `embedding_url` is unset, there is no lexical collection to embed from, or
             the embedding run itself failed (see `embed.run_embed`).
     """
@@ -355,7 +405,23 @@ def _embed(config: MirrorConfig) -> int:
     try:
         store = open_source_store(config, client)
         try:
-            return asyncio.run(_embed_async(config, store, client))
+            mode = choose_mode(config, client, store, full=full)
+            if mode == "nothing":
+                logger.info("embed: the semantic index already reflects the served snapshot")
+                out.write(f"embed: the semantic index reflects snapshot {store.snapshot.tag}\n")
+                return 0
+            if mode == "full":
+                if dry_run:
+                    msg = (
+                        "--dry-run plans a catch-up, and a full embedding run is what would "
+                        "start here (the first run, or the resume of an unfinished full run); "
+                        "nothing was started"
+                    )
+                    raise EmbedRefused(msg)
+                return asyncio.run(_embed_async(config, store, client))
+            report = asyncio.run(_catch_up_async(config, store, client, dry_run=dry_run))
+            out.write(_catch_up_summary(report) + "\n")
+            return report.passages
         finally:
             store.close()
     finally:
@@ -363,9 +429,37 @@ def _embed(config: MirrorConfig) -> int:
 
 
 async def _embed_async(config: MirrorConfig, store: ArticleStore, client: QdrantClient) -> int:
-    """Run the embed stage with an embedding client that is opened and closed on one event loop."""
+    """Run the full embed stage with an embedding client opened and closed on one event loop."""
     async with EmbeddingClient.from_config(config, os.environ) as embedder:
         return await run_embed(config, store, client, embedder)
+
+
+async def _catch_up_async(
+    config: MirrorConfig, store: ArticleStore, client: QdrantClient, *, dry_run: bool
+) -> CatchUpReport:
+    """Run the catch-up; a dry run gets no embedding client, so it needs no key."""
+    if dry_run:
+        return await run_catch_up(config, client, store, None, dry_run=True)
+    async with EmbeddingClient.from_config(config, os.environ) as embedder:
+        return await run_catch_up(config, client, store, embedder)
+
+
+def _catch_up_summary(report: CatchUpReport) -> str:
+    """One line for the operator: what a catch-up did, or on a dry run would list. Counts only."""
+    if report.mode == "nothing":
+        return f"embed: the semantic index reflects snapshot {report.target}"
+    listed = " ".join(f"{kind}={count}" for kind, count in report.listed.items()) or "none"
+    head =f"catch-up {report.applied} -> {report.target}"
+    if report.dry_run:
+        return (
+            f"{head}, dry run, nothing written: pages listed {listed}; "
+            f"{report.passages} points held now"
+        )
+    return (
+        f"{head} done in {report.seconds:.0f} s: pages listed {listed}; embedded={report.embedded} "
+        f"moved={report.moved} kept={report.kept} deleted={report.deleted}; "
+        f"{report.passages} points held now"
+    )
 
 
 def _build(config: MirrorConfig) -> None:

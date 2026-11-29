@@ -499,6 +499,13 @@ It runs from the existing timer, on the 2nd at 05:00 UTC.
    - unchanged (a new revision with the same text counts as unchanged).
 
    The change list is written to a file on the local disk, and the counts appear on health.
+
+   **As built for the semantic index** ([D14](DECISIONS.md#d14)): the diff is one merged pass over the two stores'
+   signatures (`ArticleStore.iter_signatures`, no text read), never a scan of Qdrant's payloads (about 315 GB of
+   reads). The classes are added, removed, text changed, renamed (the title is in every passage's embedded text),
+   disambiguation-only (a payload change) and revision-only (unlisted, no work). The list is
+   `state/catchup_<born>_<A>_<T>.list`, written before anything else is, after the safety valve (40% of the old
+   store's articles) and the disk floor have passed.
 5. **Apply to the keyword index.** This is fast, CPU only.
    - For each added or changed page: encode all its passages, upsert them (overwriting the same ids), then delete
      its chunks numbered at or beyond the new count.
@@ -509,6 +516,16 @@ It runs from the existing timer, on the 2nd at 05:00 UTC.
    - A new passage whose text hash matches an old passage's takes that point's stored vector, retrieved by id.
    - Only new text goes to the embedder.
    - Checkpointing and re-runs work as in step 5.
+
+   **As built** ([D14](DECISIONS.md#d14), `catchup.py`): the semantic index is brought forward in place, in windows
+   over the change list, by `wiki-mirror embed` (it decides between this and a full run). What is held in Qdrant for
+   each changed page, read by `page_id`, decides every write, and reuse is keyed on the exact embedded text (title,
+   heading and passage), not on chunk number: a new passage with the same text as a held point is a keep (payload
+   only) or a move (that point's vector under the new id), and only the rest is embedded (measured: 76% keep, 4%
+   move, 20% embed). Every point written carries `embed_hash`. Verify then re-reads every listed page and the
+   exact point count, from the first page in every process, and a 60 s settle precedes the final count.
+   While it runs the semantic index is unpaired and answers 503. The hash-keyed fusion rule below covers the
+   keyword side of a month's apply; the semantic index is not searched during its own catch-up.
 7. **Switch over.** When both applies are done:
    - `applied_snapshot` moves to the new month, and serving swaps in the new store;
    - an audit samples 1,000 random pages and checks that their points' `text_hash` matches the store;

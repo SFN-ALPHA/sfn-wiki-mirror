@@ -9,8 +9,13 @@
 # Usage:
 #   wiki-mirror status                  the mirror's health, the units, the next scheduled build
 #   wiki-mirror build-now               start a build now (hours; follow it with `wiki-mirror logs build`)
-#   wiki-mirror embed-now               start the semantic index's embedding run (about two days; follow it
-#                                 with `wiki-mirror logs embed`; resumes where it stopped)
+#   wiki-mirror embed-now [--dry-run|--full]
+#                                 bring the semantic index up to the served snapshot: after the first
+#                                 run a catch-up of hours that embeds only what changed (follow it
+#                                 with `wiki-mirror logs embed`; resumes where it stopped). --dry-run
+#                                 plans the catch-up in the foreground and prints its counts, writing
+#                                 nothing; run it first. --full embeds every passage into a new
+#                                 collection (days), on purpose only
 #   wiki-mirror logs [api|build|embed|maintain|qdrant]
 #                                 follow a unit's journal (default: api); maintain is the
 #                                 15-minute job that heals and reports on Qdrant
@@ -45,6 +50,12 @@ VENV="$APP_DIR/.venv"
 API_URL="${WIKI_MIRROR_API_URL:-http://127.0.0.1:8300}"
 # The service's local data directory, where the build lock lives; update.sh names it the same way.
 DATA_DIR="${DATA_DIR:-/var/lib/wiki-mirror}"
+# Where `embed-now --full` leaves the one argument the embed unit's ExecStart reads
+# (`EnvironmentFile=-` and `$EMBED_ARGS` in wiki-mirror-embed.service), and the user a foreground
+# `embed-now --dry-run` runs as: the unit's own, which alone may reach the embedding server and
+# write the state directory.
+EMBED_ARGS_FILE="${EMBED_ARGS_FILE:-/run/wiki-mirror/embed.args}"
+SYNC_USER="${SYNC_USER:-wikimirror-sync}"
 # The installed ruleset, as update.sh and install.sh name it; `status` compares it with the checkout's.
 NFT_INSTALLED="${NFT_INSTALLED:-/etc/nftables.d/wiki-mirror.nft}"
 
@@ -431,18 +442,74 @@ cmd_build_now() {
     printf '  stop:    systemctl stop %s\n' "$BUILD_UNIT"
 }
 
-# Starts the embedding run of the semantic index (W2). Like build-now: it resets a spent start
-# limit, and starting while the unit waits out RestartSec simply cuts the wait short.
+# Brings the semantic index up to the served snapshot (W2). The program decides what that takes
+# (`wiki-mirror embed`, catchup.choose_mode): after the first run a catch-up of the existing
+# collection, which is what every month needs; a full embedding only for the first run, to resume
+# an unfinished one, or when asked with --full.
+#
+#   embed-now            start the unit. Like build-now: it resets a spent start limit, and
+#                        starting while the unit waits out RestartSec simply cuts the wait short.
+#   embed-now --full     the same with `--full`, handed to the unit through $EMBED_ARGS_FILE, a
+#                        root-owned file in /run, so the unit's own file stays one line. A plain
+#                        embed-now removes the file first. Restart=on-failure therefore keeps
+#                        --full across a retry; after a reboot /run is empty, and the program
+#                        resumes an unfinished full collection by itself (choose_mode: a
+#                        `wikipedia_semantic_<tag>` with an incomplete state is resumed as a
+#                        full run). The unit removes the file when a run succeeds
+#                        (ExecStopPost), so a later bare `systemctl start` is a plain run; a
+#                        refused run (exit 2) keeps it, and the next plain embed-now clears it.
+#   embed-now --dry-run  plan the catch-up in the foreground and print its counts; nothing is
+#                        written or embedded. It runs as the unit's user, on the unit's clean
+#                        environment, and needs no embedding key (a dry run builds no embedding
+#                        client), so embedding.env is not loaded: nothing here can echo the key.
 cmd_embed_now() {
     require_root embed-now
-    if [[ "$(systemctl is-active "$EMBED_UNIT" 2>/dev/null || true)" =~ ^(active|activating)$ \
+    local mode=""
+    case "$#:${1:-}" in
+        0:)          ;;
+        1:--full)    mode=full ;;
+        1:--dry-run) mode=dry-run ;;
+        *) die "usage: wiki-mirror embed-now [--dry-run|--full]" ;;
+    esac
+    if [[ "$mode" == dry-run ]]; then
+        # Any active state, auto-restart included: the unit would start in the middle of a plan
+        # that takes some thirty minutes and fail on the lock it holds.
+        if [[ "$(systemctl is-active "$EMBED_UNIT" 2>/dev/null || true)" =~ ^(active|activating)$ ]]; then
+            die "an embedding run is going or waiting to retry - follow it with: wiki-mirror logs embed"
+        fi
+    elif [[ "$(systemctl is-active "$EMBED_UNIT" 2>/dev/null || true)" =~ ^(active|activating)$ \
           && "$(systemctl show "$EMBED_UNIT" -p SubState --value 2>/dev/null || true)" != auto-restart ]]; then
         die "an embedding run is already going - follow it with: wiki-mirror logs embed"
     fi
+    # A build is going or is waiting to retry: one build-like job at a time (the build lock), so
+    # say so here and not only after the unit has failed on the lock.
+    if [[ "$(systemctl is-active "$BUILD_UNIT" 2>/dev/null || true)" =~ ^(active|activating)$ ]]; then
+        die "a build is running or waiting to retry - follow it with: wiki-mirror logs build"
+    fi
+    if [[ "$mode" == dry-run ]]; then
+        # Into the data directory like the unit's WorkingDirectory; `env -i` is the unit's clean
+        # environment (no proxy variable can send the loopback call to Qdrant elsewhere). The exit
+        # code is the program's: 2 when it refuses, with its reason on stderr.
+        local status=0
+        ( cd "$DATA_DIR" && runuser -u "$SYNC_USER" -- env -i PATH=/usr/bin:/bin \
+            "$VENV/bin/python" -I -m wiki_mirror --config "$CONF_DIR/mirror.yaml" embed --dry-run ) || status=$?
+        exit "$status"
+    fi
+    if [[ "$mode" == full ]]; then
+        mkdir -p -m 0755 "$(dirname "$EMBED_ARGS_FILE")"
+        ( umask 022 && printf 'EMBED_ARGS=--full\n' > "$EMBED_ARGS_FILE" )
+    else
+        rm -f "$EMBED_ARGS_FILE"
+    fi
     systemctl reset-failed "$EMBED_UNIT" 2>/dev/null || true
-    # --no-block: the run takes days, and the shell should come back.
+    # --no-block: the run takes hours, a full one days, and the shell should come back.
     systemctl start --no-block "$EMBED_UNIT"
-    printf 'Embedding run started. It is checkpointed: a stop, a failure or a reboot resumes where it left off.\n'
+    if [[ "$mode" == full ]]; then
+        printf 'Full embedding run started: every passage goes into a new collection (days).\n'
+    else
+        printf 'Embedding run started: a catch-up to the served snapshot (hours), or a full run if there is no semantic index yet.\n'
+    fi
+    printf 'It is checkpointed: a stop, a failure or a reboot resumes where it left off.\n'
     printf '  follow:  wiki-mirror logs embed\n'
     printf '  stop:    systemctl stop %s\n' "$EMBED_UNIT"
 }

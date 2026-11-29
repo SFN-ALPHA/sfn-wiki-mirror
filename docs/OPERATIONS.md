@@ -355,7 +355,7 @@ $ curl -s -o /dev/null -w '%{http_code}\n' http://<mirror-host>:8300/v1/wiki/hea
 |---|---|
 | `wiki-mirror status` | Services, the mirror's health and, when it is `degraded`, each reason as a red line; the semantic index, the search modes a search can use now and, when `semantic` and `hybrid` are off, why; the maintenance job's last run, Qdrant's restarts and memory, and any collection the job holds; the build unit, the three timers, the checkout's commit, the firewall counters. Exits non-zero if the API does not answer. |
 | `wiki-mirror build-now` | Starts the build unit in the background and returns. Resets the retry limit. Refuses if a build is running. |
-| `wiki-mirror embed-now` | Starts the semantic index's embedding run ([below](#the-semantic-index-w2-the-first-embedding-run)), or resumes an interrupted one, in the background and returns. Resets the retry limit. Refuses if a run is going. |
+| `wiki-mirror embed-now [--dry-run\|--full]` | Brings the semantic index up to the served snapshot ([below](#the-semantic-index-w2-the-first-embedding-run)), in the background, and returns: the first run, or one that was interrupted, resumes a full embedding; after that it is a catch-up of hours ([the monthly catch-up](#the-monthly-catch-up)). Resets the retry limit. Refuses if a run or a build is going. `--dry-run` plans the catch-up in the foreground and prints its counts, writing nothing; run it first. `--full` embeds every passage into a new collection (days), on purpose only. |
 | `wiki-mirror logs [api\|build\|embed\|maintain\|qdrant]` | Follows a unit's journal (default `api`). For an idle build, embed or maintenance unit it prints the last 100 lines instead. |
 | `wiki-mirror update [--accept-format-change]` | The update ([below](#the-nightly-update)). |
 | `wiki-mirror search "<query>" [limit] [--mode lexical\|semantic\|hybrid]` | A real query through the real API, default 5 results, in the keyword mode unless you ask for another. An unknown mode is refused before anything is sent. Put `--` before a query that starts with dashes. A `semantic` or `hybrid` search the service cannot serve prints its reason and exits 1 ([when a search says `semantic_unavailable`](#when-a-search-says-semantic_unavailable)); it never falls back to keywords. |
@@ -363,8 +363,9 @@ $ curl -s -o /dev/null -w '%{http_code}\n' http://<mirror-host>:8300/v1/wiki/hea
 
 The Python entry point behind it is `python -m wiki_mirror <download|parse|index|build|embed|maintain|serve|status|key>`.
 `download`, `parse` and `index` run one stage by hand, for resuming one that failed. Exit codes: 0 success, 1 a
-stage failed, 2 a configuration or usage error (systemd does not retry 2). `maintain` is the maintenance job,
-which the timer runs ([The maintenance job](#the-maintenance-job)).
+stage failed, 2 a configuration or usage error, or an `embed` that refuses to run and wants a person to decide (the
+catch-up's safety valve and the like, [the monthly catch-up](#the-monthly-catch-up); systemd does not retry 2).
+`maintain` is the maintenance job, which the timer runs ([The maintenance job](#the-maintenance-job)).
 
 Settings are in `/etc/wiki-mirror/mirror.yaml` (every key commented at its default; an unknown key
 fails the start). The primary key is never in it: the loader refuses an `api_key` there.
@@ -460,6 +461,11 @@ about two days for the 41.6M passages. The API reads the new collection only onc
 asks for `semantic` or `hybrid` ([Turning on semantic and hybrid search](#turning-on-semantic-and-hybrid-search)),
 so the API and the keyword index are untouched while it runs. It needs a finished keyword build first (it embeds the store
 that build serves), and the run stops with "there is no lexical collection to embed from" if there is none.
+
+This section is the first, full run. Every later month is a **catch-up** of that collection in place, which embeds only
+what changed and takes hours: [The monthly catch-up](#the-monthly-catch-up) below. The same `embed-now` does either;
+`embed` decides by what it finds (no semantic collection, or an unfinished full one: a full run; a complete one older
+than the keyword index: a catch-up).
 
 ### The embedding server
 
@@ -632,16 +638,112 @@ An interruption costs at most the windows that were in flight, a couple of minut
 loss, whatever Qdrant lost. To start over on purpose, delete the collection (`curl -X DELETE
 http://127.0.0.1:6333/collections/wikipedia_semantic_<born>`) and its state file together.
 
+### The monthly catch-up
+
+After each monthly keyword build the semantic index is still of the month before, so `semantic` and `hybrid` answer
+`503` until it is brought forward. `wiki-mirror embed-now` does that by itself: `embed` sees a complete semantic
+collection older than the keyword index and **catches it up in place**, embedding only text that is new
+([D14](DECISIONS.md#d14); [ROADMAP.md](ROADMAP.md#the-semantic-catch-up)). A full run, a new collection of every
+passage (about three days), is only the first run, the resume of an unfinished one, or `wiki-mirror embed-now --full`,
+which you ask for on purpose.
+
+**When.** After the monthly build has finished and swapped in (`wiki-mirror status` shows the new snapshot served
+and the build idle), and not around the 02:20 nightly update: the run holds the build lock for hours, so the update
+defers and the next month's build would wait. The first run is after the 2026-12-01 build and goes from
+2026-10-01 to 2026-12-01 in one run; the store of 2026-10-01 must still be on the box
+([D13](DECISIONS.md#d13)).
+
+**1. A dry run first.**
+
+```bash
+# wiki-mirror embed-now --dry-run
+```
+
+It runs in the foreground as `wikimirror-sync`, plans the catch-up and prints one line, writing nothing and
+embedding nothing (it needs no embedding key and does not read `embedding.env`). Expect about 30 minutes: it reads
+the signatures of both stores, then counts the collection's points exactly. It refuses to run while the embed or the
+build unit is active, and takes the build lock while it plans. The line looks like
+
+```
+catch-up 20261001 -> 20261201, dry run, nothing written: pages listed added=<n> removed=<n> changed=<n> renamed=<n> disambiguation=<n> recheck=0; <N> points held now
+```
+
+All numbers are counts. **Read them like this:** `added`, `removed`, `changed` (text) and `renamed` (title) are the
+pages that need real work, and together they must stay under 40% of the articles of the old snapshot
+(`wiki-mirror status` shows the count; the 40% is the safety valve). One month measured 12.25% changed plus about 0.4%
+added, removed or renamed, and October to December should be 20% to 25%; a plan near 100% means the parser or the
+store changed, not Wikipedia, and it will refuse. `disambiguation` (a flag flip, a payload write) and `recheck`
+(always 0 on a first plan) do not count against it. `<N> points held now` is the exact point count, which was
+checked against the state's: the 41.7 million of the reference box. If the plan would refuse, the dry run prints the
+reason and exits 2 (below), having written nothing.
+
+**2. The run.**
+
+```bash
+# wiki-mirror embed-now            # starts the unit in the background and returns
+# wiki-mirror logs embed           # follow it
+```
+
+Four phases, all in the log, counts and page ids only (never a title or text):
+
+| Phase | What you see | How long (estimates from the 2026-11-29 measurements) |
+|---|---|---|
+| Plan | `catch-up plan: <n> pages compared`, then `catch-up <name>: <A> -> <T> lists <n> added, ...`. Nothing is written until the valve and the disk floor pass. | About 30 minutes. |
+| Apply | A line a minute: `applied <n> of <total> listed pages (<%>); <n> embedded, <n> moved, <n> kept, <n> deleted; <rate> passages/s; about <time> left`. | About 2.6 hours of embedding for one month (1.6 million embeddings at 175 a second), 4 to 5 hours for October to December. The count of `embedded` should be about a fifth of the passages of the changed pages. |
+| Verify | `verifying <n> listed pages`: every listed page's points are read back, then the exact point count. | Minutes to tens of minutes. |
+| Settle | `verified; waiting 60 s for what was written to reach the disk`, a second count, then `catch-up <name> complete: now reflects snapshot <T> with <N> points (...)`. | 60 seconds. |
+
+**Success** is that last line, `wiki-mirror status` showing the semantic index `ready` and `search modes: lexical,
+semantic, hybrid`, and the unit back to inactive (a finished oneshot). `wiki-mirror search --mode semantic "<question>"`
+then answers. The collection keeps its name (`wikipedia_semantic_20261001`); only its state's `applied_snapshot`
+moved. After the build that follows, the article store of the old snapshot is pruned.
+
+**While it runs, `semantic` and `hybrid` answer 503** with `the semantic catch-up to snapshot <T> is in progress;
+semantic and hybrid search come back when it finishes`, even if the keyword index is rolled back to the old snapshot
+meanwhile: the collection then holds both months' text. `lexical` is untouched. `wiki-mirror status` shows the reason
+in its Semantic index block. Health stays `ok`.
+
+**Interruptions.** A stop, a failure or a reboot resumes at the next `embed-now` (or the unit's own retry): the
+checkpoint is the last window written, and a window repeated costs at most a few embeddings, never a wrong vector.
+**Verify restarts from its first page every time**, on purpose: a write Qdrant acknowledged can be lost in a power
+cut until it is flushed, and a verify that remembered how far it had read would accept pages whose writes were
+lost. If a newer snapshot is served before a catch-up finishes, the next run plans again to that target and keeps
+every page of the old list. After a reboot `embed-now --full` is forgotten (`/run` is empty): a plain run resumes an
+unfinished full collection by itself.
+
+**Refusals.** A refusal is **exit 2**: the unit does not retry it, the log and `systemctl status wiki-mirror-embed`
+show the reason, and it changes nothing (a dry run prints it on your terminal). Each says what to do:
+
+| The reason says | What it means and what to do |
+|---|---|
+| `<n> of the <m> articles of snapshot <A> were changed in text, renamed, added or removed by snapshot <T>, more than the 40% ...` | The safety valve. More than 40% of the articles changed: look for a parser or store change since the old snapshot before anything else. If the change is real and you want it, `wiki-mirror embed-now --full` builds a new collection on purpose (three days). There is no override flag. |
+| `<n> of the <m> passages written so far by the catch-up of <name> needed an embedding (<p>%), more than the 60% that edits explain` | The embed trip: once 180,000 passages have been written, more than 60% of them needed an embedding (a month measures 20%), so the text is being cut or parsed differently than the old collection's was, though few hashes changed. The collection stays at the old snapshot and a rerun refuses at once. Find the cause, or `--full`. |
+| `<name> holds <n> points but its state says <m>` | The base count does not match: the collection was changed or damaged after its run completed. A catch-up on top would carry the damage. `embed-now --full`. |
+| `the article store of snapshot <A>, which the semantic collection reflects, cannot be opened` | The store of the applied snapshot was deleted or is incomplete. It is required to tell what changed. Restore it (the hard link `articles/enwiki_namespace_0_20261001.keep` is the backup the operator made for this) or `embed-now --full`. |
+| `<name> reflects snapshot <A>, later than the <T> the keyword index serves` | The keyword index was rolled back past the semantic one. Wait for it to be rebuilt, or `embed-now --full` to build from the older one. |
+| a message about the model, dimensions, chunker or text form differing | The configuration differs from the collection's. Put the settings back, or `embed-now --full` to build with the new ones (a new collection, three days, and about 85 GB more disk). |
+| `<name> has no readable, complete state` / `no semantic collection to bring forward` | The state file is missing, unreadable or not complete (a full run that never finished). A plain `embed-now` resumes an unfinished full run; otherwise `--full`. |
+| `<n> listed pages of <name> still do not match snapshot <T> after a repair (page ids ...)`, or `<name> holds <n> points after the whole change list was applied twice, where <m> are expected` | Verify failed twice: the collection did not take its writes even after a second try. The collection stays at the old snapshot. Look at `wiki-mirror logs qdrant` and the disk first; then run `embed-now` once more (it verifies from the start), or `--full`. |
+| `--dry-run plans a catch-up, and a full embedding run is what would start here` | There is no semantic collection to bring forward, or an unfinished full run to resume; a dry run of that would be a run. Drop `--dry-run`. |
+
+`embed-now --full` is the way out of every refusal, and it costs about three days; run it only when the reason says
+the collection cannot be trusted, never to get past the valve of a change you have not looked at.
+
+**After the first catch-up**, remove the backup hard link of the old store, `articles/enwiki_namespace_0_20261001.keep`
+under the data directory: it keeps the disk of the 2026-10-01 store allocated after the next build's prune deletes
+the store itself.
+
+**Disk.** The catch-up checks the free-disk floor plus 25 GB of room before it writes anything (the optimizer vacuums
+the segments it rewrote, about 22% of the points a month, two at a time). The collection grows temporarily and
+settles as the vacuum finishes; watch `wiki-mirror status`.
+
 ### What is not built yet
 
-* **No catch-up after a monthly rebuild.** Running `embed` after the keyword index was rebuilt from a newer snapshot
-  starts a new full collection, `wikipedia_semantic_<new born>`: about 85 GB and about two days. Embedding only
-  the articles whose text changed is not built (it is the semantic half of the in-place update, W3, in
-  [ROADMAP.md](ROADMAP.md)). Until then, run `embed-now` only when you want that cost, and delete the superseded
-  semantic collection and its state file by hand when you no longer need it.
+* **The catch-up is not unattended.** It is run by hand after each monthly build (above); chaining it after the keyword
+  update is W3 ([ROADMAP.md](ROADMAP.md)).
 * **Hybrid search is not the default.** `semantic` and `hybrid` are opt-in modes of a search ([D10](DECISIONS.md#d10)):
   `lexical` stays the default until the golden set and the fusion-weight check have run on the full index. After each
-  monthly build they answer `503 semantic_unavailable` until the catch-up above exists, because the semantic index is
+  monthly build they answer `503 semantic_unavailable` until the catch-up above has run, because the semantic index is
   then of the month before.
 * **Semantic search latency depends on the page cache.** Measured after the rebuild (over loopback, `limit` 10): about
   45 ms once cached, about half a second the first time a query touches the files, and seconds to tens of seconds
@@ -729,8 +831,9 @@ them:
 | `there is no semantic index yet (the alias wikipedia_semantic does not exist; ...)` | No embedding run has finished. `wiki-mirror embed-now` ([above](#the-semantic-index-w2-the-first-embedding-run)). |
 | `the semantic index <name> has no readable state (...)` | `state/index_semantic_<born>.json` is missing or unreadable. See the failure-modes row for "has no usable state". |
 | `the semantic index <name> is still being built (its embedding run is not done)` | Wait for the run: `wiki-mirror logs embed`. |
-| `the semantic index is of snapshot <A>, the articles served are of <B>; the semantic catch-up brings it up to date` | The intended state after each monthly build until the catch-up exists ([What is not built yet](#what-is-not-built-yet)). Nothing is wrong and nothing to fix; use `lexical` meanwhile. |
-| `the semantic index <name> was built with a different chunker than this code's, ...` | The code that cuts passages changed since the embedding run. Its passage numbers no longer line up, so it is refused. A new `embed-now` starts a new full collection (about two days). |
+| `the semantic catch-up to snapshot <T> is in progress; semantic and hybrid search come back when it finishes` | A catch-up is pending in the collection ([the monthly catch-up](#the-monthly-catch-up)): some points already hold the new month's text, so it is not served even if the keyword index is rolled back to the old snapshot. Follow it with `wiki-mirror logs embed`; if no run is going, `wiki-mirror embed-now` resumes it. Use `lexical` meanwhile. |
+| `the semantic index is of snapshot <A>, the articles served are of <B>; the semantic catch-up brings it up to date` | The intended state after each monthly build until the catch-up has run ([the monthly catch-up](#the-monthly-catch-up)). Nothing is wrong; run `wiki-mirror embed-now --dry-run`, then `wiki-mirror embed-now`. Use `lexical` meanwhile. |
+| `the semantic index <name> was built with a different chunker than this code's, ...` | The code that cuts passages changed since the embedding run. Its passage numbers no longer line up, so it is refused. A catch-up refuses here too (the chunker is part of what it checks); `embed-now --full` starts a new full collection (about three days). |
 | `the embedding server is not configured (embedding_url in mirror.yaml)` | Set `embedding_url`, then `systemctl restart wiki-mirror`. |
 | `EMBEDDING_API_KEY holds a character that is not printable ASCII, so it cannot be sent; fix it in the API's mirror.env` | The key in `mirror.env` has a non-ASCII character (often a pasted smart quote or a stray byte), which an HTTP header cannot carry. Re-type the line, then `systemctl restart wiki-mirror`. The message never shows the character. |
 | `the semantic index has not been checked for this snapshot yet; try again shortly` | The service swapped snapshots a moment ago. Ask again. |

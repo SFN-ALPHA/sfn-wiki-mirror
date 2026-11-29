@@ -50,8 +50,10 @@ Non-obvious constraints:
   never raises.** After each look at the lexical alias, `_follow_semantic` follows the
   `wikipedia_semantic` alias and gives the served `WikiSearch` either a `SemanticBinding` or a
   plain reason why not. The semantic index is usable only when all of these hold: the alias
-  exists; its state file is readable and `complete`; its `applied_snapshot` is the served
-  store's; it was cut by this code's chunker; `embedding_url` is set; and the API's
+  exists; its state file is readable and `complete`; no catch-up is pending in it (a pending
+  one has overwritten some points with the new month's text, so the collection is neither
+  month whole, even if `applied_snapshot` still equals the served one); its `applied_snapshot`
+  is the served store's; it was cut by this code's chunker; `embedding_url` is set; and the API's
   `EMBEDDING_API_KEY`, if any, is printable ASCII (`query_embed.key_problem`). Otherwise `semantic`
   and `hybrid` searches answer 503 `semantic_unavailable` with that reason, never keyword
   results. This matters at the monthly build: the lexical index moves to the new snapshot at
@@ -490,6 +492,16 @@ class ServedSnapshot:
             )
         if not info.complete:
             return f"the semantic index {name} is still being built (its embedding run is not done)"
+        if info.catchup_target:
+            # Before the snapshot comparison, and whatever it says: a catch-up that is pending has
+            # already overwritten points of A with the text of T, so the collection reflects
+            # neither store whole, even when `applied_snapshot` still equals the served one (the
+            # keyword index rolled back to A mid-catch-up). A hit would have a snippet cut from
+            # the wrong text.
+            return (
+                f"the semantic catch-up to snapshot {info.catchup_target} is in progress; "
+                "semantic and hybrid search come back when it finishes"
+            )
         if info.applied_snapshot != serving.applied_snapshot:
             return (
                 f"the semantic index is of snapshot {info.applied_snapshot}, the articles served "

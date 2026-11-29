@@ -11,10 +11,12 @@ swapped out (its store must stay open until the request ends), and a swap racing
 The semantic index is paired with the served store in the same looks: real `run_embed` output
 (collection, alias, state file) over the same snapshot, and a fake embedding server. Named here:
 no semantic alias, an unreadable or incomplete state, an index of another snapshot (the month
-after a build, until the catch-up), one cut by another chunker, no `embedding_url`, a key that is
-not ASCII, Qdrant not answering (logged once per kind of fault, by the exception's type name
-alone), and that pairing never calls the embedding server. That the key and the question reach no
-log line is qualified on the API route, in `test_api.py`, where the logging failure paths run.
+after a build, until the catch-up), a catch-up still pending (unpaired even when the applied
+snapshot equals the served one, as after a keyword rollback), one cut by another chunker, no
+`embedding_url`, a key that is not ASCII, Qdrant not answering (logged once per kind of fault, by
+the exception's type name alone), and that pairing never calls the embedding server. That the key
+and the question reach no log line is qualified on the API route, in `test_api.py`, where the
+logging failure paths run.
 
 The served pair is (collection, applied snapshot) (docs/DESIGN.md section 12.3): a recheck that
 finds the same alias target but a different `applied_snapshot` in the index state must swap the
@@ -841,6 +843,43 @@ def test_semantic_index_of_another_snapshot_leaves_lexical_only_and_names_both(
         "the semantic index is of snapshot 20261001, the articles served are of 20261101; "
         "the semantic catch-up brings it up to date (docs/ROADMAP.md)"
     )
+
+
+def test_pending_catchup_on_the_served_snapshot_leaves_lexical_only_and_says_so(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    # The keyword index rolled back to A mid-catch-up: applied_snapshot still equals the served
+    # snapshot, but points of A already hold T's text, so the collection must not be served.
+    served, client, config, server = _semantic_holder(tmp_path, frozen_clock)
+    _semantic_built(config, client, "october")
+    assert _modes_and_reason(served)[0] == _ALL_MODES
+    _rewrite_semantic_state(config, catchup_target="20261101")
+    frozen_clock.advance(ALIAS_RECHECK_SECONDS + 1)
+    modes, reason = _modes_and_reason(served)
+    assert modes == ("lexical",)
+    assert reason == (
+        "the semantic catch-up to snapshot 20261101 is in progress; "
+        "semantic and hybrid search come back when it finishes"
+    )
+    with served.lease() as current:
+        assert current is not None
+        with pytest.raises(SemanticUnavailableError, match="catch-up to snapshot 20261101"):
+            current.search.search("mercury planet", 5, "semantic")
+    assert server.requests == []
+
+
+def test_pending_catchup_after_the_monthly_build_names_the_catchup_not_the_mismatch(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
+    _semantic_built(config, client, "october")
+    build_snapshot(config, client, _articles("november"), _NOVEMBER)
+    _rewrite_semantic_state(config, catchup_target="20261101")
+    frozen_clock.advance(ALIAS_RECHECK_SECONDS + 1)
+    modes, reason = _modes_and_reason(served)
+    assert modes == ("lexical",)
+    assert reason is not None
+    assert "catch-up to snapshot 20261101 is in progress" in reason
 
 
 def test_semantic_search_after_the_monthly_build_is_refused_and_lexical_still_serves(

@@ -182,8 +182,10 @@ only after Qdrant has confirmed a window. After a crash, a server error, a stop 
 checks the settings, then checks the checkpoint against what Qdrant holds, steps back if a power loss cost Qdrant
 its latest writes, and repeats at most the windows that were in flight. A failed run is retried by systemd every 15
 minutes, six starts a day. A reboot does not restart it by itself. The run holds the build lock, so the monthly build
-and the nightly update wait for it. After a monthly rebuild, a new run starts a full new collection (about 85 GB, about
-two days); an update that embeds only changed articles is not built.
+and the nightly update wait for it. After a monthly rebuild, `embed-now` is a catch-up of that collection in place that
+embeds only the text that changed (hours; `wiki-mirror embed-now --dry-run` plans it first and prints its counts); a
+full new collection (about 85 GB) is only the first run or `embed-now --full`
+([docs/OPERATIONS.md](docs/OPERATIONS.md#the-monthly-catch-up)).
 
 The steps, the table of what each interruption does, and the failure modes:
 [docs/OPERATIONS.md](docs/OPERATIONS.md#the-semantic-index-w2-the-first-embedding-run).

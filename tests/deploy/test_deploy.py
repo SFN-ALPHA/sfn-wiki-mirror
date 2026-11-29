@@ -127,8 +127,40 @@ def test_a_run_wants_qdrant_and_starts_after_it_but_is_never_stopped_with_it(nam
 
 def test_the_embed_unit_runs_the_embed_stage_as_the_sync_user() -> None:
     service = _unit(EMBED_UNIT)["Service"]
-    assert service["ExecStart"] == ["/opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror embed"]
+    # `$EMBED_ARGS` unquoted: systemd splits it into words, and an empty one is no argument.
+    assert service["ExecStart"] == [
+        "/opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror embed $EMBED_ARGS"
+    ]
     assert service["User"] == ["wikimirror-sync"]
+
+
+def test_the_embed_unit_reads_its_one_optional_argument_from_the_file_embed_now_writes() -> None:
+    service = _unit(EMBED_UNIT)["Service"]
+    # The leading `-`: no file is the plain run. It is the path `wiki-mirror embed-now --full`
+    # writes (tests/deploy/test_cli.py runs that), so the two may not drift apart.
+    assert "-/run/wiki-mirror/embed.args" in service["EnvironmentFile"]
+    wrapper = (DEPLOY / "wiki-mirror").read_text(encoding="utf-8")
+    assert 'EMBED_ARGS_FILE="${EMBED_ARGS_FILE:-/run/wiki-mirror/embed.args}"' in wrapper
+    # A dry run is a foreground command, never what the unit runs.
+    assert "--dry-run" not in " ".join(service["ExecStart"])
+
+
+def test_a_successful_embed_run_removes_the_full_flag_as_root_with_an_escaped_result() -> None:
+    service = _unit(EMBED_UNIT)["Service"]
+    # `+`: root, outside the sandbox. `$$` is systemd's escape for a literal `$`: with a single
+    # `$` systemd would expand SERVICE_RESULT itself (empty: it is not in the unit's environment)
+    # and the flag would never be removed. It is removed on success only, so a retry after a
+    # failure keeps `--full`.
+    assert service["ExecStopPost"] == [
+        "+/bin/sh -c 'if [ \"$$SERVICE_RESULT\" = success ]; then "
+        "rm -f /run/wiki-mirror/embed.args; fi'"
+    ]
+    # The file it removes is the one the wrapper writes and the unit reads.
+    wrapper = (DEPLOY / "wiki-mirror").read_text(encoding="utf-8")
+    default = re.search(r'EMBED_ARGS_FILE="\$\{EMBED_ARGS_FILE:-([^}]+)\}"', wrapper)
+    assert default is not None
+    assert f"rm -f {default.group(1)};" in service["ExecStopPost"][0]
+    assert f"-{default.group(1)}" in service["EnvironmentFile"]
 
 
 def test_a_failed_embed_run_is_retried_every_15_minutes_a_bounded_number_of_starts() -> None:
@@ -149,7 +181,8 @@ def test_the_embed_unit_does_not_need_the_nas_and_writes_only_local_data() -> No
 def test_the_embed_unit_loads_the_key_from_an_optional_file_and_never_names_it() -> None:
     service = _unit(EMBED_UNIT)["Service"]
     # The leading `-`: a server without authentication needs no file.
-    assert service["EnvironmentFile"] == ["-/etc/wiki-mirror/embedding.env"]
+    assert service["EnvironmentFile"][0] == "-/etc/wiki-mirror/embedding.env"
+    assert all(path.startswith("-") for path in service["EnvironmentFile"])
     assert "EMBEDDING_API_KEY=" not in (UNITS / EMBED_UNIT).read_text(encoding="utf-8")
 
 

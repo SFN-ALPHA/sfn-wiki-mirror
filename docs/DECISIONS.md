@@ -23,6 +23,7 @@ only the conclusion, and say what was accepted as a cost.
 | [D11](#d11) | 2026-11-27 | A build deletes the keyword collections that are not serving before it creates its own; the rollback copy lives only between builds |
 | [D12](#d12) | 2026-11-28 | Alerts are pulled: a monitor polls health, and `status` is the one signal; a bad code update, a long deferral and a stalled build now count |
 | [D13](#d13) | 2026-11-28 | The semantic index's store is kept: a build's prune also keeps the article store the semantic index is paired with |
+| [D14](#d14) | 2026-11-29 | The semantic index catches up in place, reusing vectors: a monthly run embeds only the text that is new |
 
 <a id="d1"></a>
 ## D1 - 2026-10-16 - A local Wikipedia mirror
@@ -714,4 +715,97 @@ snapshot download.
 * **Accepted:** a build that cannot read the semantic alias keeps every old store until the next build, and says so
   in the log.
 * **The catch-up will amend this decision** when it lands: it moves the semantic `applied_snapshot` forward, which
-  moves the pinned store with it, and may change how the store is found.
+  moves the pinned store with it, and may change how the store is found. (Landed in [D14](#d14): the store this
+  decision keeps is now required, and the catch-up reads it.)
+
+<a id="d14"></a>
+## D14 - 2026-11-29 - The semantic index catches up in place, reusing vectors
+
+**Decision.** `wiki-mirror embed` decides by itself what the semantic index needs (`catchup.choose_mode`): a **full
+run** (a new collection, every passage embedded: the first run, the resume of an unfinished one, or `--full`), a
+**catch-up**, or nothing. A catch-up brings the existing collection, the one behind the alias `wikipedia_semantic`,
+from the snapshot A its state records to the snapshot T the keyword index serves, **in place**: it never recreates,
+updates or re-aliases the collection (an HNSW parameter change rebuilds every segment, 5 h 42 min,
+`maintain.py`), and it embeds only text that is new. Amends [D13](#d13) (its store is now required).
+
+* **The diff reads the two article stores, never Qdrant.** One merged pass over `iter_signatures()` of the store of A
+  and the store of T lists the pages that changed (text, title, disambiguation flag, added, removed) and is written
+  to a change list (`state/catchup_<born>_<A>_<T>.list`), so the apply needs no second diff, resumes by page id, and
+  the safety valve counts before anything is written. Qdrant is read **per listed page only**, by a filtered scroll
+  on the `page_id` payload index: what the collection really holds decides every write, so a page in any
+  intermediate state (untouched, part applied, reverted after the target moved on) is repaired the same way.
+* **Reuse is keyed on the exact embedded text.** A vector is a function of `passage_embedding_text` (title, heading
+  and passage). A heading-aware cut renumbers every later chunk when one is inserted, and an edit inside a long
+  section shifts the overlapping spans after it, so chunk numbers say little. A new passage takes the vector of
+  *any* point of its page that was embedded from the same text, under any id: **keep** (same id, same text: only
+  the payload is written), **move** (the vector is read from the source point and upserted under the new id) or
+  **embed**. A rename changes the title in every passage, so every passage of a renamed page is embedded.
+* **A new payload field, `embed_hash`**: `records.text_hash` of the passage's embedding text, written by the
+  catch-up on every point it writes and by the full run on every point from now on. It makes what a held point was
+  embedded from explicit. A point without it was written by the full run before the field existed or by a completed
+  catch-up, and holds chunk `chunk` of the text named by its `text_hash`, under the title of the store of
+  `applied_snapshot`; the catch-up only ever writes points that carry it, so that invariant holds while one is
+  pending. **This is not a format change** and does not touch `deploy/FORMAT`: the semantic collection is not in
+  it, search reads payload keys by name, and the keyword payload is unchanged.
+* **The safety valve is 40% of the old store's articles**, counting pages that need real work (text changed,
+  renamed, added, removed), and it is checked at the end of the plan, before anything is written. A second guard
+  trips during the apply: after 180,000 passages (about 20,000 changed pages), refuse if more than 60% of them
+  needed an embedding. There is no override flag: past either, the remedy is `embed --full`.
+* **Refusals are exit 2.** `embed.EmbedRefused` (the valve, the embed trip, a base point count that is not the
+  state's, a missing store of A, vectors made with other settings than the configuration's, a keyword index older
+  than the semantic one, a verify that failed twice) maps to exit code 2, which the unit's
+  `RestartPreventExitStatus=2` does not retry: a person must decide. Every other failure is exit 1 and resumes from
+  its checkpoint.
+* **Verify has no checkpoint, and the catch-up settles before it finishes.** A write acknowledged with `wait=True`
+  can be lost in a power cut until Qdrant and the file system flush it. A verify that resumed past pages it had
+  already read would then record the catch-up done over lost writes, and for a renamed page leave vectors made under
+  the old title beside the new text's hash, which the next catch-up would trust as sources. So verify starts from
+  the first listed page in every process, and when it is clean the run waits 60 seconds (a Qdrant flush interval
+  and a ZFS transaction group, with margin) and counts again before `applied_snapshot` moves. (Found in review.)
+* **While a catch-up is pending the semantic index is unpaired**, whatever `applied_snapshot` says: serving answers
+  `semantic` and `hybrid` with 503 and the plain reason that the catch-up to snapshot T is in progress. This holds
+  even when the keyword index is rolled back to A mid-catch-up, because points of A already hold T's text.
+* **Revision-only pages keep A's `revision_id` in the payload.** A page whose text, title and disambiguation flag
+  are unchanged is not listed; search shows the revision from the article store (`search.py`), never from the
+  payload, so nothing reads the stale value.
+* **A moved vector is not bit-identical.** Qdrant normalises a vector it receives (cosine distance), so a moved
+  vector is re-normalised on write. It is the same direction to rounding, and the engine's tests compare with a
+  tolerance.
+
+**Measurements.**
+
+* **M0 (2026-11-28, October to November, both stores on the 16K copies, merged signature pass 1,753 s):**
+  888,717 pages changed their text (**12.25%** of the articles, **22%** of the text), 19,602 were added, 8,358
+  removed and 1,863 renamed. Re-embedding whole changed pages would be about 9.4 million passages, about 15 hours
+  at the embedding server's 175 passages per second.
+* **M5 (every 240th page of the November title index, 30,235 pages, cut as `embed` cuts):** 3,633 changed pages
+  with 32,343 new passages, of which **76% keep, 4% move and 20% need an embedding**; 134 deletes. Scaled: about
+  **1.6 million embeddings, 2.6 hours, a month**, against 15 hours, and about 2.5 to 3 million (4 to 5 hours) for
+  October to December in one run.
+* **The Qdrant diff was rejected on cost.** Scrolling the semantic collection's payloads is about 100 minutes and
+  about 315 GB of physical reads even with `primarycache=all`, because Qdrant stays on the 128K dataset; a signature
+  pass of one store on the 16K dataset is about 11 minutes.
+
+**Alternatives considered.**
+
+* **Re-embed every page whose text changed.** Rejected on M0 and M5: about 9.4 million embeddings a month for 1.6
+  million that are really new.
+* **Diff by scrolling the collection's `text_hash`.** Rejected on cost, above.
+* **Key reuse on chunk number.** Rejected: one inserted section renumbers every later chunk of the page, so a number
+  match would put a vector on a point whose text it was not made from.
+* **A valve with an override flag.** Rejected: a change touching 40% of the articles is a parser or store change, not
+  Wikipedia, and the remedy is a full run on purpose.
+* **A weaker path when the store of A is gone** (re-embed every page whose revision moved). Rejected for one code
+  path and no silent fallback: it refuses, and names `embed --full`.
+
+**Consequences.**
+
+* **Accepted: the Qdrant write cost.** The payload carries the article's `text_hash`, so every passage of a changed
+  page is rewritten, a keep update included: about 9.4 million point rewrites a month, about 22% of the collection.
+  The optimizer's vacuum then rewrites most segments about monthly (about 25 GB transient, an HNSW rebuild per
+  vacuumed segment, ungated); the catch-up checks that room first. 76% of those rewrites change nothing but the hash.
+  A per-passage hash would avoid them, but search and fusion key on the article hash
+  ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)), so it is a later, separate change.
+* **Accepted: the first run is a plan of about 30 minutes before anything is written**, and the operator runs
+  `embed-now --dry-run` first to see its counts.
+* **The store of A is required** and is released by the next build's prune once `applied_snapshot` moves.
