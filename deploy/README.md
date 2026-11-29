@@ -68,7 +68,7 @@ download, about 14 hours for the first build. You also need a free Wikimedia Ent
 | `constraints.txt` | Every Python dependency of the install at an exact version, installed from wheels only (`-c`, `--only-binary=:all:`). Refresh procedure in its header. |
 | `update.sh` | Root-run fast-forward update, reinstall, API restart, rollback on an unhealthy start. Runs by hand (`wiki-mirror update`) or nightly with `--unattended`. Holds the build lock while it swaps the package, defers while a build runs, holds a commit that changes the stored data's format (`FORMAT`), and records every run in `state/update.json`. |
 | `FORMAT` | One line, `store=<schema> chunker=<fingerprint> index=<format>`, that `update.sh` compares between the running commit and the target. A test keeps it equal to the code's constants; change the code, change this file. |
-| `wiki-mirror` | Operator command: `status`, `build-now`, `embed-now` (starts or resumes the embedding run), `logs`, `update [--accept-format-change]`, `search`, `key add\|list\|revoke`. Symlinked to `/usr/local/bin/wiki-mirror`. |
+| `wiki-mirror` | Operator command: `status`, `build-now`, `embed-now` (starts or resumes the embedding run), `logs`, `update [--accept-format-change]`, `search`, `key add\|list\|revoke`. Symlinked to `/usr/local/bin/wiki-mirror` and `/usr/sbin/wiki-mirror`. |
 | `mirror.yaml` | Settings template (every key commented at its default). Installed once, never overwritten. |
 | `qdrant.yaml` | Qdrant settings, each non-default justified. Installed once, never overwritten. |
 | `systemd/wiki-mirror-qdrant.service` | Qdrant, user `qdrant`, loopback only. |
@@ -121,8 +121,6 @@ cannot learn one), written only by `wiki-mirror key`.
   chunk sizes, or `index.INDEX_FORMAT` (bump that by hand for collection naming, payload fields or the
   index-state layout). The parser version is deliberately not in it: a parser change only affects the
   next build, not what is served.
-* From `pct enter <ctid>` the shell's PATH lacks `/usr/local/bin`: run `exec bash -l`, or use
-  `/usr/local/bin/wiki-mirror`. Over SSH `wiki-mirror` is found as usual.
 * A firewall change is an operator action: `update.sh` reports a ruleset that differs from the installed one
   (rendered for your site file first, so the template itself never causes a false report), `install.sh`
   applies it (after `nft -c` on the whole configuration; if that check fails it puts the previous file back, so

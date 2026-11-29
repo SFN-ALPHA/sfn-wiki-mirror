@@ -54,6 +54,9 @@ ProtectHome=read-only
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
-# The checkout and venv, the installed units, the wiki-mirror symlink, and the state directory (the
-# build lock and update.json). Qdrant's and the articles' directories are not written.
-ReadWritePaths=/opt/wiki-mirror /etc/systemd/system /usr/local/bin /var/lib/wiki-mirror/state
+# The checkout and venv, the installed units, the wiki-mirror symlinks (/usr/local/bin and /usr/sbin:
+# the operator command's second link, found from `pct enter`), and the state directory (the build
+# lock and update.json). Qdrant's and the articles' directories are not written. /usr/sbin does not
+# widen what the unit can do in effect: it already runs as root and writes /etc/systemd/system and
+# /usr/local/bin.
+ReadWritePaths=/opt/wiki-mirror /etc/systemd/system /usr/local/bin /usr/sbin /var/lib/wiki-mirror/state

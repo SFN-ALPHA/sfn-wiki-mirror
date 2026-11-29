@@ -184,6 +184,7 @@ class Box:
             "DATA_DIR": str(self.data),
             "UNIT_DIR": str(self.root / "units"),
             "BIN_LINK": str(self.root / "bin" / "wiki-mirror"),
+            "SBIN_LINK": str(self.root / "sbin" / "wiki-mirror"),
             "NFT_INSTALLED": str(self.root / "installed.nft"),
             "BRANCH": "main",
             # The real script chowns update.json to root:wikimirror and creates the lock for
@@ -259,6 +260,7 @@ def _make_box(root: Path, base_format: str | None) -> Box:
     (root / "conf" / "mirror.env").write_text(f"WIKI_MIRROR_API_KEY={KEY}\n", encoding="utf-8")
     (root / "units").mkdir()
     (root / "bin").mkdir()
+    (root / "sbin").mkdir()
     stubs = root / "stubs"
     stubs.mkdir()
     for name, body in _STUBS.items():
@@ -708,6 +710,27 @@ def test_update_stop_nobody_planned_after_the_merge_is_rolled_back_and_recorded(
     assert (record["outcome"], record["from"]) == ("rolled_back", before[:12])
     assert "stopped unexpectedly" in record["detail"]
     assert box.head() == before
+
+
+def test_update_asserts_both_operator_links_into_the_checkout(box: Box) -> None:
+    box.publish({"README.md": "new\n"})
+    result = box.run("--unattended")
+    assert result.returncode == 0, result.stderr
+    for link in (box.root / "bin" / "wiki-mirror", box.root / "sbin" / "wiki-mirror"):
+        assert link.is_symlink()
+        assert link.resolve() == (box.app / "deploy" / "wiki-mirror").resolve()
+
+
+def test_update_sbin_link_that_cannot_be_made_warns_and_the_update_succeeds(box: Box) -> None:
+    # The first update after the unit gained /usr/sbin still runs under the old sandbox, where
+    # that link cannot be made; failing it would roll back the unit change that allows it.
+    before = box.head()
+    new = box.publish({"README.md": "new\n"})
+    result = box.run("--unattended", SBIN_LINK=str(box.root / "missing" / "wiki-mirror"))
+    assert result.returncode == 0, result.stderr
+    assert "could not link" in result.stdout + result.stderr
+    assert box.head() == new != before
+    assert (box.root / "bin" / "wiki-mirror").is_symlink()
 
 
 def test_update_unit_install_failing_after_the_merge_is_rolled_back(box: Box) -> None:

@@ -687,11 +687,13 @@ def test_update_service_can_write_everything_the_updater_writes() -> None:
     service = _unit(UPDATE_SERVICE)["Service"]
     assert service["ProtectSystem"] == ["strict"]
     writable = service["ReadWritePaths"][0].split()
-    # checkout + venv, installed units, the wiki-mirror link, and the build lock / update.json.
+    # checkout + venv, installed units, the wiki-mirror links (/usr/sbin is the second one), and
+    # the build lock / update.json.
     assert writable == [
         "/opt/wiki-mirror",
         "/etc/systemd/system",
         "/usr/local/bin",
+        "/usr/sbin",
         "/var/lib/wiki-mirror/state",
     ]
     # A checkout cloned over SSH (a private fork) keeps its deploy key in /root/.ssh: the fetch
@@ -721,10 +723,24 @@ def test_every_shipped_unit_is_installed_and_the_update_timer_is_opt_in() -> Non
     assert 'for unit in "${to_enable[@]}"; do' in installer
 
 
-def test_the_installers_closing_hint_names_the_full_path_of_the_cli() -> None:
-    # `pct enter <ctid>` has no /usr/local/bin on its PATH.
+def test_the_installer_links_the_cli_at_both_paths() -> None:
+    # `pct enter <ctid>` has no /usr/local/bin on its PATH, but has /usr/sbin.
     installer = (DEPLOY / "install.sh").read_text(encoding="utf-8")
-    assert "/usr/local/bin/wiki-mirror" in installer.split("${BOLD}Next:${RESET}")[1]
+    body = installer.split("install_cli() {")[1].split("\n}\n")[0]
+    assert "/usr/local/bin/wiki-mirror" in body
+    assert "/usr/sbin/wiki-mirror" in body
+    assert 'run ln -sfn "$target" "$link"' in body
+    assert "/usr/sbin" in installer.split("${BOLD}Next:${RESET}")[1]
+
+
+def test_no_shipped_text_tells_the_operator_to_run_exec_bash_login() -> None:
+    offenders = [
+        str(path.relative_to(ROOT))
+        for folder in (DEPLOY, ROOT / "docs")
+        for path in folder.rglob("*")
+        if path.is_file() and "exec bash -l" in path.read_text(encoding="utf-8", errors="ignore")
+    ]
+    assert offenders == []
 
 
 def test_cli_update_documents_and_passes_on_the_format_flag() -> None:

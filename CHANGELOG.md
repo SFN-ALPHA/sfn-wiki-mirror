@@ -11,6 +11,9 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Added
 
+- **`wiki-mirror` is found from `pct enter`.** The installer and every update now also link the command at
+  `/usr/sbin/wiki-mirror`, which is on the PATH of that shell (`/usr/local/bin` is not); an existing box gets the link
+  at its next update. The `exec bash -l` workaround is gone from the docs.
 - **The semantic catch-up** ([D14](docs/DECISIONS.md#d14), `catchup.py`,
   [docs/OPERATIONS.md](docs/OPERATIONS.md#the-monthly-catch-up)): `wiki-mirror embed` now decides by itself between a
   full run (the first run, an unfinished one, or `--full`), a catch-up and nothing, and a catch-up brings the existing

@@ -1,7 +1,8 @@
 """Qualifies `deploy/wiki-mirror` the way the installer ships it: run through its symlink.
 
-The installer links `/usr/local/bin/wiki-mirror` to `<checkout>/deploy/wiki-mirror`, and the
-command finds the checkout, the virtualenv and `update.sh` from where that link points. A
+The installer links `/usr/local/bin/wiki-mirror` and `/usr/sbin/wiki-mirror` to
+`<checkout>/deploy/wiki-mirror`, and the command finds the checkout, the virtualenv and
+`update.sh` from where that link points. A
 path computed with the wrong number of levels breaks `update`, `key`, `search` and `status` at
 once and silently passes every test that only parses the file, which is how it happened after
 the deploy files moved up a directory. So the file is copied into a fake checkout

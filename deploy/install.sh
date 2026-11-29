@@ -43,7 +43,7 @@
 #                     replaces is kept until the whole ruleset checks clean, and put back (or the
 #                     new one removed) if it does not, so the next boot never loads a ruleset
 #                     that failed its check.
-#  11. Operator CLI   /usr/local/bin/wiki-mirror.
+#  11. Operator CLI   /usr/local/bin/wiki-mirror and /usr/sbin/wiki-mirror.
 #  12. Verify         Qdrant and the API answer; the firewall admits and refuses what it should.
 #
 # **Per-site settings.** The firewall names the LAN and, optionally, an embedding server and its
@@ -1771,14 +1771,23 @@ install_firewall() {
 
 install_cli() {
     step "Operator CLI"
-    local target="$SRC_DIR/wiki-mirror" link=/usr/local/bin/wiki-mirror
-    if [[ "$(readlink -f "$link" 2>/dev/null || true)" == "$(readlink -f "$target" 2>/dev/null || echo none)" ]]; then
+    local target="$SRC_DIR/wiki-mirror" link want have all_linked=true
+    want="$(readlink -f "$target" 2>/dev/null || echo none)"
+    for link in /usr/local/bin/wiki-mirror /usr/sbin/wiki-mirror; do
+        have="$(readlink -f "$link" 2>/dev/null || true)"
+        [[ "$have" == "$want" ]] || all_linked=false
+    done
+    if $all_linked; then
         skip "wiki-mirror on PATH"
         return
     fi
-    # A symlink into the checkout, so a command change is live as soon as update.sh pulls it.
-    run ln -sfn "$target" "$link"
-    ok "wiki-mirror -> $target"
+    # Symlinks into the checkout, so a command change is live as soon as update.sh pulls it. Two,
+    # because the shell `pct enter` gives has PATH /sbin:/bin:/usr/sbin:/usr/bin, without
+    # /usr/local/bin; /usr/sbin is on every root PATH and this is a root tool.
+    for link in /usr/local/bin/wiki-mirror /usr/sbin/wiki-mirror; do
+        run ln -sfn "$target" "$link"
+    done
+    ok "wiki-mirror -> $target (linked at /usr/local/bin/wiki-mirror and /usr/sbin/wiki-mirror)"
 }
 
 # ---------------------------------------------------------------------------
@@ -1887,9 +1896,7 @@ ${BOLD}Next:${RESET}
   Firewall      nft list counters    (what has been refused)
   Site values   $SITE_FILE; after editing it, run this installer again to re-render the firewall
 
-  From \`pct enter <ctid>\` the shell's PATH lacks /usr/local/bin, so \`wiki-mirror\` is "command not
-  found" there: run \`exec bash -l\` first, or use the full path, /usr/local/bin/wiki-mirror.
-  (Over SSH it is found as usual.)
+  The command is linked in /usr/local/bin and /usr/sbin, so it is found from \`pct enter\` too.
 EOF
 }
 

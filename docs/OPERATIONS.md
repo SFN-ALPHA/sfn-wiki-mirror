@@ -16,9 +16,9 @@ script is right, so fix this file. Elsewhere in the docs the mirror's address is
 
 Paths are inside the container unless a step says **Proxmox host**. `#` is a root prompt, `$` is any shell.
 
-**`wiki-mirror` is the operator command** (`/usr/local/bin/wiki-mirror`, root only). `wiki-mirror status` is the first thing to
-run. The shell that `pct enter <ctid>` gives has no `/usr/local/bin` on its PATH, so there `wiki-mirror` is "command not
-found": run `exec bash -l` first, or call `/usr/local/bin/wiki-mirror`. Over SSH it is found as usual.
+**`wiki-mirror` is the operator command** (linked at `/usr/local/bin/wiki-mirror` and `/usr/sbin/wiki-mirror`, root only; the second is
+there because the shell `pct enter <ctid>` gives has no `/usr/local/bin` on its PATH). `wiki-mirror status` is the first
+thing to run.
 
 ## The box
 
@@ -290,7 +290,7 @@ creates the users and directories; builds CPython 3.13 from python.org source (c
 accident); installs Qdrant 1.12.4 (checksum-verified); writes `mirror.yaml`, `qdrant.yaml`, a generated
 `WIKI_MIRROR_API_KEY` and an empty `clients.json`; installs and enables the Qdrant unit, the API and the monthly
 build timer, and installs the nightly update timer, enabling it only with `--auto-update`; renders the firewall from
-the template and the site file and applies it; installs `/usr/local/bin/wiki-mirror`; and proves
+the template and the site file and applies it; installs `/usr/local/bin/wiki-mirror` and `/usr/sbin/wiki-mirror`; and proves
 Qdrant, the API and the firewall by behaviour (including a fetch as apt's own user).
 
 It never starts a build, never prints a secret, and never overwrites an edited config or an edited site file.
@@ -1309,7 +1309,7 @@ The semantic index is not part of `status`, because nothing depends on it unless
 | Health `degraded` with "the last code update is held: a format change needs a person's decision"; health `update` says `held` ("format store=... -> ...") | The target commit changes `FORMAT` and built data exists, so restarting the API on it would serve unreadable or misaligned data until a rebuild of many hours. Nothing changed; exit 0. It stays `degraded` until a person acts, so that nobody misses it | Decide: accept it (`wiki-mirror update --accept-format-change`, then `wiki-mirror build-now`). Leaving it keeps the old code serving but the status `degraded`; a later run that finds nothing to hold (say the commit was reverted on `main`) clears it. |
 | Health `degraded` with "the last code update was rolled back", health `update` says `rolled_back`, the update unit is `failed` | The new commit installed but the API did not become healthy within 60 s, or its install or restart failed. The previous commit is back and serving | `journalctl -u wiki-mirror-update -n 80` and `journalctl -u wiki-mirror -n 50` name why. The same commit is tried again the next night (and fails again); fix it on `main`, or `systemctl disable --now wiki-mirror-update.timer` until you have. |
 | Health `degraded` with "the last code update failed"; health `update` says `failed` ("stopped unexpectedly (exit N)", "the checkout has local changes", "could not fetch from origin", "cannot fast-forward") | The update stopped before or without a clean rollback: a dirty or diverged checkout, no route to GitHub, or an unexpected shell error. Only a message saying the rollback was incomplete means the box may be in neither version | The journal line starting `update:` names it. `git -C /opt/wiki-mirror status` for a local change (commit, stash or discard it: someone edited production). If the rollback was incomplete: compare `git -C /opt/wiki-mirror log --oneline -1` with `/opt/wiki-mirror/.venv/.installed-commit`, then `wiki-mirror update` or `git reset --hard <good commit>` and the pip lines in `update.sh`. |
-| `wiki-mirror: command not found` after `pct enter <ctid>` | `pct enter` gives a shell whose PATH lacks `/usr/local/bin` | `exec bash -l`, or use `/usr/local/bin/wiki-mirror`. |
+| `wiki-mirror: command not found` after `pct enter <ctid>` | Only a box installed before 2026-11-29 and not yet updated: it lacks the `/usr/sbin/wiki-mirror` link, and `pct enter` has no `/usr/local/bin` on its PATH | Run `/usr/local/bin/wiki-mirror update`, or wait for the nightly update; both add the link. |
 | Locked out of SSH | A firewall mistake, often a `LAN_CIDR` that does not contain the machine you connect from | On the Proxmox host: `pct enter <ctid>`, then `nft flush ruleset`; fix `site.env` or the file and run `install.sh`. |
 | Whole container lost | | Recreate the container and the bind mount, rewrite `/etc/wiki-mirror/site.env` (worth keeping a copy off the box), redo the Enterprise sign-in (and the deploy key, for a private fork), run `install.sh`, then give clients their keys (a *new* primary key is generated, and the client keys must be re-issued with `wiki-mirror key add`), then `wiki-mirror build-now`. Nothing on the box is irreplaceable: the snapshot is re-downloadable and everything else rebuilds from it. |
 
@@ -1351,7 +1351,7 @@ dedicated, deleting the container or VM is simpler and removes the firewall too.
 4. **Remove the program, its data and its configuration:**
 
    ```bash
-   # rm /usr/local/bin/wiki-mirror
+   # rm /usr/local/bin/wiki-mirror /usr/sbin/wiki-mirror
    # rm -rf /opt/wiki-mirror /var/lib/wiki-mirror /etc/wiki-mirror
    ```
 

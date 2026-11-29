@@ -98,6 +98,8 @@ API_PORT=8300
 # directory; on the box they are always these defaults.
 UNIT_DIR="${UNIT_DIR:-/etc/systemd/system}"
 BIN_LINK="${BIN_LINK:-/usr/local/bin/wiki-mirror}"
+# The second link: /usr/sbin is on the PATH of `pct enter`, which lacks /usr/local/bin.
+SBIN_LINK="${SBIN_LINK:-/usr/sbin/wiki-mirror}"
 NFT_INSTALLED="${NFT_INSTALLED:-/etc/nftables.d/wiki-mirror.nft}"
 # The identity the build runs as and the group it shares with the API (install.sh): the lock
 # file belongs to them, and update.json is root's, readable by the group.
@@ -440,8 +442,17 @@ for timer in $new_timers; do
 done
 
 firewall_note
-# The symlink is re-asserted, in case /usr/local/bin was wiped.
+# Both symlinks are re-asserted, in case /usr/local/bin was wiped; this is also how a box
+# installed before the /usr/sbin link existed gets it, at its next update.
 ln -sfn "$SRC_DIR/wiki-mirror" "$BIN_LINK"
+# The /usr/sbin link is best-effort, never fatal. The first update after the unit gained
+# /usr/sbin in ReadWritePaths still runs under the OLD sandbox (the unit files are installed and
+# daemon-reloaded above, but systemd applies a changed sandbox only from the next start), where
+# /usr/sbin is read-only. A fatal link would roll back that update and with it the unit change
+# that allows the link: a loop. The following run has the new sandbox and links it.
+if ! ln -sfn "$SRC_DIR/wiki-mirror" "$SBIN_LINK"; then
+    log "warning: could not link $SBIN_LINK; the update unit's sandbox predates it, the next update links it"
+fi
 
 log "restarting the API"
 systemctl restart wiki-mirror.service || { rollback; die "restart failed"; }
