@@ -112,6 +112,11 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Changed
 
+- Documentation brought up to date after the first semantic catch-up (October to November, 2026-11-29): the README
+  says plainly what the project is for and where it stands, and the other docs drop statements the catch-up, the
+  November snapshot and the measured figures had made stale. OPERATIONS adds Qdrant's storage on its own 16K ZFS
+  dataset (3 to 3.5 times fewer disk reads, measured) and the memory squeeze after a catch-up (every search timed out
+  under the 24G cap until Qdrant's optimizer finished, so raise the cap for a while).
 - `ArticleStore.iter_signatures`, the scan behind the catch-up's plan, now reads a read-only store on several threads
   (own immutable connections, disjoint page-id segments, yielded in page-id order with a bounded read-ahead), because
   the one-thread scan was bound by the latency of one page read at a time (28 minutes for 7.3 million articles). The

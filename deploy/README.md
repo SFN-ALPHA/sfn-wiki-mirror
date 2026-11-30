@@ -8,7 +8,7 @@ from.
 
 **How it fits:** the mirror host is the only machine that downloads from Wikimedia; clients on the
 LAN reach its API and MCP server on :8300 with a bearer key. The reference deployment is an LXC
-(hostname `wikipedia-mirror`, Debian 12, 6 vCPU, 32 GB RAM) on a Proxmox host. The addresses in the
+(hostname `wikipedia-mirror`, Debian 12, 24 vCPU, 32 GB RAM; 6 cores are enough) on a Proxmox host. The addresses in the
 examples below (LAN `192.168.1.0/24`, router and resolver `192.168.1.1`, this box `192.168.1.50`) are
 examples; substitute your own. The values that the firewall needs are set in one place, the site file
 below. The installer owns the box's firewall (default-drop), so give it a dedicated container or VM, not a shared
@@ -68,13 +68,14 @@ download, about 14 hours for the first build. You also need a free Wikimedia Ent
 | `constraints.txt` | Every Python dependency of the install at an exact version, installed from wheels only (`-c`, `--only-binary=:all:`). Refresh procedure in its header. |
 | `update.sh` | Root-run fast-forward update, reinstall, API restart, rollback on an unhealthy start. Runs by hand (`wiki-mirror update`) or nightly with `--unattended`. Holds the build lock while it swaps the package, defers while a build runs, holds a commit that changes the stored data's format (`FORMAT`), and records every run in `state/update.json`. |
 | `FORMAT` | One line, `store=<schema> chunker=<fingerprint> index=<format>`, that `update.sh` compares between the running commit and the target. A test keeps it equal to the code's constants; change the code, change this file. |
-| `wiki-mirror` | Operator command: `status`, `build-now`, `embed-now` (starts or resumes the embedding run), `logs`, `update [--accept-format-change]`, `search`, `key add\|list\|revoke`. Symlinked to `/usr/local/bin/wiki-mirror` and `/usr/sbin/wiki-mirror`. |
+| `wiki-mirror` | Operator command: `status`, `build-now`, `embed-now [--dry-run\|--full]` (catches the semantic index up to the served snapshot in place; `--dry-run` plans and prints counts, writing nothing; `--full` forces a new full collection), `logs`, `update [--accept-format-change]`, `search`, `key add\|list\|revoke`. Symlinked to `/usr/local/bin/wiki-mirror` and `/usr/sbin/wiki-mirror`. |
 | `mirror.yaml` | Settings template (every key commented at its default). Installed once, never overwritten. |
 | `qdrant.yaml` | Qdrant settings, each non-default justified. Installed once, never overwritten. |
 | `systemd/wiki-mirror-qdrant.service` | Qdrant, user `qdrant`, loopback only. |
 | `systemd/wiki-mirror.service` | The API, user `wikimirror`, read-only data, no egress but the optional embedding server. Python in isolated mode (`-I`), run from `/`. |
 | `systemd/wiki-mirror-build.service` | One build, user `wikimirror-sync`, low priority, 5 GB cap, no start timeout. A failure is retried hourly, five times in a day, then it stays failed. |
-| `systemd/wiki-mirror-embed.service` | The semantic index's embedding run (W2), user `wikimirror-sync`, low priority, 2 GB cap, no start timeout, no timer: started by `wiki-mirror embed-now`. Reads `EMBEDDING_API_KEY` from `/etc/wiki-mirror/embedding.env` if present. A failure is retried every 15 minutes, five times in a day, then it stays failed; each start resumes from the checkpoint, after verifying it against Qdrant. A reboot does not restart it: run `wiki-mirror embed-now`. Installed, not enabled. |
+| `systemd/wiki-mirror-maintain.service`, `systemd/wiki-mirror-maintain.timer` | The maintenance job, every 15 minutes, user `wikimirror-sync`, 256 MB cap: resumes paused Qdrant collections, keeps the semantic collection's settings equal to the code's, marks a killed build `failed`, writes `state/maintenance.json`. Enabled by the installer. |
+| `systemd/wiki-mirror-embed.service` | The semantic index's embedding run and catch-up (W2, D14); a refused catch-up exits 2 and is not retried, user `wikimirror-sync`, low priority, 2 GB cap, no start timeout, no timer: started by `wiki-mirror embed-now`. Reads `EMBEDDING_API_KEY` from `/etc/wiki-mirror/embedding.env` if present. A failure is retried every 15 minutes, five times in a day, then it stays failed; each start resumes from the checkpoint, after verifying it against Qdrant. A reboot does not restart it: run `wiki-mirror embed-now`. Installed, not enabled. |
 | `systemd/wiki-mirror-build.timer` | The 2nd of each month, 05:00 UTC (Enterprise publishes on the 1st). |
 | `systemd/wiki-mirror-update.service` | One unattended update (`update.sh --unattended`), as root (the checkout is root-owned), with the filesystem read-only except where the updater writes. No retry: a failure has rolled itself back. |
 | `systemd/wiki-mirror-update.timer` | Every night at 02:20 local time (the container's time zone decides when: set it with `timedatectl set-timezone`), up to 5 minutes late, `Persistent=true`. Installed but **not enabled** unless you pass `--auto-update` to the installer or run `systemctl enable --now wiki-mirror-update.timer`. |
@@ -85,7 +86,7 @@ download, about 14 hours for the first build. You also need a free Wikimedia Ent
 | User | Runs | Network |
 |---|---|---|
 | `wikimirror` | the API | :8300 in from the LAN; out, only the optional embedding server (`site.env`), to embed a semantic question, and nothing else |
-| `wikimirror-sync` | download, parse, index | tcp 443 to the internet (private and shared ranges excluded), the optional embedding server (`site.env`); holds `enterprise.env` |
+| `wikimirror-sync` | download, parse, index, embed, maintain | tcp 443 to the internet (private and shared ranges excluded), the optional embedding server (`site.env`); holds `enterprise.env` |
 | `qdrant` | Qdrant | none out; loopback only |
 | `root` | install, update | tcp 80/443 anywhere, git-over-SSH to GitHub, DHCP renewals to the LAN |
 | `_apt` | apt's download worker (it drops privileges to this user) | tcp 80/443 anywhere, ipv4 |
@@ -101,7 +102,7 @@ cannot learn one), written only by `wiki-mirror key`.
 
 * Qdrant and the article store are on **local SSD**; only downloaded snapshots live on the NAS.
 * `vm.max_map_count` (a kernel setting, only changeable on the Proxmox host) may need raising
-  before the planned semantic index (W2, see docs/ROADMAP.md): `sysctl -w vm.max_map_count=1048576` on the host.
+  before the semantic index (W2, see docs/ROADMAP.md) is loaded: `sysctl -w vm.max_map_count=1048576` on the host.
 * The keyword index is the Qdrant collection `wikipedia_lexical_<born>` (named for the snapshot it
   was first built from) behind the alias `wikipedia_lexical`. Which snapshot it currently reflects
   is `applied_snapshot` in `state/index_lexical_<born>.json`, which the API reads to pick the

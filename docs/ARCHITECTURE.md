@@ -152,7 +152,8 @@ Paths are inside the container. The defaults are in `config.py` and can be chang
 | `/mnt/wikipedia/snapshots/<identifier>_<yyyymmdd>/` | Downloaded Enterprise chunks (`.tar.gz`, about 151 GB), `.etag` sidecars, `snapshot.json`. Two kept (`retain_snapshots`). | Bulk storage mounted at `/mnt/wikipedia` (NFS from a NAS, bind-mounted by the Proxmox host, or a bind-mounted local directory) | No: re-downloadable |
 | `/var/lib/wiki-mirror/articles/<identifier>_<yyyymmdd>.db` | The article store, 25 GB for the 2026-10-01 snapshot | Local (NVMe) | No: rebuildable from the snapshot |
 | `/var/lib/wiki-mirror/qdrant/` | Qdrant storage (37 GB for the keyword index) | Local | No: rebuildable |
-| `/var/lib/wiki-mirror/state/` | `build.json`, `build.lock`, `index_lexical_<born>.json` (index state and checkpoint), `index_semantic_<born>.json` (the embedding run's state and checkpoint), `enterprise_budget.json`, `update.json`, `maintenance.json` (the maintenance job's last record) | Local | Should be: losing an index state file takes search down until it is restored (DESIGN.md §12.8) |
+| `/var/lib/wiki-mirror/state/` | `build.json`, `build.lock`, `index_lexical_<born>.json` (index state and checkpoint), `index_semantic_<born>.json` (the embedding run's state and checkpoint), `catchup_<born>_<A>_<T>.list` (a catch-up's
+change list), `enterprise_budget.json`, `update.json`, `maintenance.json` (the maintenance job's last record) | Local | Should be: losing an index state file takes search down until it is restored (DESIGN.md §12.8) |
 | `/var/lib/wiki-mirror/tmp/` | The parse spool | Local | No |
 | `/etc/wiki-mirror/` | `mirror.yaml`, `mirror.env` (the primary key), `enterprise.env` (Enterprise sign-in), `clients.json` (key hashes), `qdrant.yaml` | Local | Config only; never in git |
 | `/opt/wiki-mirror/` | The git checkout and its venv, root-owned | Local | No |
@@ -178,7 +179,8 @@ rather than one with both vectors are in [DESIGN.md §12.2](DESIGN.md#122-the-fo
 
 * **Point id** = `page_id * 10000 + chunk`, the same in both collections (`records.passage_point_id`). Re-running
   over an article overwrites its own points, which is what makes resume and in-place updates safe.
-* **Payload** has no text: `page_id`, `revision_id`, `chunk`, `section`, `disambiguation`, `text_hash`. The store
+* **Payload** has no text: `page_id`, `revision_id`, `chunk`, `section`, `disambiguation`, `text_hash` (semantic points also
+  carry `embed_hash`, [D14](DECISIONS.md#d14)). The store
   serves the text, which keeps the index tens of GB smaller. A snippet is made by re-cutting the stored article
   with the same chunker and taking chunk `n`, so the index and the store must describe the same text.
 * **Vectors.** The keyword collection has one sparse vector, `lexical`, 2^24 hashed dimensions, with Qdrant's IDF
@@ -186,18 +188,20 @@ rather than one with both vectors are in [DESIGN.md §12.2](DESIGN.md#122-the-fo
   a binary-quantized copy and rescoring ([D1](DECISIONS.md#d1), [D5](DECISIONS.md#d5)); the copy and the HNSW graph
   are on disk too, not pinned in RAM ([D8](DECISIONS.md#d8)). Its `born` is the tag of
   the store it was embedded from, and its on-disk integer payload index on `page_id` serves both the resume check and
-  W3's per-article selection.
+  the catch-up's per-page reads ([D14](DECISIONS.md#d14)).
 * **Segments are capped** at 400,000 KB with one optimization at a time, so a merge fits in memory and a rewrite
   never needs a third of the disk free. Both came from OOM kills during the first build (DESIGN.md §12.8). (The
   semantic collection has its own: 10 GB segments, `SEMANTIC_MAX_SEGMENT_KB`, and two optimizations at a time,
   [D9](DECISIONS.md#d9) and DESIGN.md §12.5.)
 * **The index state file** `state/index_lexical_<born>.json` records the build checkpoint, the chunker
   fingerprint (`v1:512/50`) and `applied_snapshot`: the snapshot whose store the passages were cut from. Serving
-  pairs the collection with that snapshot's store. Today `applied_snapshot` equals `<born>`; the planned monthly
-  in-place update (W3, [ROADMAP.md](ROADMAP.md)) will move it without moving the alias.
+  pairs the collection with that snapshot's store. For the keyword index `applied_snapshot` equals `<born>` today; the planned monthly
+  in-place update (W3, [ROADMAP.md](ROADMAP.md)) will move it without moving the alias. The semantic catch-up
+  ([D14](DECISIONS.md#d14)) already does so for the semantic collection.
 * **The semantic state file** `state/index_semantic_<born>.json` records the embedding run's checkpoint
   (`last_page_id`, with the article and passage counts), what the vectors are made of (chunker fingerprint, model,
-  dimensions, text form), whether the run is `complete`, and `applied_snapshot` once it is. A resume refuses to go on
+  dimensions, text form), whether the run is `complete`, and `applied_snapshot` once it is; during a catch-up it also records the target, the
+  phase and the expected point count. A resume refuses to go on
   if the settings differ, and checks the passage count against Qdrant.
 
 ### Serving follows the data
@@ -258,8 +262,9 @@ wire contract is in [API.md](API.md) and [MCP.md](MCP.md).
   using a name or address not on it.
 * **Health** is computed from the build state, the alias and the open store. `degraded` means a failed last build,
   a snapshot older than 40 days, a differently-chunked index, no usable index state, an unopenable store,
-  Qdrant not answering, or one of the three causes the maintenance record adds (a record more than 60 minutes old, a
-  Qdrant restart after a failure within 24 hours, Qdrant above 90% of its memory cap), or one of the five causes
+  Qdrant not answering, or one of the six causes the maintenance record adds (a record more than 60 minutes old, a
+  Qdrant restart after a failure within 24 hours, Qdrant above 90% of its memory cap, a collection held by the
+  crash-loop guard, Qdrant's unit unreadable or not installed), or one of the five causes
   the update record and the build state add ([D12](DECISIONS.md#d12): the last code update `held`, `failed` or
   `rolled_back`, updates deferred for more than 4 days, a running build that has not stamped its state for 12
   hours). `reasons` lists them, and `status` is the one field a monitor needs ([OPERATIONS.md](OPERATIONS.md#alerts)).

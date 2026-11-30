@@ -70,7 +70,8 @@ ranking alone and still says `hybrid`.
 `503 semantic_unavailable` with a plain reason in `detail`, when any of these holds: there is no semantic index; its
 embedding run is not complete; it was cut by another chunker than the running code's; it is of another snapshot than
 the articles being served (the month after a build, until the semantic catch-up, [ROADMAP.md](ROADMAP.md): its
-snippets would be cut from the wrong text); `embedding_url` is not set; the API's `EMBEDDING_API_KEY` is not printable
+snippets would be cut from the wrong text); a semantic catch-up is in progress (it holds out of service even if the
+keyword index is rolled back); `embedding_url` is not set; the API's `EMBEDDING_API_KEY` is not printable
 ASCII; or the embedding server did not answer the question (not reachable, no connection within 3 seconds, no answer
 within 15 seconds, refused the API's key, answered another status, or answered something that is not one valid vector).
 At most four questions are embedded at once, so a fifth is refused at once ("busy with other searches; try again"), and
@@ -436,9 +437,9 @@ What limits concurrency, from the code and configuration:
 - **One API process.** `uvicorn.run` starts a single worker process. The REST routes are plain (synchronous)
   functions, which FastAPI runs in its thread pool (AnyIO's default of 40 threads), so up to that many requests
   proceed at once. There is no tuning knob for this in the service's settings.
-- **Qdrant.** Every search is one loopback query to Qdrant, configured with `max_search_threads: 2` on a 6-vCPU box
-  that also runs the API. A first-touch search is disk-bound until the relevant segments are in the page cache; a
-  cached one is CPU-bound. Qdrant's memory cap is set in its unit (24G; [D8](DECISIONS.md#d8)). A `semantic` search also embeds the question (one request to the embedding server, about 25 to 70 ms warm, about 1.5 s when the model has to load first, measured on the reference box) and queries the semantic collection, which measured directly takes about 45 ms cached and about half a second the first time; `hybrid` does both, one after the other. Answers through the API have not been timed yet.
+- **Qdrant.** Every search is one loopback query to Qdrant, configured with `max_search_threads: 2` on a box
+  that also runs the API (6 cores are enough; the reference box has 24 vCPU). A first-touch search is disk-bound until the relevant segments are in the page cache; a
+  cached one is CPU-bound. Qdrant's memory cap is set in its unit (24G; [D8](DECISIONS.md#d8)). A `semantic` search also embeds the question (one request to the embedding server, about 25 to 70 ms warm, about 1.5 s when the model has to load first, measured on the reference box) and queries the semantic collection, which measured directly takes about 45 ms cached and about half a second the first time; `hybrid` does both, one after the other. Answers through the API are not yet recorded.
 - **Article reads** touch SQLite only (read-only) and are cheap.
 - **A build competes for the same box.** The build runs at low priority (`Nice=10`, idle I/O) so it does not
   make search slow in practice, but do not run heavy searches during a semantic bulk build.

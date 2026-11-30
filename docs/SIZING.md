@@ -13,8 +13,8 @@ figure there disagrees with another, the measured one is used.
 | The same, uncompressed (HTML plus wikitext) | roughly 700 GB of HTML, about 900 GB with wikitext | estimate (see below) |
 | Article store (SQLite, zstd text) | 25 GB (file 26.7 GB) | measured 2026-10-18 |
 | Keyword index (Qdrant sparse vectors) | 37 GB on disk; 4.3 GB RAM at rest | measured 2026-10-18 |
-| Semantic index, live cut (41.5M passages) | about 95 GB on disk, about 10 GB RAM | estimate |
-| **Total local disk after the semantic build** | **about 160 GB** | estimate |
+| Semantic index, live cut (41.5M passages) | about 100 GB on disk (measured), 7.4-7.5 GB pinned RAM | measured 2026-10-23 |
+| **Total local disk after the semantic build** | **about 165 GB** | estimate |
 | Snapshot storage (current and previous) | about 300 GB | measured per snapshot |
 | Embedding the whole corpus once | about 4.7 exaFLOPs, about 45 h on the maintainer's 4-GPU server | estimate and measured |
 
@@ -72,7 +72,7 @@ its inputs (2 x 10,000,000 KiB x 1.27 = 24.2 GB). The maintenance job waits for 
 merges. The graph of a merged segment is built on the heap, about 251 bytes a point, so about 1.26 GB per merge
 (2.5 GB for two),
 on top of the 7.5 GB at rest. The total on disk after the merge is expected to stay about 100 GB (the same data); the
-final figure is taken when the merge has finished.
+merge has finished (10 segments); the final on-disk figure is not yet recorded.
 
 **Totals (estimates).**
 
@@ -81,7 +81,10 @@ final figure is taken when the merge has finished.
   Qdrant's optimizer needs free space for segment rewrites (about 25 GB beyond the floor while the 10 GB segments
   merge, above). The build refuses to start below 20 GB free. **Plan on
   250 GB of local disk, plus about 300 GB of bulk storage for the snapshots.** This is the one disk figure the other
-  docs quote.
+  docs quote. Up to three article stores (about 25 GB each) can be on disk while the semantic index lags a month
+  ([D13](DECISIONS.md#d13)), and a catch-up checks for about 25 GB of Qdrant vacuum room before it writes.
+  On ZFS, give the article stores a dataset of their own with `recordsize=16K` and `primarycache=all`
+  ([OPERATIONS.md](OPERATIONS.md#memory-and-disk-guidance)).
 - RAM for Qdrant, pinned: **7.4-7.5 GB** at rest, measured after the on-disk rebuild finished on 2026-10-23 (7.52 GB
   of anonymous memory in the cgroup; the estimate had been 7.0 GB), and 0.14 GB for the API. The goal, a mirror whose
   pinned memory stays under 10 GB, is met. Before the change the pinned memory was 19.2 GB with the rebuild 62% done,
@@ -93,8 +96,8 @@ final figure is taken when the merge has finished.
   10.4 GB) and the binary copy (about 5.3 GB) that a search walks. On a 32 GB host 24G is what the other units' caps
   leave (API 1.5G, build 5G, maintenance job 256M, about 1.25 GB for the system; the 2G embedding run never runs beside
   a build). A host with less RAM lowers the cap by the difference and pays in cache. Qdrant's pinned memory during a
-  monthly build, when two keyword indexes exist side by side, is an estimate of 12 GB and **still to be measured**
-  ([D8](DECISIONS.md#d8) has the reasoning and the levers).
+  monthly build, when two keyword indexes exist side by side, measured 13.7 GB of anonymous memory on 2026-11-27 (the
+  estimate was 12 GB), with a cgroup peak of 16.8 GB including page cache ([D11](DECISIONS.md#d11)).
 
 **Packed alternatives** (estimates from the passage-length evaluation, not adopted; see [D5](DECISIONS.md#d5)):
 
@@ -160,9 +163,11 @@ at 16 requests in flight and larger batches add nothing ([DESIGN.md section 12.5
 
 - Upper bound, estimate: if 10-20% of the work were redone, that is one tenth to one fifth of the full figure,
   about 4.5-9 hours at 29 TFLOPS.
-- The design expects less. A passage whose text hash is unchanged keeps its stored vector, and many revisions
-  change no plain text. The design's estimate is 0.3-1M new passages a month, 0.7-2.4% of the corpus: about 0.3-1.1
-  hours at 29 TFLOPS. Churn is not measured until two snapshots exist.
+- The design expected less. A passage whose text is unchanged keeps its stored vector, and many revisions change no
+  plain text. The design's estimate was 0.3-1M new passages a month (about 0.3-1.1 hours at 29 TFLOPS). Measured
+  October to November 2026 ([D14](DECISIONS.md#d14)): 12.25% of the articles changed their text, and of the changed
+  pages' new passages 76% keep their vector, 4% move and 20% need an embedding: about 1.6 million embeddings and about
+  2.6 hours a month, at the 175 passages a second of the first run, plus a plan of about 6 minutes.
 
 **Other models.** Time scales with a model's non-embedding parameter count (and with how many tokens its
 tokenizer makes from the same text). A model with half bge-m3's 305M non-embedding parameters would take about
@@ -191,4 +196,4 @@ These combine the figures above; they are estimates, not tested minimums.
 | Serve the keyword index | About 8 GB RAM for Qdrant and the API (the first deployment ran on 8 GB until the first build), about 70 GB of fast local disk for the store and index (250 GB once monthly builds need their headroom), 6 cores (the parse stage runs 5 workers by default) |
 | First keyword build | The above plus about 300 GB of bulk storage for snapshots, and free local disk for two stores; the first build's run, 2026-10-17 15:45Z to 2026-10-18 05:12Z, took about 13.5 hours on six cores (measured; download and parse timings were not recorded separately) |
 | Semantic build | About 165 GB of fast local disk, 32 GB RAM (7.4-7.5 GB of it pinned by Qdrant with the index on disk, measured, with the rest as page cache), and an embedding server with enough effective TFLOPS: about 45 hours at 29 |
-| Monthly refresh | About 45 minutes of download, 1-2 hours of parse and the embedding of changed passages (estimates for the update; the full build figures are measured) |
+| Monthly refresh | About 45 minutes of download, 1-2 hours of parse (estimates), and the semantic catch-up: a plan of about 6 minutes and about 2.6 hours of embedding (measured 2026-11-29, [D14](DECISIONS.md#d14)) |

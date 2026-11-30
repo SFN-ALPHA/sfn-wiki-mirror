@@ -59,8 +59,9 @@ section, against the cap):
 
 There is deliberately no `MemoryHigh` on Qdrant: it throttled the build into timeouts on 2026-10-17.
 
-Disk, as measured on 2026-10-18 after the move to NVMe: 45 GB used with compression (article store 25 GB,
-Qdrant 37 GB logical), 206 GB free. A monthly build needs the new store beside the old one for a few hours, about
+Disk, as measured on 2026-10-18 after the move to NVMe, before the semantic index (about 100 GB more) and with one
+article store: 45 GB used with compression (article store 25 GB, Qdrant 37 GB logical), 206 GB free. Up to three
+article stores can be on disk while the semantic index lags a month ([D13](DECISIONS.md#d13)). A monthly build needs the new store beside the old one for a few hours, about
 100 GB at peak. The build refuses to create a store or collection with fewer than `min_free_disk_gb` (20) GB
 free. The merge of the semantic index's segments into 10 GB ones ([D9](DECISIONS.md#d9)) needs a further 25 GB free
 for as long as it runs; the maintenance job waits for it ([below](#when-a-settings-change-waits)). The snapshot
@@ -70,8 +71,8 @@ storage holds two snapshots of about 151 GB each. Never put the store or Qdrant 
 store, the index and the headroom a monthly build needs, plus **about 300 GB** of bulk storage for the two retained
 snapshots. On a single disk that is about 550 GB.
 
-`vm.max_map_count` (a kernel setting, changeable only on the Proxmox host) may need raising before the planned
-semantic index (W2): `sysctl -w vm.max_map_count=1048576` on the host.
+`vm.max_map_count` (a kernel setting, changeable only on the Proxmox host) may need raising before the semantic
+index (W2) is loaded: `sysctl -w vm.max_map_count=1048576` on the host.
 
 **On ZFS, the container's dataset must cache reads** (`primarycache=all`). An LXC reads its files straight
 through the host's ZFS, so with `primarycache=none` (a common pool-wide setting for VM disks, which cache in the
@@ -82,14 +83,23 @@ Qdrant scroll of 50,000 points read 2.2 GB (keyword) and 5.7 GB (semantic) from 
 5.5 TB in 48 hours, more than every other guest together. After `zfs set primarycache=all` on the container's
 dataset alone (live, reversible with `zfs inherit primarycache <dataset>`): the Qdrant scrolls read 76 MB and
 379 MB (15 to 29 times less). Article reads in page-id order improved only 1.5 times, because each one still
-fetches one random 128 KB record. A dataset for the article stores with `recordsize=16K` and `primarycache=all`,
-bind-mounted at `/var/lib/wiki-mirror/articles` (so every unit's sandbox paths still hold), is the fix: the same
+fetches one random 128 KB record. **On ZFS, put the article stores on a dataset of their own** with `recordsize=16K` and `primarycache=all`,
+bind-mounted at `/var/lib/wiki-mirror/articles` (so every unit's sandbox paths still hold). It is the fix: the same
 20,000 rows on a copy there read 234-279 MB from disk in 1.7-1.9 s (4 times the logical size, against 19 times
 with the cache alone and 28 without), so a full signature pass of a store takes about 11 minutes instead of 45. A
 `recordsize` applies only to files written after it is set, so move a store by copying it there (a sequential
 copy of 27 GB took 2 minutes, rate-limited to 200 MB/s); each month's build then writes its new store there
 directly. On an unprivileged container the dataset's directory belongs to the host's mapped ids of
 `wikimirror-sync` and `wikimirror` (100000 plus the container's), mode 2750.
+
+**Put Qdrant's storage on a dataset of its own too**, with the same properties, bind-mounted at
+`/var/lib/wiki-mirror/qdrant`. Qdrant reads its memory-mapped files in 4 KB pages at random, the same mismatch. Measured
+on the reference box on 2026-11-29 during a catch-up, with the same job before and after: Qdrant read 12.4 GB a minute
+from the 128K dataset and 3.5-4.3 GB a minute from a 16K one, and its CPU fell from about 350% to about 160%. Move it
+with Qdrant stopped (search is down meanwhile): `rsync -aHAXS --numeric-ids` of the whole directory from the
+container's dataset (171 GB took 20 minutes), then compare the file count and the apparent size, then add the
+bind mount and reboot the container. The directory belongs to the host's mapped id of `qdrant` (100000 plus the
+container's), mode 0700. Qdrant comes up with every collection's cache cold, so the first searches are slow.
 
 ## Install
 
@@ -457,7 +467,7 @@ for the 1st.
 
 The keyword index answers search alone until the semantic index exists. `wiki-mirror embed-now` embeds every passage
 through an Ollama-compatible embedding server into a second Qdrant collection, `wikipedia_semantic_<born>`. It takes
-about two days for the 41.6M passages. The API reads the new collection only once the run is complete and a search
+about two days for the 41.6M passages (about three with Qdrant's search-graph build). The API reads the new collection only once the run is complete and a search
 asks for `semantic` or `hybrid` ([Turning on semantic and hybrid search](#turning-on-semantic-and-hybrid-search)),
 so the API and the keyword index are untouched while it runs. It needs a finished keyword build first (it embeds the store
 that build serves), and the run stops with "there is no lexical collection to embed from" if there is none.
@@ -619,7 +629,7 @@ A resume checks two things before it embeds anything:
    finished run (`complete` in the state) is left alone and rescans nothing.
 
 The state file and the collection must come as a pair. A collection with no usable state is refused and never
-deleted for you: two days of vectors are not discarded on a guess. A state file whose collection is gone starts the
+deleted for you: days of vectors are not discarded on a guess. A state file whose collection is gone starts the
 run over, with a warning. The closing step, HNSW on and the alias, is idempotent, so a run that died in it repeats it.
 
 What happens when something goes wrong:
@@ -644,14 +654,14 @@ After each monthly keyword build the semantic index is still of the month before
 `503` until it is brought forward. `wiki-mirror embed-now` does that by itself: `embed` sees a complete semantic
 collection older than the keyword index and **catches it up in place**, embedding only text that is new
 ([D14](DECISIONS.md#d14); [ROADMAP.md](ROADMAP.md#the-semantic-catch-up)). A full run, a new collection of every
-passage (about three days), is only the first run, the resume of an unfinished one, or `wiki-mirror embed-now --full`,
+passage (about two days of embedding, about three with Qdrant's search-graph build), is only the first run, the resume of an unfinished one, or `wiki-mirror embed-now --full`,
 which you ask for on purpose.
 
 **When.** After the monthly build has finished and swapped in (`wiki-mirror status` shows the new snapshot served
 and the build idle), and not around the 02:20 nightly update: the run holds the build lock for hours, so the update
-defers and the next month's build would wait. The first run is after the 2026-12-01 build and goes from
-2026-10-01 to 2026-12-01 in one run; the store of 2026-10-01 must still be on the box
-([D13](DECISIONS.md#d13)).
+defers and the next month's build would wait. The first catch-up, October to November, ran on 2026-11-29; the next
+follows the build of the 2026-12-01 snapshot (the timer fires 2026-12-02 05:00 UTC). The store of the snapshot the
+semantic index reflects must still be on the box ([D13](DECISIONS.md#d13)).
 
 **1. A dry run first.**
 
@@ -660,18 +670,21 @@ defers and the next month's build would wait. The first run is after the 2026-12
 ```
 
 It runs in the foreground as `wikimirror-sync`, plans the catch-up and prints one line, writing nothing and
-embedding nothing (it needs no embedding key and does not read `embedding.env`). Expect about 30 minutes: it reads
-the signatures of both stores, then counts the collection's points exactly. It refuses to run while the embed or the
+embedding nothing (it needs no embedding key and does not read `embedding.env`). Expect about 6 minutes on the
+reference box (6 min 15 s measured on 2026-11-29; it was about 30 minutes before the signature scan read on four
+threads per store, and a box whose article stores are not on a 16K ZFS dataset will be slower): it reads the
+signatures of both stores, then counts the collection's points exactly. It refuses to run while the embed or the
 build unit is active, and takes the build lock while it plans. The line looks like
 
 ```
-catch-up 20261001 -> 20261201, dry run, nothing written: pages listed added=<n> removed=<n> changed=<n> renamed=<n> disambiguation=<n> recheck=0; <N> points held now
+catch-up 20261001 -> 20261101, dry run, nothing written: pages listed added=<n> removed=<n> changed=<n> renamed=<n> disambiguation=<n> recheck=0; <N> points held now
 ```
 
 All numbers are counts. **Read them like this:** `added`, `removed`, `changed` (text) and `renamed` (title) are the
 pages that need real work, and together they must stay under 40% of the articles of the old snapshot
 (`wiki-mirror status` shows the count; the 40% is the safety valve). One month measured 12.25% changed plus about 0.4%
-added, removed or renamed, and October to December should be 20% to 25%; a plan near 100% means the parser or the
+added, removed or renamed (October to November: 888,717 changed, 19,602 added, 8,358 removed, 1,863 renamed and 24
+disambiguation-only), and a two-month gap should be 20% to 25%; a plan near 100% means the parser or the
 store changed, not Wikipedia, and it will refuse. `disambiguation` (a flag flip, a payload write) and `recheck`
 (always 0 on a first plan) do not count against it. `<N> points held now` is the exact point count, which was
 checked against the state's: the 41.7 million of the reference box. If the plan would refuse, the dry run prints the
@@ -688,9 +701,9 @@ Four phases, all in the log, counts and page ids only (never a title or text):
 
 | Phase | What you see | How long (estimates from the 2026-11-29 measurements) |
 |---|---|---|
-| Plan | `catch-up plan: <n> pages compared`, then `catch-up <name>: <A> -> <T> lists <n> added, ...`. Nothing is written until the valve and the disk floor pass. | About 30 minutes. |
-| Apply | A line a minute: `applied <n> of <total> listed pages (<%>); <n> embedded, <n> moved, <n> kept, <n> deleted; <rate> passages/s; about <time> left`. | About 2.6 hours of embedding for one month (1.6 million embeddings at 175 a second), 4 to 5 hours for October to December. The count of `embedded` should be about a fifth of the passages of the changed pages. |
-| Verify | `verifying <n> listed pages`: every listed page's points are read back, then the exact point count. | Minutes to tens of minutes. |
+| Plan | `catch-up plan: <n> pages compared`, then `catch-up <name>: <A> -> <T> lists <n> added, ...`. Nothing is written until the valve and the disk floor pass. | About 6 minutes (6 min 15 s measured). |
+| Apply | A line a minute: `applied <n> of <total> listed pages (<%>); <n> embedded, <n> moved, <n> kept, <n> deleted; <rate> passages/s; about <time> left`. | Measured for October to November (2026-11-29): about 3.5 hours, at 420-650 passages/s; 1,719,115 embedded, 294,610 moved, 6,005,866 kept, 81,570 deleted. The pace is set by the catch-up working one window at a time, not by the embedding server: a faster disk, a bigger `embedding_batch` or another embedding node did not move it, and the container's cores sat about 75% idle. Expect longer for a two-month gap. |
+| Verify | `verifying <n> listed pages`: every listed page's points are read back, then the exact point count. | About 5 minutes for 918,564 listed pages, then a 60 s settle (2026-11-29). |
 | Settle | `verified; waiting 60 s for what was written to reach the disk`, a second count, then `catch-up <name> complete: now reflects snapshot <T> with <N> points (...)`. | 60 seconds. |
 
 **Success** is that last line, `wiki-mirror status` showing the semantic index `ready` and `search modes: lexical,
@@ -719,19 +732,31 @@ show the reason, and it changes nothing (a dry run prints it on your terminal). 
 | `<n> of the <m> articles of snapshot <A> were changed in text, renamed, added or removed by snapshot <T>, more than the 40% ...` | The safety valve. More than 40% of the articles changed: look for a parser or store change since the old snapshot before anything else. If the change is real and you want it, `wiki-mirror embed-now --full` builds a new collection on purpose (three days). There is no override flag. |
 | `<n> of the <m> passages written so far by the catch-up of <name> needed an embedding (<p>%), more than the 60% that edits explain` | The embed trip: once 180,000 passages have been written, more than 60% of them needed an embedding (a month measures 20%), so the text is being cut or parsed differently than the old collection's was, though few hashes changed. The collection stays at the old snapshot and a rerun refuses at once. Find the cause, or `--full`. |
 | `<name> holds <n> points but its state says <m>` | The base count does not match: the collection was changed or damaged after its run completed. A catch-up on top would carry the damage. `embed-now --full`. |
-| `the article store of snapshot <A>, which the semantic collection reflects, cannot be opened` | The store of the applied snapshot was deleted or is incomplete. It is required to tell what changed. Restore it (the hard link `articles/enwiki_namespace_0_20261001.keep` is the backup the operator made for this) or `embed-now --full`. |
+| `the article store of snapshot <A>, which the semantic collection reflects, cannot be opened` | The store of the applied snapshot was deleted or is incomplete. It is required to tell what changed. Restore it (from a backup, if you made one: the reference box keeps a hard link of the October store for this) or `embed-now --full`. |
 | `<name> reflects snapshot <A>, later than the <T> the keyword index serves` | The keyword index was rolled back past the semantic one. Wait for it to be rebuilt, or `embed-now --full` to build from the older one. |
 | a message about the model, dimensions, chunker or text form differing | The configuration differs from the collection's. Put the settings back, or `embed-now --full` to build with the new ones (a new collection, three days, and about 85 GB more disk). |
 | `<name> has no readable, complete state` / `no semantic collection to bring forward` | The state file is missing, unreadable or not complete (a full run that never finished). A plain `embed-now` resumes an unfinished full run; otherwise `--full`. |
 | `<n> listed pages of <name> still do not match snapshot <T> after a repair (page ids ...)`, or `<name> holds <n> points after the whole change list was applied twice, where <m> are expected` | Verify failed twice: the collection did not take its writes even after a second try. The collection stays at the old snapshot. Look at `wiki-mirror logs qdrant` and the disk first; then run `embed-now` once more (it verifies from the start), or `--full`. |
 | `--dry-run plans a catch-up, and a full embedding run is what would start here` | There is no semantic collection to bring forward, or an unfinished full run to resume; a dry run of that would be a run. Drop `--dry-run`. |
 
-`embed-now --full` is the way out of every refusal, and it costs about three days; run it only when the reason says
+`embed-now --full` is the way out of every refusal, and it costs about three days (two of embedding, then the graph build); run it only when the reason says
 the collection cannot be trusted, never to get past the valve of a change you have not looked at.
 
-**After the first catch-up**, remove the backup hard link of the old store, `articles/enwiki_namespace_0_20261001.keep`
-under the data directory: it keeps the disk of the 2026-10-01 store allocated after the next build's prune deletes
-the store itself.
+**After a catch-up**, remove any backup hard link you made of the old store (on the reference box,
+`articles/enwiki_namespace_0_20261001.keep` under the data directory): it keeps that store's disk allocated after the
+next build's prune deletes the store itself.
+
+**After a catch-up, Qdrant needs more cache than usual until its optimizer finishes.** The rewritten points sit in new
+segments that Qdrant then indexes and merges, and meanwhile its anonymous memory stays high: about 16 GB after the
+first catch-up, against 7.5 GB at rest. Under the 24G cap that left about 7 GB of cache for every collection, Qdrant
+hit its cap hundreds of times a second, and every search, keyword included, timed out at the API's 5 s with
+`503 index_unavailable` (2026-11-29). Raising the cap at runtime fixed it at once (keyword 35-53 ms):
+`systemctl set-property --runtime wiki-mirror-qdrant.service MemoryMax=28G`. That borrows the build's 5G, so put
+it back to 24G before the next monthly build (the reference box scheduled it with `systemd-run --on-calendar=... systemctl
+set-property --runtime wiki-mirror-qdrant.service MemoryMax=24G`; a reboot also restores it). Until the semantic
+collection is `green` again, semantic and hybrid searches can take seconds, because segments not yet indexed are
+searched by a full scan. Check with `grep '^anon ' /sys/fs/cgroup/system.slice/wiki-mirror-qdrant.service/memory.stat`
+and `max` in `memory.events` next to it.
 
 **Disk.** The catch-up checks the free-disk floor plus 25 GB of room before it writes anything (the optimizer vacuums
 the segments it rewrote, about 22% of the points a month, two at a time). The collection grows temporarily and
@@ -748,8 +773,8 @@ settles as the vacuum finishes; watch `wiki-mirror status`.
 * **Semantic search latency depends on the page cache.** Measured after the rebuild (over loopback, `limit` 10): about
   45 ms once cached, about half a second the first time a query touches the files, and seconds to tens of seconds
   right after a restart or with a cold cache. A first-time query reads about 290 MB from disk. The first lever, fewer
-  and larger segments, was decided on 2026-10-23 ([D9](DECISIONS.md#d9)) and its effect is to be measured when the
-  merge has finished; the others, none done yet, are listed in [D8](DECISIONS.md#d8).
+  and larger segments, was decided on 2026-10-23 ([D9](DECISIONS.md#d9)) and its effect is not yet recorded (the
+  merge has finished, the collection has 10 segments); the others, none done yet, are listed in [D8](DECISIONS.md#d8).
 
 ## Turning on semantic and hybrid search
 
@@ -980,8 +1005,8 @@ The semantic collection was built in 85 segments of about 1 GB, and a search wal
 * The job sends nothing more while it runs: the live cap now equals the code's, and the later runs find nothing to
   change. A restart of Qdrant in the middle leaves the collection `grey`, and the [crash-loop
   guard](#the-crash-loop-guard) decides about the resume as for any other.
-* When the collection is `green` again and the segment count has stopped falling, it is finished, and the effect on
-  search is measured (the plan is in D9). Nothing about the merge needs an operator.
+* When the collection is `green` again and the segment count has stopped falling, it is finished (the effect on
+  search is not yet recorded; the plan is in D9). Nothing about the merge needs an operator.
 
 ### The problem sentences
 
@@ -1280,7 +1305,7 @@ The semantic index is not part of `status`, because nothing depends on it unless
 | `wiki-mirror: build: a build is already running` (exit 1) | `state/build.lock` is held: a build, a hand-run stage, or the update | `wiki-mirror status` / `wiki-mirror logs build`. Nothing was changed. The lock goes with the process, so no stale lock survives a crash or reboot. |
 | `systemctl status wiki-mirror-embed` says `failed`, or the unit is waiting to restart | The embedding run stopped: the embedding server was down or slow for over 15 minutes, refused the key (401, 403) or the model (404), or answered the wrong shape; or Qdrant failed. The unit retries 15 minutes later | `wiki-mirror logs embed` names the cause (never the key). A refusal does not fix itself: correct `embedding_url`, `embedding_model` or `/etc/wiki-mirror/embedding.env`, then `wiki-mirror embed-now`, which resumes from the checkpoint ([Interruptions and resuming](#interruptions-and-resuming)). Exit 2 is a configuration error (no `embedding_url`) and is not retried. |
 | The embed unit shows `start-limit-hit` (`Result=start-limit-hit`) | Six starts failed within a day; the unit stays down rather than hammer a dead server | Fix the cause (previous row), then `wiki-mirror embed-now`: it clears the limit and resumes. Nothing is lost. |
-| Embed stops "wikipedia_semantic_... exists but has no usable state" | The collection is there but `state/index_semantic_<born>.json` is missing, unreadable or another snapshot's. The run will not delete two days of vectors on a guess | Restore the state file from a backup of `/var/lib/wiki-mirror/state/` if you have one. Otherwise start over: `curl -X DELETE http://127.0.0.1:6333/collections/wikipedia_semantic_<born>`, then `wiki-mirror embed-now`. |
+| Embed stops "wikipedia_semantic_... exists but has no usable state" | The collection is there but `state/index_semantic_<born>.json` is missing, unreadable or another snapshot's. The run will not delete days of vectors on a guess | Restore the state file from a backup of `/var/lib/wiki-mirror/state/` if you have one. Otherwise start over: `curl -X DELETE http://127.0.0.1:6333/collections/wikipedia_semantic_<born>`, then `wiki-mirror embed-now`. |
 | Embed stops "was started with different settings (chunker / model / dimensions / text form ...)" | The embedding settings or the code changed since the collection was started, so new vectors would not mix with the old | Put the setting back (`embedding_model`, `embedding_dimensions` in `mirror.yaml`) and `wiki-mirror embed-now`, or accept the cost of starting over: delete the collection and its state file, as in the previous row. |
 | Embed logs "the checkpoint at page id N ... does not match Qdrant" | Qdrant holds fewer (or more) points than the state recorded, usually after a power loss or host crash | Nothing: the run steps its checkpoint back and re-embeds from there. See [Interruptions and resuming](#interruptions-and-resuming). Repeated every restart means Qdrant keeps losing data; check the disk and `wiki-mirror logs qdrant`. |
 | `wiki-mirror search --mode semantic` (or `hybrid`) prints `error: semantic_unavailable: <reason>` | The service cannot serve that mode and says why: no usable semantic index for the snapshot served (normal after each monthly build, until the catch-up), or the embedding server could not embed the question | The reason is one of a fixed list: [When a search says `semantic_unavailable`](#when-a-search-says-semantic_unavailable). `lexical` is unaffected. |
@@ -1309,7 +1334,7 @@ The semantic index is not part of `status`, because nothing depends on it unless
 | Health `degraded` with "the last code update is held: a format change needs a person's decision"; health `update` says `held` ("format store=... -> ...") | The target commit changes `FORMAT` and built data exists, so restarting the API on it would serve unreadable or misaligned data until a rebuild of many hours. Nothing changed; exit 0. It stays `degraded` until a person acts, so that nobody misses it | Decide: accept it (`wiki-mirror update --accept-format-change`, then `wiki-mirror build-now`). Leaving it keeps the old code serving but the status `degraded`; a later run that finds nothing to hold (say the commit was reverted on `main`) clears it. |
 | Health `degraded` with "the last code update was rolled back", health `update` says `rolled_back`, the update unit is `failed` | The new commit installed but the API did not become healthy within 60 s, or its install or restart failed. The previous commit is back and serving | `journalctl -u wiki-mirror-update -n 80` and `journalctl -u wiki-mirror -n 50` name why. The same commit is tried again the next night (and fails again); fix it on `main`, or `systemctl disable --now wiki-mirror-update.timer` until you have. |
 | Health `degraded` with "the last code update failed"; health `update` says `failed` ("stopped unexpectedly (exit N)", "the checkout has local changes", "could not fetch from origin", "cannot fast-forward") | The update stopped before or without a clean rollback: a dirty or diverged checkout, no route to GitHub, or an unexpected shell error. Only a message saying the rollback was incomplete means the box may be in neither version | The journal line starting `update:` names it. `git -C /opt/wiki-mirror status` for a local change (commit, stash or discard it: someone edited production). If the rollback was incomplete: compare `git -C /opt/wiki-mirror log --oneline -1` with `/opt/wiki-mirror/.venv/.installed-commit`, then `wiki-mirror update` or `git reset --hard <good commit>` and the pip lines in `update.sh`. |
-| `wiki-mirror: command not found` after `pct enter <ctid>` | Only a box installed before 2026-11-29 and not yet updated: it lacks the `/usr/sbin/wiki-mirror` link, and `pct enter` has no `/usr/local/bin` on its PATH | Run `/usr/local/bin/wiki-mirror update`, or wait for the nightly update; both add the link. |
+| `wiki-mirror: command not found` after `pct enter <ctid>` | Only a box installed before 2026-11-29: it lacks the `/usr/sbin/wiki-mirror` link, and `pct enter` has no `/usr/local/bin` on its PATH | Run `ln -sfn /opt/wiki-mirror/deploy/wiki-mirror /usr/sbin/wiki-mirror` once, or rerun `install.sh`; otherwise the update after the one that installed this change adds it (an update runs the previous version's script). |
 | Locked out of SSH | A firewall mistake, often a `LAN_CIDR` that does not contain the machine you connect from | On the Proxmox host: `pct enter <ctid>`, then `nft flush ruleset`; fix `site.env` or the file and run `install.sh`. |
 | Whole container lost | | Recreate the container and the bind mount, rewrite `/etc/wiki-mirror/site.env` (worth keeping a copy off the box), redo the Enterprise sign-in (and the deploy key, for a private fork), run `install.sh`, then give clients their keys (a *new* primary key is generated, and the client keys must be re-issued with `wiki-mirror key add`), then `wiki-mirror build-now`. Nothing on the box is irreplaceable: the snapshot is re-downloadable and everything else rebuilds from it. |
 

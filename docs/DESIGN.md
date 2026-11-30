@@ -1,8 +1,10 @@
 # Design: a local, searchable, regularly synced English Wikipedia
 
-**Status (2026-10-19).** Built and running: the download, parse, article store, keyword index, HTTP API and MCP
-server, the nightly self-update, and a first complete keyword build (7,245,149 articles, 41,590,915 passages,
-snapshot 2026-10-01). Decided but not built: the semantic (embedding) index, W2, and in-place monthly updates, W3.
+**Status (2026-11-29).** Built and running: the download, parse, article store, keyword index, HTTP API and MCP
+server, the nightly self-update, and the monthly build (the November snapshot of 2026-11-01 has been served since
+2026-11-27: 7,256,393 articles, 41,709,533 passages). The semantic index (W2) is built and its search modes are
+opt-in; hybrid is not the default. Of the in-place monthly update (W3), the semantic half, the catch-up (D14), is
+built and run by hand; the rest is designed, not built.
 [ROADMAP.md](ROADMAP.md) tracks them; [DECISIONS.md](DECISIONS.md) logs the decisions with their dates.
 
 This is the design document: why it is built the way it is, with the measurements behind each choice.
@@ -53,7 +55,8 @@ free account and one secret.
   the 13M first estimated from a 2,000-character assumption.
 - **Embedding rate:** measured in section 12.5. The whole snapshot embeds in about two days.
 - **Each monthly refresh:** an estimated 10-20% of articles get a new revision in a month, many of them bot edits
-  that leave the plain text unchanged; churn is measured once two snapshots exist (W3).
+  that leave the plain text unchanged; measured October to November 2026 (D14): 12.25% of the articles changed
+  their text, carrying 22% of the characters.
 
 ## 4. Where it lives: a dedicated container
 
@@ -81,7 +84,8 @@ A separate LXC on a Proxmox host (hostname `wikipedia-mirror`) so that:
 
 - Qdrant must not run on NFS: it memory-maps its files, and a network filesystem makes every search a network round
   trip. SQLite's locking misbehaves on NFS too. The NAS holds only the large, rarely read snapshots.
-- **Memory.** The container started with 8 GB and has 32 GB since 2026-10-17. The first keyword build peaked at
+- **Memory.** The container started with 8 GB, had 16 GB when the 2026-11-02 build was killed for memory, and has
+  32 GB since 2026-11-27. The first keyword build peaked at
   5.1 GB of anonymous memory and rests at 4.3 GB. D7 raised Qdrant's cap from 12G to 20G for a semantic index held in
   RAM; that layout needed about 22.7 GB and Qdrant was killed at the cap on 2026-10-23, so D8 moved the semantic
   index's graph and binary copy to disk (section 12.1). Measured after that rebuild, the pinned memory rests at 7.4-7.5
@@ -99,8 +103,8 @@ because they are often the answer.
 - A sparse `lexical` vector per passage: hashed BM25-style term weights (2^24 hashed dimensions) with Qdrant's IDF
   modifier. The semantic collection (W2) adds a dense `bge-m3` vector (1,024 dimensions, cosine). Results from the
   two are fused with reciprocal rank fusion (RRF, k=60) in the `hybrid` search mode ([D10](DECISIONS.md#d10)).
-- Payload: `page_id`, `revision_id`, `chunk`, `section`, `disambiguation`, `text_hash`. No text: the article store
-  serves it, which saves tens of GB.
+- Payload: `page_id`, `revision_id`, `chunk`, `section`, `disambiguation`, `text_hash` (semantic points also carry
+  `embed_hash`, D14). No text: the article store serves it, which saves tens of GB.
 - Point id = `page_id * 10000 + chunk`, in both collections.
 
 **The service** (FastAPI on the container, bearer keys and request ids):
@@ -166,6 +170,10 @@ build-beside path, which remains the route for rare full rebuilds (section 12.7)
 | **W3** | Monthly in-place update with revision diff | Two consecutive updates complete unattended; a changed article serves its new revision |
 
 W1 is useful without any embedding. W2 is the long one.
+
+**Status (2026-11-29).** W0 and W1 are done. W2 is built except its done-condition (the golden-set check, the
+fusion weights, making hybrid the default). W3 is partly built: its semantic half is the catch-up (section 12.6
+step 6, D14), run by hand; [ROADMAP.md](ROADMAP.md) has the rest.
 
 ## 8. Not in scope (now)
 
@@ -363,8 +371,9 @@ the golden set and the fusion-weight check that switch hybrid on have not been r
   the truth for them (below). The finish switches HNSW on, then moves the alias `wikipedia_semantic` (both idempotent, so a run that
   died between them repeats them), and records the run complete.
 - **What it will not do.** It does not delete a collection that has no usable state, and it does not resume with
-  other settings. It does not catch up after a monthly rebuild: embed after a new snapshot builds a whole new
-  collection (about 85 GB, about two days), because embedding only the changed articles is not built (W3).
+  other settings. After a monthly rebuild it does not start a new collection: `embed` brings the existing one up to
+  the new month in place (section 12.6 step 6, D14). A new full collection (about 85 GB, about two days of embedding)
+  is built only for the first run or on `embed --full`.
 
 **The first full run and the move to disk, measured 2026-10-22/23** ([D8](DECISIONS.md#d8) has the decision).
 The run finished at 21:34 CDT on 2026-10-22: 41,590,915 passages from 7,245,149 articles, exactly the keyword
@@ -385,7 +394,7 @@ bookkeeping (the remainder). Complete, it would have rested at about 22.7 GB.
   rebuild. A first-time query reads about 290 MB from disk, because a search walks the graph of every one of the 85
   segments; most of it is read amplification (the ZFS `recordsize` of the dataset was not checked). Semantic search
   is now an opt-in mode of the API (D10), and this decides what to do before hybrid becomes the default (step 4). The levers, in order,
-  each still to be measured: fewer, larger segments (done, next paragraph); a smaller ZFS
+  each still to be measured: fewer, larger segments (done, next paragraph; its effect is not yet recorded); a smaller ZFS
   `recordsize` for Qdrant's dataset; lower rescoring and oversampling, if the golden set shows no recall loss;
   pre-warming the graph and binary files after Qdrant starts; and last, pinning the binary copy again (+5.3 GB, about
   12.8 GB pinned, which misses the goal). A newer Qdrant (1.16 or later) with `hnsw_config.inline_storage` is a further
@@ -398,7 +407,8 @@ bookkeeping (the remainder). Complete, it would have rested at about 22.7 GB.
   x about 1.5 pages, about 1,275), and those 85 GB are never all cached. The cap went to 10 GB (about 5.0 million
   passages a segment), and Qdrant merges the segments in the background down to about 10 or 11, one rewrite of about
   100 GB. The expected effect, about 8 times fewer rescoring reads and graph walks per query, is **measured after the
-  merge**, not asserted: the plan is in D9. The storage's record size is left alone until then, so that the two
+  merge**, not asserted: the plan is in D9. The merge has finished (the collection has 10 segments); the
+  measurement is not yet recorded. The storage's record size is left alone until then, so that the two
   levers are not confounded.
 * **Why moving it costs a rebuild.** In every Qdrant version up to 1.20, changing where the graph or the quantized
   copy lives makes Qdrant rebuild every segment's graph in the background, although the files are identical. It
@@ -474,7 +484,8 @@ below are that router's, not yours.
 
 If a new monthly snapshot arrives mid-build, the build lock holds the monthly job until the semantic build is
 done (built). Once W3 exists the update will apply that month's diff to both collections, the same operation either
-way; until then a monthly rebuild leaves the semantic collection on the older snapshot.
+way; until then a monthly rebuild leaves the semantic collection on the older snapshot until the operator runs
+`wiki-mirror embed-now` (the catch-up).
 
 ### 12.6 The monthly update (W3)
 
@@ -552,7 +563,7 @@ previous snapshot, which the NAS keeps, as if it were the new one. That re-embed
 | Parse | 1-2 hours |
 | Diff | minutes |
 | Keyword apply | under an hour |
-| Semantic apply | 0.3-1M new passages: 1.5-4 hours at 66/s, under an hour at 200/s |
+| Semantic apply | Estimated 0.3-1M new passages: 1.5-4 hours at 66/s. Measured (D14): about 1.6M embeddings, about 2.6 hours, at 175/s |
 
 It runs at background priority on whichever nodes are awake, so a monthly update needs no bulk window.
 
@@ -573,6 +584,10 @@ It runs at background priority on whichever nodes are awake, so a monthly update
 | **W2** | Sample measurements, the semantic build, hybrid search with (point id, hash) fusion | Hybrid live; golden set at least 90% top 5 |
 | **W3** | Carry-forward parse, validation, diff, both applies, switch-over and audit | Two monthly updates applied unattended; the audit passes; a changed article serves its new revision; measured churn recorded here |
 
+Status (2026-11-29): W1.5 done. W2 is built except its done-condition (the golden-set check, the fusion weights,
+hybrid as the default). W3 is partly built: its semantic apply is the catch-up (section 12.6 step 6, D14), run by
+hand; carry-forward parse, validation, the keyword apply and the audit are not built.
+
 **W1.5 as built.** The store is schema 2 (`text_hash` column, `parser_version` in `meta`). The keyword collection is
 `wikipedia_lexical_<born>` behind the alias `wikipedia_lexical`. Its index state,
 `state/index_lexical_<born>.json`, doubles as the build checkpoint and records `applied_snapshot`. Serving pairs
@@ -589,7 +604,7 @@ store. Carried into W3:
 articles, 30.0 billion characters, article store 25 GB. **41,590,915 passages** (exact count, matching the
 build's log; Qdrant's approximate collection count read 41,593,444) in 43 segments, collection green, Qdrant
 storage 37 GB; 170 GB of disk free afterwards. Indexing ran at 1,150-1,500 passages/s, CPU only. Qdrant's
-anonymous memory peaked at 5.1 GB during the last merges and rests at 4.3 GB; the unit's cap is now 12G. Test
+anonymous memory peaked at 5.1 GB during the last merges and rests at 4.3 GB; the unit's cap was then 12G (it is 24G now, D8). Test
 searches put the expected article first and answer in 0.2-0.6 s through `wiki-mirror search`. Five things broke on the
 way, each fixed in the repo: the client's 5 s timeout, MemoryHigh throttling that stalled the optimizer, and three
 OOM kills from concurrent merges and oversized sparse segments (now one optimization at a time, 400 MB segments).

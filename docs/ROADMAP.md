@@ -11,12 +11,12 @@
 | W1.5 | Store schema 2, `text_hash`, collections not named after a snapshot, segment cap | Done 2026-10-17 |
 | First keyword build | 7,245,149 articles, 41,590,915 passages (snapshot 2026-10-01) | Done 2026-10-18; moved to NVMe the same day |
 | Nightly self-update | `update.sh` with deferral, format guard, rollback ([D4](DECISIONS.md#d4)) | Built 2026-10-17; opt-in for an installation (`--auto-update`), on for the maintainer's |
-| Monthly build | The timer's full build beside the live collection, then the alias swap | **The first unattended run (2026-11-02) failed** on Qdrant out-of-memory kills and went unseen for 25 days ([OPERATIONS.md](OPERATIONS.md#the-monthly-build)); fixed 2026-11-27 ([D11](DECISIONS.md#d11), `Wants=` on Qdrant, killed builds marked `failed`) and the November build resumed by hand on a 32 GB container; it finished and swapped in on 2026-11-27 (7,256,393 articles, 41,709,533 passages, no OOM kill). The 2026-12-02 run is the first test of the fix |
+| Monthly build | The timer's full build beside the live collection, then the alias swap | **The first unattended run (2026-11-02) failed** on Qdrant out-of-memory kills and went unseen for 25 days ([OPERATIONS.md](OPERATIONS.md#the-monthly-build)); fixed 2026-11-27 ([D11](DECISIONS.md#d11), `Wants=` on Qdrant, killed builds marked `failed`) and the November build resumed by hand on a 32 GB container; it finished and swapped in on 2026-11-27 (7,256,393 articles, 41,709,533 passages, no OOM kill). The build of the 2026-12-01 snapshot (the timer fires 2026-12-02 05:00 UTC) is the first test of the fix |
 | **Alerts** | Health's `status` is the one signal: it turns `degraded` on a failed build, a stale snapshot, a held, failed or rolled-back update, a long deferral, a stalled build and the maintenance causes, and an external monitor polls it ([D12](DECISIONS.md#d12), [OPERATIONS.md](OPERATIONS.md#alerts)) | **Built 2026-11-28** (pull, not push). The operator points a monitor at health with `wiki-mirror key add monitor`. Moved up from "later" by the November failure |
 | **Annotations** | What the parser drops today, kept beside the text: links, images, references, infobox fields, tables, math, quality signals and more; article reads return them | **Planned 2026-10-19**, [below](#article-annotations-and-the-reader); missed the 2026-11-02 build, target the 2027-01-02 build (or a hand-started rebuild) |
 | **Reader** | A web portal on the LAN: search, results, article text with clickable links, and a search lab that runs one question through `lexical`, `semantic` and `hybrid` side by side | **Next** (the operator's priority, 2026-11-28). Planned 2026-10-19, [below](#part-3-the-reader); it can start against today's article reads |
-| **W2** | Semantic index, hybrid search, query-focused snippet | **In progress.** Cut decided 2026-10-19 ([D5](DECISIONS.md#d5)); the embedding run is built ([D7](DECISIONS.md#d7)); the first full run started 2026-10-20 and finished 2026-10-22; the index moved to disk and a maintenance job was added on 2026-10-23 ([D8](DECISIONS.md#d8)), with the memory (7.4-7.5 GB pinned) and semantic latency measured and the cap set to 24G; `semantic` and `hybrid` search modes were built on 2026-10-23, opt-in, with the default still `lexical` ([D10](DECISIONS.md#d10)); the [semantic catch-up](#the-semantic-catch-up) is **built 2026-11-29** ([D14](DECISIONS.md#d14)) and not yet run: its first run is after the 2026-12-01 build, and until then those modes answer 503 once a new month is served, which is the case from the November swap on; the fusion-weight check, making hybrid the default and the focused snippet remain |
-| **W3** | Monthly in-place updates | Designed ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)); not started; no longer targets 2026-12-02 |
+| **W2** | Semantic index, hybrid search, query-focused snippet | **In progress.** Built: the embedding run ([D7](DECISIONS.md#d7)), the `semantic` and `hybrid` search modes, opt-in with the default still `lexical` ([D10](DECISIONS.md#d10)), and the [semantic catch-up](#the-semantic-catch-up) ([D14](DECISIONS.md#d14)); the first catch-up, October to November, ran on 2026-11-29, and until a catch-up completes `semantic` and `hybrid` answer 503, which is the case from each monthly swap on. Not done: the golden-set check at full scale, the fusion-weight check, the focused snippet, and making hybrid the default. History: the cut was decided 2026-10-19 ([D5](DECISIONS.md#d5)), the first full run finished 2026-10-22, and the index moved to disk with a 24G cap on 2026-10-23 ([D8](DECISIONS.md#d8)) |
+| **W3** | Monthly in-place updates | Designed ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)). Partly built: the semantic half, the in-place catch-up ([D14](DECISIONS.md#d14)), run by hand after each build. Not started: carry-forward parse, validation, the keyword in-place apply, the audit, and running the catch-up unattended |
 
 Until W3 lands the monthly timer runs a full keyword build beside the live collection and swaps the alias, which
 redoes everything each month. The first build was started by hand; the timer's first unattended run, on 2026-11-02,
@@ -29,11 +29,11 @@ build, which then failed. The order now: (1) the monthly build made safe and its
 2026-11-27); (2) alerts, so a failure is seen in hours, not weeks (built 2026-11-28, [D12](DECISIONS.md#d12); the
 operator has put setting up the monitor aside for now); (3) **the [reader](#part-3-the-reader), next, by the
 operator's choice**: a web portal to browse the library and to try keyword, semantic and hybrid search by hand
-(the search lab); it needs neither annotations nor the catch-up to start; (4) the semantic catch-up, after the
-2026-12-01 build, bringing the semantic index from 2026-10-01 to 2026-12-01 in one run (its first increment, the
+(the search lab); it needs neither annotations nor the catch-up to start; (4) the semantic catch-up, bringing the semantic index from 2026-10-01 to 2026-11-01 (its first increment, the
 store it needs, shipped 2026-11-28 as [D13](DECISIONS.md#d13); the engine and the `embed` command that calls it were
-built 2026-11-29, [D14](DECISIONS.md#d14), and wait for that build); until it runs, `semantic` and `hybrid` answer 503,
-so the search lab can try them only after it; (5) annotations, for the 2027-01-02 build, since they change the
+built 2026-11-29, [D14](DECISIONS.md#d14), and its first run, October to November, ran on 2026-11-29); the next one
+follows the build of the 2026-12-01 snapshot (the timer fires 2026-12-02 05:00 UTC); while a catch-up is pending,
+`semantic` and `hybrid` answer 503, so the search lab can try them only after it; (5) annotations, for the 2027-01-02 build, since they change the
 parser and so need a full parse; (6) the rest of W3.
 
 ## Article annotations and the reader
@@ -48,10 +48,10 @@ reader shows a searched article with working local links.
 **Why now.** The parser keeps clean text only (`src/wiki_mirror/parse.py`): it drops link targets, references,
 hatnotes, "See also", cleanup banners and `[citation needed]`, flattens infoboxes and tables, and ignores record
 fields such as the Wikidata id. All of it can only be captured when an article is parsed, which happens in a
-build. The monthly timer runs a full build on **2026-11-02 at 05:00 UTC** (until W3, every monthly job is a full
-build), so whatever capture is installed on the box before then arrives with that build at no extra cost. Missing
-the date means a hand-started rebuild (about 14 hours) or waiting for 2026-12-02. **Target: merged and installed
-by 2026-10-30.**
+build. The monthly timer runs a full build on the 2nd of each month at 05:00 UTC (until W3, every monthly job is a
+full build), so whatever capture is installed on the box before a build arrives with that build at no extra cost.
+Missing a build means a hand-started rebuild (about 14 hours) or waiting for the next one. The first target, the
+2026-11-02 build, was missed; **the target is now the 2027-01-02 build.**
 
 ### Part 1: capture (parser and store)
 
@@ -140,8 +140,8 @@ until the 2026-11-02 build produces a snapshot with an annotations file. Code th
 a missing file as "none for this snapshot", tested.
 
 **If time runs short.** Capture is in this priority order: `link`, `section`, the article-level fields,
-`related`, `quality`, `image`, `ref`, `infobox`, `table`, `math`, `coordinates`. A kind not ready by 2026-10-30
-waits for the 2026-12-02 build. That cut is decided and written down, not left to chance.
+`related`, `quality`, `image`, `ref`, `infobox`, `table`, `math`, `coordinates`. A kind not ready
+by the 2027-01-02 build waits for the one after it. That cut is decided and written down, not left to chance.
 
 **Tests.** The golden fixtures pin every kind. Named tests for at least: a redirect target, a section link, a red
 link, a link inside a dropped reference (not recorded), a link inside a table cell, each hatnote relation, a
@@ -181,7 +181,8 @@ the rest when annotations land.
   `hybrid` side by side, each column showing rank, title, section, snippet, score and the mode's own latency, with
   hits that appear in more than one column marked, so a person can see what each mode finds and misses. It calls
   the same search path as the API and MCP (one path behind every door). When `semantic` and `hybrid` are
-  unavailable it shows their plain reason (today: the semantic index is of 2026-10-01 until the catch-up runs).
+  unavailable it shows their plain reason (for example that the semantic index is of an earlier snapshot, or that a catch-up is in
+  progress).
   A semantic or hybrid query embeds the question through the API's existing egress to the embedding server
   ([D10](DECISIONS.md#d10)); nothing new opens. The ordinary search page takes a mode too, `lexical` by default.
 * **Existing tools considered (2026-11-28); none fits, so the reader is built:**
@@ -268,9 +269,10 @@ with hybrid on.
    Ollama on the box itself needs neither; rendered into `deploy/nftables/` by the installer; check the installed ruleset has the rule with
    `nft list ruleset`, and apply a change with `install.sh`). The embedding job runs as
    `wikimirror-sync`, like the other build stages.
-2. **An embedding-server key** for the mirror, with no other use (if the server requires one). It must live in a 0600 file readable by `wikimirror-sync` alone
-   (like `enterprise.env`), never in `mirror.yaml`, a log or model context. The key's file, its setting name
-   and its place in `config.py` are not designed yet; record the choice as the next decision in [DECISIONS.md](DECISIONS.md).
+2. **An embedding-server key** for the mirror, with no other use (if the server requires one). It lives in a 0600 file readable by `wikimirror-sync` alone
+   (like `enterprise.env`), never in `mirror.yaml`, a log or model context: `EMBEDDING_API_KEY` in
+   `/etc/wiki-mirror/embedding.env` ([D7](DECISIONS.md#d7)). The API has its own key of the same name in `mirror.env`
+   ([D10](DECISIONS.md#d10)).
 3. **Memory.** **Decided and measured 2026-10-23 ([D8](DECISIONS.md#d8)); the cap is 24G.** The cap was
    raised from 12G to 20G for a semantic index held in RAM (`MemoryMax` in `systemd/wiki-mirror-qdrant.service`;
    the box has 32 GB), and Qdrant was killed at 20G on 2026-10-23 with the graph 62% built: that layout needed about
@@ -310,7 +312,8 @@ with hybrid on.
    was measured on 2026-10-23:** about 45 ms once cached, about half a second the first time, and seconds to tens
    of seconds right after a restart or a cold cache; a first-time query reads about 290 MB, because it walks all 85
    segments ([D8](DECISIONS.md#d8) has the table). Before hybrid search is switched on, try the levers, each still
-   to be measured, in this order: fewer, larger segments (85 down to 10-20, at the next rebuild); a smaller ZFS
+   to be measured, in this order: fewer, larger segments (done, [D9](DECISIONS.md#d9): the collection has 10
+   segments; the latency after the merge is not yet recorded); a smaller ZFS
    `recordsize` for Qdrant's dataset; lower rescoring and oversampling, checked on the golden set; pre-warming the
    graph and binary files after Qdrant starts; and last, pinning the binary copy (+5.3 GB, about 12.8 GB pinned,
    which misses the 10 GB goal).
@@ -324,7 +327,7 @@ with hybrid on.
    the live cut ([EVALUATION.md](EVALUATION.md)). It is a change to the snippet alone and can ship before the
    semantic index; it changes no stored data.
 
-**Cost.** About two days of embedding for the live cut (measured 145 passages/s on the evaluation sample, about
+**Cost.** About two days of embedding for the live cut (about three with Qdrant's search-graph build; measured 145 passages/s on the evaluation sample, about
 0.17M characters/s, roughly 31 billion characters), at background priority against the embedding server. It runs best in a
 bulk window the operator picks, with the server's nodes awake and the server otherwise quiet. A pause longer than
 five minutes can unload bge-m3 and let small GPUs sleep, so a resume may wait a minute or two.
@@ -346,16 +349,29 @@ five minutes can unload bge-m3 and let small GPUs sleep, so a resume may wait a 
 
 ### The semantic catch-up
 
+This is the semantic half of W3 (the in-place monthly update), built early and run by hand.
+
 **Goal.** After a monthly keyword build, bring the existing semantic collection up to the new month in place,
 embedding only passages whose text changed. **Done when** the snapshot served is applied to
 `wikipedia_semantic_20261001` in hours rather than days, its index state's `applied_snapshot` reads that snapshot,
 and a verify pass finds every page of the store embedded as the store has it.
 
-**Status: built 2026-11-29 ([D14](DECISIONS.md#d14)); first run after the 2026-12-01 build.** The engine is
+**Status: built 2026-11-29 ([D14](DECISIONS.md#d14)); the first catch-up, October to November, ran on 2026-11-29.**
+Its plan took 6 min 15 s and listed 19,602 added, 8,358 removed, 888,717 changed, 1,863 renamed and 24
+disambiguation-only pages, over a base of 41,590,915 points. The apply took about 3.5 hours (1,719,115 embedded,
+294,610 moved, 6,005,866 kept, 81,570 deleted), verify about 5 minutes, and the collection ended at exactly
+41,709,533 points, the keyword index's passage count; it was paused twice and resumed from its checkpoint each time.
+**What it taught, for the next catch-up:** (1) the apply is paced by the catch-up building and committing one small
+window at a time, so the embedding cluster sits idle between requests; building several windows at once is the next
+speed-up. (2) 76% of the writes only change the article's hash; a per-passage hash would skip them (D14). (3) Qdrant
+on a 16K dataset reads 3 to 3.5 times less from disk ([OPERATIONS.md](OPERATIONS.md#memory-and-disk-guidance)). (4)
+After the apply, Qdrant's memory stays high until its optimizer finishes, and under the 24G cap every search timed out
+until the cap was raised for a while ([OPERATIONS.md](OPERATIONS.md#the-monthly-catch-up)); the catch-up should
+handle that itself before it runs unattended. The engine is
 `catchup.py` and `wiki-mirror embed` calls it, so `embed-now` now decides by itself: a catch-up of the existing
 collection (hours), a full run only for the first run or on `embed-now --full`. The operator runs
-`wiki-mirror embed-now --dry-run` first and reads its counts, then `wiki-mirror embed-now`, once, from
-2026-10-01 to 2026-12-01 ([OPERATIONS.md](OPERATIONS.md#the-monthly-catch-up)). Until that run is done,
+`wiki-mirror embed-now --dry-run` first and reads its counts, then `wiki-mirror embed-now`
+([OPERATIONS.md](OPERATIONS.md#the-monthly-catch-up)), after each monthly build. Until a catch-up is done,
 `semantic` and `hybrid` answer 503, and while it runs they say the catch-up is in progress.
 
 **Plan corrections (2026-11-28) and what was built (2026-11-29):**
@@ -430,7 +446,7 @@ however many builds pass first.
    rest.* `_prune_local` also keeps the article store named by
    the semantic collection's `applied_snapshot`, so a keyword build can never delete the store that a not yet
    caught-up semantic index pairs with. The catch-up requires it.
-7. **Run by hand the first time, as a dry run first.** After the 2026-12-01 build, the operator runs
+7. **Run by hand, as a dry run first.** After each monthly build the operator runs
    `wiki-mirror embed-now --dry-run`, which plans in the foreground and prints the counts without writing
    anything, then `wiki-mirror embed-now`. W3 chains it after the keyword update so it runs unattended.
 
@@ -442,8 +458,8 @@ the same text (no work). Re-embedding whole changed pages would be about 9.4 mil
 175 passages/s of the first run, for one month. So the catch-up reuses vectors, and **M5 (2026-11-29, every 240th
 page, 30,235 pages)** measured what that saves: of a changed page's new passages 76% keep their point, 4% move to
 another point id and 20% need an embedding, so about **1.6 million embeddings and 2.6 hours** for one month, and
-about 2.5 to 3 million (4 to 5 hours) for October to December in one run, plus a plan of about 30 minutes and the
-verify. The Qdrant side is dearer than the embedding: every point of a changed page is rewritten, about 9.4 million
+about 2.5 to 3 million (4 to 5 hours) for October to December in one run, plus a plan of about 6 minutes (measured
+2026-11-29 with the four-thread scan) and the verify. The Qdrant side is dearer than the embedding: every point of a changed page is rewritten, about 9.4 million
 a month (22% of the collection), and 76% of those rewrites change only the article's hash; a per-passage hash would
 avoid them and is a later change (D14). The safety valve was set at 40% (point 5), above October to December's
 expected 20% to 25%.
@@ -477,8 +493,9 @@ Full design: [DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3), summarized
    with the same text counts as unchanged). Write the change list to a file; show counts on health.
 5. **Apply to the keyword index** (CPU only, under an hour expected): upsert changed pages' passages, delete
    their chunks beyond the new count, delete removed pages by a `page_id` filter. Checkpointed by page id.
-6. **Apply to the semantic index:** a new passage whose text hash matches an old passage's takes that point's
-   stored vector; only new text is embedded (0.3 to 1M passages expected, 1.5 to 4 hours).
+6. **Apply to the semantic index** (built early as the catch-up, [D14](DECISIONS.md#d14)): a new passage whose
+   text matches a held point's takes that point's stored vector; only new text is embedded (measured 2026-11-29:
+   about 1.6 million embeddings, about 2.6 hours, a month).
 7. **Switch over:** `applied_snapshot` moves to the new month, serving swaps in the new store, an audit samples
    1,000 random pages and checks their points' `text_hash` against the store, the old store is deleted once its
    readers' leases end. The NAS keeps the previous snapshot.
