@@ -753,10 +753,28 @@ hit its cap hundreds of times a second, and every search, keyword included, time
 `503 index_unavailable` (2026-11-29). Raising the cap at runtime fixed it at once (keyword 35-53 ms):
 `systemctl set-property --runtime wiki-mirror-qdrant.service MemoryMax=28G`. That borrows the build's 5G, so put
 it back to 24G before the next monthly build (the reference box scheduled it with `systemd-run --on-calendar=... systemctl
-set-property --runtime wiki-mirror-qdrant.service MemoryMax=24G`; a reboot also restores it). Until the semantic
-collection is `green` again, semantic and hybrid searches can take seconds, because segments not yet indexed are
-searched by a full scan. Check with `grep '^anon ' /sys/fs/cgroup/system.slice/wiki-mirror-qdrant.service/memory.stat`
-and `max` in `memory.events` next to it.
+set-property --runtime wiki-mirror-qdrant.service MemoryMax=24G`; a reboot also restores it). Check with
+`grep '^anon ' /sys/fs/cgroup/system.slice/wiki-mirror-qdrant.service/memory.stat` and `max` in `memory.events` next to
+it.
+
+**A finished catch-up is not yet a ready semantic search.** Two stages follow it, measured after the first one:
+
+1. **Indexing, about 2 hours.** The catch-up finished at 21:06 on 2026-11-29, but the collection stayed `yellow` until
+   22:59: two new segments of 2,426,319 and 879,579 points had no HNSW graph yet, so every semantic or hybrid search
+   scanned them in full and failed at the API's 5 s with `503`. Keyword search was unaffected (0.38 s). Wait for
+   `"status":"green"` in `curl -s localhost:6333/collections/<name>`. The reference box restored the 24G cap only then,
+   and only once `anon` had fallen under 14 GiB (it was 13.6 GiB at green).
+2. **A cold cache, about a hundred searches.** Even green, a new question's first Qdrant search took 2.4 to 3.2 s
+   (the same vector again, 0.012 s), because the rewritten segments' files were not in the page cache. A semantic
+   search needs the binary copy (5.7 GB) and the HNSW graph (12 GB) at hand, and under the 24G cap only about 10 GB of
+   cache is left beside Qdrant's own memory, so part of it is always read from disk. Fresh searches warmed to a 0.42 s
+   median after about 90, and through the API new questions then took 0.43 to 0.54 s (semantic) and 0.63 to 0.71 s
+   (hybrid), close to the half second measured cold before the catch-up ([API.md](API.md#performance-and-capacity)).
+   Repeated questions take about 0.2 s.
+
+The catch-up does not yet wait for either stage: `status` lists `semantic` as soon as verify passes. Until it does
+([ROADMAP.md](ROADMAP.md)), treat semantic and hybrid as unavailable for about two hours after a catch-up, and warm
+the cache with a few dozen searches before relying on their latency.
 
 **Disk.** The catch-up checks the free-disk floor plus 25 GB of room before it writes anything (the optimizer vacuums
 the segments it rewrote, about 22% of the points a month, two at a time). The collection grows temporarily and

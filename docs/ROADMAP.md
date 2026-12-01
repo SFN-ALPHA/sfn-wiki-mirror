@@ -367,7 +367,11 @@ speed-up. (2) 76% of the writes only change the article's hash; a per-passage ha
 on a 16K dataset reads 3 to 3.5 times less from disk ([OPERATIONS.md](OPERATIONS.md#memory-and-disk-guidance)). (4)
 After the apply, Qdrant's memory stays high until its optimizer finishes, and under the 24G cap every search timed out
 until the cap was raised for a while ([OPERATIONS.md](OPERATIONS.md#the-monthly-catch-up)); the catch-up should
-handle that itself before it runs unattended. The engine is
+handle that itself before it runs unattended. (5) A finished catch-up is not yet a ready semantic search: the
+collection stayed `yellow` for about 2 hours while Qdrant indexed 3.3 million rewritten points (semantic and hybrid
+503 at 5 s throughout), and then a new question's first search took 2.4 to 3.2 s until about a hundred searches had
+warmed the cache. The catch-up should keep `semantic` out of the search modes until the collection is `green`, then
+warm it, before it reports done. The engine is
 `catchup.py` and `wiki-mirror embed` calls it, so `embed-now` now decides by itself: a catch-up of the existing
 collection (hours), a full run only for the first run or on `embed-now --full`. The operator runs
 `wiki-mirror embed-now --dry-run` first and reads its counts, then `wiki-mirror embed-now`
