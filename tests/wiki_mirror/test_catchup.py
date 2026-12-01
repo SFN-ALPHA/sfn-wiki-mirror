@@ -40,9 +40,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 import json
 import logging
 import os
+import re
 import stat
 import threading
 from collections import Counter
@@ -1225,12 +1227,131 @@ def test_catch_up_windows_close_at_the_vector_cap_and_hand_back_the_pages_they_d
         return real(texts, *args)
 
     monkeypatch.setattr(catchup, "_start_requests", spy)
-    _run(world, window_pages=100)
-    # The cap is 4 vectors (4 x embedding_batch), embeds and moves together. Page 3 alone brings
+    _run(world, window_pages=100, window_vectors=4)
+    # The cap is 4 vectors, embeds and moves together. Page 3 alone brings
     # the first window to 5 (one embed, three moves; 2 texts), 4 and 9 the second to 6, and the
     # block's other pages were read for the first window and given back for the next.
     assert sizes == [2, 6, 2]
     _assert_full_run(world, tmp_path)
+
+
+def _spy_windows(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    """Record `(pages, vectors)` of every window built: texts to embed plus moves."""
+    windows: list[tuple[int, int]] = []
+    real = catchup._build_window
+
+    def spy(ctx: Any, entries: Any) -> Any:
+        window = real(ctx, entries)
+        if window is not None:
+            windows.append((window.pages, len(window.texts) + len(window.moves)))
+        return window
+
+    monkeypatch.setattr(catchup, "_build_window", spy)
+    return windows
+
+
+@pytest.mark.contract
+def test_catch_up_window_closes_once_it_holds_the_vector_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _world(tmp_path)
+    windows = _spy_windows(monkeypatch)
+    _run(world, window_pages=100, window_vectors=4)
+    assert len(windows) > 1
+    assert all(vectors >= 4 for _, vectors in windows[:-1])
+    assert sum(pages for pages, _ in windows) == 8
+
+
+@pytest.mark.contract
+def test_catch_up_window_closes_at_the_page_cap_though_it_holds_few_vectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _world(tmp_path)
+    windows = _spy_windows(monkeypatch)
+    _run(world, window_pages=3, window_vectors=1_000)
+    assert [pages for pages, _ in windows] == [3, 3, 2]
+    assert all(vectors < 1_000 for _, vectors in windows)
+
+
+def _progress_state() -> Any:
+    """A state with no catch-up work done, for a progress line."""
+    return embed._EmbedState("2026-10-01", -1, 0, 0, 0, 0, False, "chunker", "model", 4, "form")
+
+
+def _progress_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The catch-up progress lines logged so far."""
+    return [
+        message
+        for message in (record.getMessage() for record in caplog.records)
+        if "listed pages (" in message
+    ]
+
+
+@pytest.mark.unit
+def test_catch_up_progress_line_carries_the_three_stage_timings(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ticks = iter([0.0, 10.0])
+    times = catchup._StageTimes()
+    progress = catchup._CatchUpProgress(
+        lambda: next(ticks), 5.0, 100, 0, _progress_state(), times
+    )
+    # Starting zeroes the times; these are what the pipeline would have added since.
+    times.build, times.embed_wait, times.write = 3.0, 7.0, 1.0
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.catchup"):
+        progress.report("collection", _progress_state(), 10, "applied")
+    (line,) = _progress_lines(caplog)
+    assert "busy: build 3 s, embed wait 7 s, write 1 s" in line
+
+
+@pytest.mark.unit
+def test_catch_up_progress_stage_timings_reset_after_a_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ticks = iter([0.0, 10.0, 20.0])
+    times = catchup._StageTimes()
+    progress = catchup._CatchUpProgress(
+        lambda: next(ticks), 5.0, 100, 0, _progress_state(), times
+    )
+    times.build, times.embed_wait, times.write = 3.0, 7.0, 1.0
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.catchup"):
+        progress.report("collection", _progress_state(), 10, "applied")
+        progress.report("collection", _progress_state(), 20, "applied")
+    first, second = _progress_lines(caplog)
+    assert "build 3 s, embed wait 7 s, write 1 s" in first
+    assert "busy: build 0 s, embed wait 0 s, write 0 s" in second
+
+
+@pytest.mark.unit
+def test_catch_up_progress_stage_timings_stay_when_no_line_is_due(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ticks = iter([0.0, 1.0])
+    times = catchup._StageTimes()
+    progress = catchup._CatchUpProgress(
+        lambda: next(ticks), 5.0, 100, 0, _progress_state(), times
+    )
+    times.build = 3.0
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.catchup"):
+        progress.report("collection", _progress_state(), 10, "applied")
+    assert not _progress_lines(caplog)
+    assert times.build == 3.0
+
+
+@pytest.mark.contract
+def test_catch_up_apply_fills_every_stage_timing_from_the_injected_clock(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = _world(tmp_path)
+    ticks = itertools.count()
+    # Every reading is one second later than the last, so each stage that reads the clock twice
+    # around its work is busy for at least a second, whatever the real time was.
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.catchup"):
+        _run(world, progress_seconds=0.0, window_pages=2, clock=lambda: float(next(ticks)))
+    applied = [line for line in _progress_lines(caplog) if "applied" in line]
+    match = re.search(r"build (\d+) s, embed wait (\d+) s, write (\d+) s", applied[0])
+    assert match is not None
+    assert all(int(seconds) >= 1 for seconds in match.groups())
 
 
 @pytest.mark.contract

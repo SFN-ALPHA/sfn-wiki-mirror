@@ -55,8 +55,9 @@ Non-obvious constraints of the engine:
   rule) touches nearly every page and shows as changed or renamed; a truncated target store shows
   as removed pages, and applying it would delete half the collection.
 * **Memory is bounded** (the embed unit has `MemoryMax=2G`): the list is streamed, a window holds
-  at most about `4 x embedding_batch` vectors (texts to embed plus moves, a few pages over), and
-  `windows_queued` windows exist at once.
+  at most about `_WINDOW_VECTORS` (1,024) vectors (texts to embed plus moves, a few pages over),
+  and `windows_queued` windows exist at once: 4 x 1,024 vectors of 1,024 floats held as Python
+  lists (about 32 KB each) is about 130 MB.
 * **A revision-only change is not listed.** A page whose text, title and disambiguation flag are
   unchanged needs no vector or payload work for search; its points keep the old `revision_id`,
   which no search path reads (the revision shown comes from the article store).
@@ -209,13 +210,21 @@ _SETTLE_SECONDS: Final = 60.0
 _AUDIT_PAGES: Final = 1_000
 
 #: Most listed pages in one window (the commit unit). A window closes sooner once it holds
-#: `_WINDOW_VECTOR_BATCHES` requests' worth of vectors: most changed pages need only a few
-#: embeddings (M5: 1.8 a changed page), so the full run's 64 articles would starve the embedder.
-_WINDOW_PAGES: Final = 256
+#: `_WINDOW_VECTORS` vectors: most changed pages need only a few embeddings, so the full run's 64
+#: articles would starve the embedder. Measured on 2026-11-29, an average listed page needed about
+#: 2.2 vectors (1,719,115 embedded + 294,610 moved over 918,564 listed pages), so a window closes
+#: by vectors at about 460 pages; 1,024 pages is above that, so the vector cap is what usually
+#: closes one. (It was 256 with a cap of 32 vectors: ~65,000 windows at ~0.2 s each paced the
+#: 3.5 h apply, which used ~0.5 CPU core.)
+_WINDOW_PAGES: Final = 1_024
 
-#: A window closes once it holds this many embedding requests' worth of vectors (`embedding_batch`
-#: texts each): texts to embed plus vectors read for moves, both held in memory until committed.
-_WINDOW_VECTOR_BATCHES: Final = 4
+#: A window closes once it holds this many vectors: texts to embed plus vectors read for moves,
+#: both held in memory until committed. The 2026-12-01 load test showed the embedding cluster
+#: takes 20 requests at once (5 bge-m3 copies x 4 slots, ~45-50k tokens/s). With `embedding_batch`
+#: 16 a 1,024-vector window is 64 requests, so the 4 queued windows keep the semaphore full. Memory:
+#: 4 windows x 1,024 vectors of 1,024 floats as Python lists (~32 KB each) is ~130 MB, under the
+#: embed unit's `MemoryMax=2G`.
+_WINDOW_VECTORS: Final = 1_024
 
 #: Listed pages whose held points are read by one scroll while a window is built: small enough
 #: that the pages read past the point where a window closes (and read again for the next) stay few.
@@ -1240,6 +1249,8 @@ class _Tuning:
     """The knobs of one run that tests turn: window sizes, the clock, the waiting and the log."""
 
     window_pages: int
+    #: A window closes once it holds this many vectors (`_WINDOW_VECTORS`).
+    window_vectors: int
     windows_queued: int
     clock: Callable[[], float]
     progress_seconds: float
@@ -1247,8 +1258,34 @@ class _Tuning:
     sleep: Callable[[float], Awaitable[None]]
 
 
+@dataclass
+class _StageTimes:
+    """Seconds the apply pipeline spent in each stage since the last progress line.
+
+    Each counter is busy time on the injected clock, not a share of the interval: the stages
+    overlap (a window is built while the previous one is written, and its embeddings are awaited
+    meanwhile), so they may sum to more than the interval. Compared across runs they show which
+    stage bounds the catch-up. Only the event loop's thread touches them.
+    """
+
+    #: Building windows: reconcile, scroll and the moves' retrieve, in a thread.
+    build: float = 0.0
+    #: A commit waiting for its window's embeddings.
+    embed_wait: float = 0.0
+    #: A commit writing to Qdrant: the upserts, payload updates and deletes.
+    write: float = 0.0
+
+    def reset(self) -> None:
+        """Start counting again from zero."""
+        self.build = self.embed_wait = self.write = 0.0
+
+
 class _CatchUpProgress:
-    """Writes a progress line at most every `interval` seconds: counts and rates, never text."""
+    """Writes a progress line at most every `interval` seconds: counts, rates and stage times.
+
+    Never text. The stage times (`_StageTimes`) are busy seconds since the previous line, and are
+    reset when a line is written.
+    """
 
     def __init__(
         self,
@@ -1257,8 +1294,9 @@ class _CatchUpProgress:
         total: int,
         done: int,
         state: _EmbedState,
+        times: _StageTimes,
     ) -> None:
-        """Start measuring from now.
+        """Start measuring from now, and zero the stage times.
 
         Args:
             clock: Monotonic seconds.
@@ -1266,16 +1304,19 @@ class _CatchUpProgress:
             total: Listed pages in all.
             done: Listed pages already done when this run began (a resume).
             state: The state when this run began.
+            times: The run's stage times, shared with the pipeline that fills them.
         """
         self._clock = clock
         self._interval = interval
         self._total = total
         self._done0 = done
+        self._times = times
+        times.reset()
         self._began = self._last_time = clock()
         self._last_written = _written(state)
 
     def report(self, name: str, state: _EmbedState, done: int, what: str) -> None:
-        """Log a line if the interval has passed: pages done, the work counts, rates, time left.
+        """Log a line if the interval has passed: pages done, counts, rates, stage times, time left.
 
         Args:
             name: The collection.
@@ -1296,7 +1337,8 @@ class _CatchUpProgress:
         )
         logger.info(
             "catch-up %s: %s %d of %d listed pages (%.1f%%); %d embedded, %d moved, %d kept, "
-            "%d deleted; %.0f passages/s over the last %.0f s; about %s left",
+            "%d deleted; %.0f passages/s over the last %.0f s; about %s left; busy: build %.0f s, "
+            "embed wait %.0f s, write %.0f s",
             name,
             what,
             done,
@@ -1309,7 +1351,11 @@ class _CatchUpProgress:
             (written - self._last_written) / span,
             span,
             left,
+            self._times.build,
+            self._times.embed_wait,
+            self._times.write,
         )
+        self._times.reset()
         self._last_time = now
         self._last_written = written
 
@@ -1339,6 +1385,8 @@ class _Context:
     #: Listed pages done in the apply phase, counting those done before a resume.
     pages_done: int = 0
     progress: _CatchUpProgress | None = None
+    #: Busy seconds per stage since the last progress line; see `_StageTimes`.
+    times: _StageTimes = field(default_factory=_StageTimes)
 
 
 @dataclass
@@ -1479,10 +1527,10 @@ def _build_window(ctx: _Context, entries: _Entries) -> _Window | None:
 
     Runs in a thread. Takes pages in blocks of `_SCROLL_PAGES`, reading what Qdrant holds for each
     block in one scroll, and closes the window at `window_pages` pages or once it holds
-    `_WINDOW_VECTOR_BATCHES x embedding_batch` vectors, giving back the pages of a block it did
-    not use together with the points already read for them. Then one retrieve reads the vector of
-    every move's source, before any write of the window (a source may be overwritten or deleted
-    by the window itself).
+    `window_vectors` vectors (`_WINDOW_VECTORS`, 1,024: about 32 MB as Python lists, and four
+    windows exist at once), giving back the pages of a block it did not use together with the
+    points already read for them. Then one retrieve reads the vector of every move's source,
+    before any write of the window (a source may be overwritten or deleted by the window itself).
 
     Args:
         ctx: The run's handles.
@@ -1494,7 +1542,7 @@ def _build_window(ctx: _Context, entries: _Entries) -> _Window | None:
     Raises:
         EmbedError: A move's source point is gone or its vector is malformed.
     """
-    cap = _WINDOW_VECTOR_BATCHES * ctx.config.embedding_batch
+    cap = ctx.tuning.window_vectors
     window = _Window()
     while window.pages < ctx.tuning.window_pages and window.vectors < cap:
         block = entries.take(min(_SCROLL_PAGES, ctx.tuning.window_pages - window.pages))
@@ -1657,7 +1705,9 @@ async def _run_windows(ctx: _Context, entries: Iterator[_Entry], *, advance: boo
     commits = _Commits(ctx, advance=advance)
     try:
         while True:
+            began = ctx.tuning.clock()
             window = await asyncio.to_thread(_build_window, ctx, stream)
+            ctx.times.build += ctx.tuning.clock() - began
             if window is None:
                 break
             window.tasks = _start_requests(
@@ -1683,7 +1733,9 @@ async def _commit(ctx: _Context, window: _Window, *, advance: bool) -> None:
     Raises:
         EmbedError: The vectors do not match the passages; nothing of this window was written.
     """
+    waiting = ctx.tuning.clock()
     replies = await asyncio.gather(*window.tasks)
+    ctx.times.embed_wait += ctx.tuning.clock() - waiting
     vectors = [vector for reply in replies for vector in reply]
     if len(vectors) != len(window.embed_ids):
         # The client checks every reply; this guards a custom embedder, because zipping short
@@ -1702,6 +1754,7 @@ async def _commit(ctx: _Context, window: _Window, *, advance: bool) -> None:
     )
     # In threads: a write can wait a minute on Qdrant's optimizer, and the requests of the
     # windows behind this one must keep flowing meanwhile.
+    writing = ctx.tuning.clock()
     for first in range(0, len(points), _UPSERT_POINTS):
         batch = points[first : first + _UPSERT_POINTS]
         await asyncio.to_thread(
@@ -1740,6 +1793,7 @@ async def _commit(ctx: _Context, window: _Window, *, advance: bool) -> None:
             ),
             "delete",
         )
+    ctx.times.write += ctx.tuning.clock() - writing
     if advance:
         _advance(ctx, window)
 
@@ -1793,6 +1847,7 @@ async def _apply(ctx: _Context) -> None:
         ctx.header.total,
         ctx.pages_done,
         ctx.state,
+        ctx.times,
     )
     logger.info(
         "catch-up %s: applying %d listed pages, %d already done",
@@ -1944,7 +1999,12 @@ async def _verify(ctx: _Context) -> int:
     """
     done = 0
     progress = _CatchUpProgress(
-        ctx.tuning.clock, ctx.tuning.progress_seconds, ctx.header.total, done, ctx.state
+        ctx.tuning.clock,
+        ctx.tuning.progress_seconds,
+        ctx.header.total,
+        done,
+        ctx.state,
+        ctx.times,
     )
     logger.info("catch-up %s: verifying %d listed pages", ctx.name, ctx.header.total)
     with contextlib.closing(_iter_list(ctx.list_path)) as entries:
@@ -2105,6 +2165,7 @@ async def run_catch_up(
     dry_run: bool = False,
     clock: Callable[[], float] = time.monotonic,
     window_pages: int = _WINDOW_PAGES,
+    window_vectors: int = _WINDOW_VECTORS,
     windows_queued: int = _WINDOWS_QUEUED,
     progress_seconds: float = _PROGRESS_SECONDS,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -2127,6 +2188,7 @@ async def run_catch_up(
         dry_run: Plan, log the counts and return, writing nothing (no list, no state).
         clock: Monotonic seconds, for progress lines and the report.
         window_pages: Most listed pages in one window.
+        window_vectors: Vectors (texts to embed plus moves) at which a window closes.
         windows_queued: Windows that may be in progress at once.
         progress_seconds: Seconds between progress lines.
         sleep: Awaited for `_SETTLE_SECONDS` once, between a clean verify and recording the
@@ -2171,7 +2233,7 @@ async def run_catch_up(
             seconds=clock() - began,
             dry_run=dry_run,
         )
-    tuning = _Tuning(window_pages, windows_queued, clock, progress_seconds, sleep)
+    tuning = _Tuning(window_pages, window_vectors, windows_queued, clock, progress_seconds, sleep)
     old_store = _open_old_store(config, state.applied_snapshot)
     try:
         return await _catch_up(

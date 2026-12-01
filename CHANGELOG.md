@@ -112,6 +112,15 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Changed
 
+- The catch-up's windows are bigger, and its progress line says where the time goes. The first catch-up (2026-11-29)
+  took about 3.5 hours and was latency-bound: it used about half a core and built some 65,000 windows of at most 32
+  vectors, about 0.2 s each, which kept at most 16 embedding requests open while the embedding cluster takes 20 at once
+  (measured 2026-12-01). A window now closes at 1,024 vectors or 1,024 pages (it was 32 vectors or 256 pages), about
+  130 MB for the four windows in flight; the commit order, the write order and the checkpoint are unchanged. The
+  apply and verify progress lines now end with the busy seconds of the last interval spent building windows, waiting
+  for embeddings and writing to Qdrant (the stages overlap, so they are not shares), so the next run shows what bounds
+  it. A load test of the embedding cluster (five bge-m3 nodes) measured 45-50k tokens/s, about 210-240 real passages a
+  second; OPERATIONS records it and the settings that use it.
 - Documentation brought up to date after the first semantic catch-up (October to November, 2026-11-29): the README
   says plainly what the project is for and where it stands, and the other docs drop statements the catch-up, the
   November snapshot and the measured figures had made stale. OPERATIONS adds Qdrant's storage on its own 16K ZFS

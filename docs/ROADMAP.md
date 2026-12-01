@@ -361,9 +361,11 @@ Its plan took 6 min 15 s and listed 19,602 added, 8,358 removed, 888,717 changed
 disambiguation-only pages, over a base of 41,590,915 points. The apply took about 3.5 hours (1,719,115 embedded,
 294,610 moved, 6,005,866 kept, 81,570 deleted), verify about 5 minutes, and the collection ended at exactly
 41,709,533 points, the keyword index's passage count; it was paused twice and resumed from its checkpoint each time.
-**What it taught, for the next catch-up:** (1) the apply is paced by the catch-up building and committing one small
-window at a time, so the embedding cluster sits idle between requests; building several windows at once is the next
-speed-up. (2) 76% of the writes only change the article's hash; a per-passage hash would skip them (D14). (3) Qdrant
+**What it taught, for the next catch-up:** (1) the apply was paced by small windows (at most 32 vectors, about 65,000
+of them) that kept at most about 16 embedding requests open, and by the three bge-m3 nodes then serving, which were
+near their capacity. Windows now hold 1,024 vectors (2026-12-01), and a load test of the five-node cluster measured
+45-50k tokens/s, about 210-240 passages/s: about 2 hours for a month like November, after which the cluster is the
+limit. The progress line now reports the busy time of each stage, to show what bounds the next run. (2) 76% of the writes only change the article's hash; a per-passage hash would skip them (D14). (3) Qdrant
 on a 16K dataset reads 3 to 3.5 times less from disk ([OPERATIONS.md](OPERATIONS.md#memory-and-disk-guidance)). (4)
 After the apply, Qdrant's memory stays high until its optimizer finishes, and under the 24G cap every search timed out
 until the cap was raised for a while ([OPERATIONS.md](OPERATIONS.md#the-monthly-catch-up)); the catch-up should
