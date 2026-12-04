@@ -27,6 +27,7 @@ only the conclusion, and say what was accepted as a cost.
 | [D15](#d15) | 2026-12-03 | The semantic catch-up runs by itself after each successful build: Qdrant's memory cap is borrowed for the run, and semantic search waits for `green` (the borrow and the wait superseded by D17) |
 | [D16](#d16) | 2026-12-03 | The catch-up writes kept payloads by page, keeps legacy points legacy, and prepares pages in parallel |
 | [D17](#d17) | 2026-12-04 | Semantic search is ready when nothing significant is left to index; Qdrant keeps 28G outside builds; the optimizer gets 8 threads |
+| [D18](#d18) | 2026-12-04 | Qdrant 1.12.6, because 1.12.4 loses deletes made during an optimization; a repair sweep and a count check guard the data |
 
 <a id="d1"></a>
 ## D1 - 2026-10-16 - A local Wikipedia mirror
@@ -1045,3 +1046,65 @@ each.
   ([OPERATIONS.md](OPERATIONS.md#changing-qdrants-configuration)).
 * **Known wording gap:** `wiki-mirror status` still words a `yellow` collection as "building its search graph", even
   when search is on.
+
+<a id="d18"></a>
+## D18 - 2026-12-04 - Qdrant 1.12.6, because 1.12.4 loses deletes made during an optimization
+
+**Context.** The graceful Qdrant restart of 2026-12-04 07:12 (to load D17's optimizer budget) changed the semantic
+collection: one segment of 3,937,617 vectors went from 3,651,114 live points to 3,657,252 (+6,138), the newest segment,
+of 2,118,111, went from 0 deleted to 2,367, and the exact count rose from the 41,848,746 the catch-up had verified at
+01:18 to 41,852,517 (+3,771). Nothing had written to the collection since 01:12. Both keyword collections kept their
+exact counts. The evidence and the investigation are summarised here; the source references are at tag v1.12.4.
+
+* **The cause is a Qdrant 1.12.4 bug, fixed in 1.12.5.** Writes made to a segment while the optimizer rebuilds it are
+  applied to the new segment as deletes carrying that segment's own version, which does not move it past its persisted
+  version, so its flush returns early and the deletion marks stay in memory (`segment_optimizer.rs`, `entry.rs`
+  `flush`, the immutable id tracker's buffered updates); the WAL had already been truncated past those operations. Any
+  later restart, graceful or not, loses them. At load, the de-duplication of points found in two segments compares
+  versions wrongly and can delete the newest copy. Qdrant 1.12.5 fixed both: "fix proxy segment not using correct point
+  versions when propagating point deletes" (#5573) and "fix point deduplication on start potentially removing newest
+  point version" (#5585), with four related fixes (#5527-#5531, #5543, #5553, #5557), all in its release notes.
+* **Every write counts**: a delete, an upsert over an existing id, a move's source, and a payload update of a kept
+  point all go through the proxy segment while its segment is optimized. The catch-up of 2026-12-03 wrote for hours
+  while Qdrant vacuumed, which is the trigger. The restart at 23:11 the evening before very likely did the same and
+  was repaired unseen by that run's verify of the listed pages, which is why its exact count matched at 01:18.
+* **What the damaged points hold** (inferred from the source, with high confidence; the repair's dry run measures it):
+  the lost deletes had also cleared the payload, durably, so a resurrected point has an empty payload, a `page_id`
+  payload-index entry under its old page, and its old vector. Search never serves their text: a stale payload or a
+  page the store lacks is dropped by the `text_hash` and store checks, and an empty or partial payload is dropped too
+  (review found on 2026-12-04 that it raised, a 500 for the whole query, until `search._hit_of` was added; one warning
+  per query counts them). But 2,367 passages whose current copy was deleted at load are missing from semantic results,
+  and the 3,771 extra points break the next catch-up's base count, whose only way out was `embed --full`.
+
+**Decision.**
+
+* **Qdrant 1.12.6** (`QDRANT_VERSION` in `deploy/install.sh`, sha256 `38f12b8f...cdcd`, downloaded twice on 2026-12-04):
+  the last patch of 1.12, so the same storage format and the same client (`qdrant-client` 1.12.x); its own notes add
+  `fsync` on flushes and atomic writes of quantization and mmap metadata (#5627-#5629). The 1.12.4 -> 1.12.6 hop was
+  rehearsed losslessly on 2026-12-03 (counts, aliases, payloads, vectors, both kinds of search). The installer leaves
+  another version in place, so the box is moved by hand.
+* **Upgrade before repairing**: a repair on 1.12.4 writes while the optimizer runs and would be exposed to the same
+  bug at the next restart. The restart for the upgrade is safe from it: the segments the vacuum built after the writes
+  stopped carry no lost marks, and the damaged segment was read back from disk at the 07:12 restart.
+* **`wiki-mirror embed-now --repair`** sweeps the whole semantic collection by point id (the change list was deleted
+  when the catch-up completed, and a resurrected point cannot be found through its payload), derives each point's page
+  from its id, deletes what should not exist and rewrites what is not provably right, then requires the exact count
+  again ([OPERATIONS.md](OPERATIONS.md)).
+* **The maintenance job compares exact counts with the states** after a Qdrant restart and every few hours, and health
+  is `degraded` on a mismatch, so a drift shows within the day and not at the next month's catch-up.
+
+**Alternatives considered.**
+
+* **The full staged upgrade to 1.20.3 now.** Rejected for now: nine hops, a storage migration with the API down, and
+  no speed gain measured (D16); 1.12.6 removes this bug with one restart.
+* **Restart only after a vacuum to `deleted_threshold` 0.01 has rebuilt every segment** (the investigation's rule for
+  staying on 1.12.4). Rejected: hours of optimizer time before every restart, an operator rule no one follows at 23:00
+  with a service down.
+* **`embed --full`.** Rejected: three days of embedding to fix about 6,000 points.
+
+**Consequences.**
+
+* **The installer's pin moves**, and boxes on 1.12.4 are told so (`install_qdrant` warns about another version).
+* **Until a box is on 1.12.6**, do not restart Qdrant after a write run without running `embed-now --repair --dry-run`
+  afterwards.
+* **The repair rewrites the damaged points** with the current vectors; its cost is a read of every point's payload.

@@ -11,6 +11,29 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Added
 
+- **`wiki-mirror embed-now --repair [--dry-run]`** ([D18](docs/DECISIONS.md#d18),
+  [docs/OPERATIONS.md](docs/OPERATIONS.md#a-point-count-that-differs-from-its-state)): brings the semantic collection
+  back, in place and in hours, to exactly the points the article store of its `applied_snapshot` gives. It sweeps every
+  point by id (a point's page is read from its id, never its payload), deletes what should not exist, rewrites what is not
+  provably made from the passage's text, and ends on the exact count, which it records. It is checkpointed (`repair_*`
+  state fields) and idempotent, refuses on a store whose article count is off by more than 1% and stops past 500,000
+  embeddings or deletions. `--repair --dry-run` writes nothing and says what is wrong. Its cost is estimated at two to
+  three hours and not yet measured.
+- **Count drift shows in health within the day** ([D18](docs/DECISIONS.md#d18)). The maintenance job takes the exact
+  point count of the two served collections (every 12 hours, after each start of Qdrant, and when a state's promise
+  changes), and health turns `degraded` with a fixed sentence when one differs from what its state says; the semantic
+  sentence names `wiki-mirror embed-now --repair`. The maintenance record is schema 3 and carries `counts`
+  ([docs/API.md](docs/API.md#get-v1wikihealth)). Health compares and never counts.
+- **A repair that stopped shows in health** ([docs/API.md](docs/API.md#get-v1wikihealth)). While a repair is pending the
+  state promises no count, so the count check cannot see the collection and a refused or killed repair would have left
+  health `ok` for good. Health now turns `degraded` ("a repair of the semantic index was started and has written
+  nothing for N hours ...") when the semantic state has `repair_phase` set and was last written more than
+  `REPAIR_STALLED_HOURS` (2) ago; a running repair writes it every window.
+- **The repair and the catch-up refuse a Qdrant older than 1.12.5** ([D18](docs/DECISIONS.md#d18)): exit 2, nothing
+  written, with the version in the message; a version that is not `major.minor.patch` is refused too, and a dry run only
+  warns. Qdrant 1.12.4 loses deletes and writes applied while a segment is optimized, so a run written into it would
+  be exposed to the damage it repairs: upgrade first. Until the box is upgraded the catch-up after a monthly build
+  refuses.
 - **`wiki-mirror` is found from `pct enter`.** The installer and every update now also link the command at
   `/usr/sbin/wiki-mirror`, which is on the PATH of that shell (`/usr/local/bin` is not); an existing box gets the link
   at its next update. The `exec bash -l` workaround is gone from the docs.
@@ -120,6 +143,13 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Changed
 
+- **Qdrant 1.12.6 replaces 1.12.4** ([D18](docs/DECISIONS.md#d18), `deploy/install.sh`). Qdrant 1.12.4 loses the
+  deletes (and the writes that delete a point's old copy) made to a segment while it is optimized: they are never
+  flushed, so a restart brings the points back, and its de-duplication at load can drop the newest copy of a point. It
+  cost the box 3,771 resurrected points and 2,367 missing ones on 2026-12-04. 1.12.5 fixed both; 1.12.6 is the last
+  patch of 1.12, with the same storage format and client. The installer does not replace another version it finds, so
+  an existing box is moved by hand ([docs/OPERATIONS.md](docs/OPERATIONS.md#changing-qdrants-version)); until it is,
+  run `embed-now --repair --dry-run` after a Qdrant restart that follows a write run.
 - **Semantic search is ready when nothing significant is left to index** ([D17](docs/DECISIONS.md#d17)), not when
   Qdrant reports `green`. After the November to December catch-up every point was indexed within the hour, but the
   collection stayed `yellow` for about 5 more hours while Qdrant vacuumed old segments (rewriting those with over 20%
@@ -208,6 +238,13 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Fixed
 
+- **`semantic` and `hybrid` search no longer fail with `500 internal` on a point with an empty or partial payload**
+  (found in review, 2026-12-04; [D18](docs/DECISIONS.md#d18)). Qdrant 1.12.4 gave deleted points back with no
+  payload, and one of them among a query's top passages raised `KeyError` for the whole query. A point without an
+  integer `page_id`, `chunk` or `text_hash` is now dropped before ranking, in every mode, and the query answers from the
+  rest with one warning per query that counts them (never a query or text). `embed-now --repair` removes the points.
+- The maintenance job's exact counts wait up to 120 s instead of 60 s (`QDRANT_TIMEOUT_SECONDS`): the count of the
+  keyword collection took 26 s warm, and the job counts right after Qdrant starts, with its caches cold.
 - The maintenance job's tests set their own free-disk floor instead of reading the machine's, so they no longer fail
   on a host with little free disk.
 - Opening a file that is not a SQLite database as a read-only article store now fails with `StoreError` ("is not an
@@ -240,6 +277,11 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Documented
 
+- **The README is rewritten** to say what the project is for, how it works and where it stands, and
+  [docs/PERFORMANCE.md](docs/PERFORMANCE.md) is new: where the time goes on the reference box, with every figure
+  marked measured or estimated, and what to tune first.
+- How to change Qdrant's version, the repair, and the exact counts ([docs/OPERATIONS.md](docs/OPERATIONS.md#changing-qdrants-version),
+  [D18](docs/DECISIONS.md#d18)).
 - The measured memory breakdown of the in-RAM layout, the 2026-10-23 incident, the alternatives and the order of
   fallbacks if cold semantic search is too slow ([D8](docs/DECISIONS.md#d8)).
 - The measurement behind the 10 GB segment cap, Qdrant 1.12.4's merge rule, the transient disk and heap of the merge,

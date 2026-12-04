@@ -22,7 +22,9 @@
 # after a build can never begin a days-long full run, and on a box without a semantic index it is
 # a no-op. `wiki-mirror embed-now` always writes /run/wiki-mirror/embed.args (root-owned) before
 # it starts the unit: `EMBED_ARGS=` for a plain run (a catch-up, a full first run or the resume of
-# an unfinished one) and `EMBED_ARGS=--full` for `--full`. systemd reads the file as root, before
+# an unfinished one), `EMBED_ARGS=--full` for `--full` and `EMBED_ARGS=--repair` for `--repair`
+# (the sweep that fixes a collection whose point count no longer matches its state, hours; a retry
+# after a failure resumes it). systemd reads the file as root, before
 # it drops to the user, so the unit's sandbox does not matter, and a variable from an
 # EnvironmentFile= wins over the same one from Environment= (systemd.exec), so the file overrides
 # the default whichever line comes first. `$EMBED_ARGS` in ExecStart is unquoted on purpose:
@@ -98,8 +100,8 @@ WorkingDirectory=/var/lib/wiki-mirror
 EnvironmentFile=-/etc/wiki-mirror/embedding.env
 # What a start with no argument file runs: a catch-up or nothing (see the header).
 Environment=EMBED_ARGS=--catch-up-only
-# `embed-now`'s argument, always written by it (`EMBED_ARGS=` or `EMBED_ARGS=--full`); it
-# overrides the default above. Absent means the default.
+# `embed-now`'s argument, always written by it (`EMBED_ARGS=`, `EMBED_ARGS=--full` or
+# `EMBED_ARGS=--repair`); it overrides the default above. Absent means the default.
 EnvironmentFile=-/run/wiki-mirror/embed.args
 ExecStart=/opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror embed $EMBED_ARGS
 # Forget the argument file once a run has succeeded, so the next start (the one after the next

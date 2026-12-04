@@ -137,6 +137,8 @@ __all__ = [
     "semantic_index_complete",
     "semantic_index_info",
     "semantic_payload",
+    "semantic_recorded_passages",
+    "semantic_repair_stamp",
     "semantic_state_file",
 ]
 
@@ -399,6 +401,73 @@ def semantic_index_info(
         chunker=state.chunker,
         catchup_target=state.catchup_target,
     )
+
+
+def semantic_recorded_passages(
+    data_dir: Path, collection: str, *, quiet: bool = False
+) -> int | None:
+    """The point count the state of semantic collection `collection` promises, or None.
+
+    The maintenance job takes an exact count of the served collection every so often and health
+    compares it with this (docs/OPERATIONS.md, "A point count that differs from its state"): a
+    collection that holds another number than its run recorded was changed or damaged since, as
+    Qdrant 1.12.4's restart of 2026-12-04 did (deleted points came back).
+
+    Args:
+        data_dir: The service's local data directory.
+        collection: A collection name, normally `wikipedia_semantic_<born>`.
+        quiet: Do not log an unreadable state file (health looks on every poll).
+
+    Returns:
+        `passages` of the state when it holds a promise right now: the run is complete and no
+        catch-up or repair is pending, so the count is the one the last run verified. None for a
+        name this module does not create, an absent or unreadable state, and for a collection a
+        run is changing (its count moves, and the stale `passages` says nothing about it).
+    """
+    found = _OWN_COLLECTION.fullmatch(collection)
+    if found is None:
+        return None
+    born = found[1]
+    state = _read_state(semantic_state_file(data_dir, born), born, quiet=quiet)
+    if state is None or not state.complete or state.catchup_target or state.repair_phase:
+        return None
+    return state.passages
+
+
+def semantic_repair_stamp(data_dir: Path, collection: str, *, quiet: bool = False) -> float | None:
+    """When a pending repair of semantic collection `collection` last wrote its state, or None.
+
+    While a repair is pending the state promises no count (`semantic_recorded_passages`), so the
+    health check of the point count is blind to it; this is what lets health say so when nothing
+    is carrying the repair on. A running repair writes its state after every window, within
+    seconds to minutes, so a stamp hours old is a repair that was refused, killed or left. Health
+    reads the stamp, not the build lock, because the API user does not open the lock file and an
+    embed run, unlike a build, writes no build state (docs/OPERATIONS.md, "A point count that
+    differs from its state").
+
+    Args:
+        data_dir: The service's local data directory.
+        collection: A collection name, normally `wikipedia_semantic_<born>`.
+        quiet: Do not log an unreadable state file (health looks on every poll).
+
+    Returns:
+        The state file's modification time, in seconds since the epoch, when a repair is pending
+        (`repair_phase` is set). None for a name this module does not create, an absent or
+        unreadable state, no repair pending, and a file that cannot be examined: no clock is no
+        evidence.
+    """
+    found = _OWN_COLLECTION.fullmatch(collection)
+    if found is None:
+        return None
+    born = found[1]
+    path = semantic_state_file(data_dir, born)
+    state = _read_state(path, born, quiet=quiet)
+    if state is None or not state.repair_phase:
+        return None
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
 
 
 def passage_embedding_text(article: Article, chunk: Chunk) -> str:
@@ -754,6 +823,25 @@ class _EmbedState:
     catchup_moved: int = 0
     catchup_kept: int = 0
     catchup_deleted: int = 0
+    #: `"sweep"` while a repair (`catchup.run_repair`) is bringing the collection back to exactly
+    #: what the store of `applied_snapshot` says it holds; empty when none is pending. Set when
+    #: the repair starts, cleared when it finishes. A pending repair blocks a catch-up.
+    repair_phase: str = ""
+    #: Repair checkpoint: every page with a page id at or below this is done, the points of pages
+    #: the store does not have included; -1 before the first window.
+    repair_last_page_id: int = -1
+    #: What the point count must be at the checkpoint: the passages the store's text gives every
+    #: page done (`catchup.PageOps.passages`). Counted from text, so it is the same on a repeat.
+    repair_expected: int = 0
+    #: Counters for the log and the final report, cumulative over every pass of the sweep: pages
+    #: done, pages that needed any write, vectors embedded, vectors moved to another point id,
+    #: points kept under their id (payload rewritten) and points deleted.
+    repair_pages: int = 0
+    repair_fixed: int = 0
+    repair_embedded: int = 0
+    repair_moved: int = 0
+    repair_kept: int = 0
+    repair_deleted: int = 0
 
     def as_json(self) -> str:
         """The state file's contents."""
@@ -780,6 +868,15 @@ class _EmbedState:
                 "catchup_moved": self.catchup_moved,
                 "catchup_kept": self.catchup_kept,
                 "catchup_deleted": self.catchup_deleted,
+                "repair_phase": self.repair_phase,
+                "repair_last_page_id": self.repair_last_page_id,
+                "repair_expected": self.repair_expected,
+                "repair_pages": self.repair_pages,
+                "repair_fixed": self.repair_fixed,
+                "repair_embedded": self.repair_embedded,
+                "repair_moved": self.repair_moved,
+                "repair_kept": self.repair_kept,
+                "repair_deleted": self.repair_deleted,
             }
         )
 
@@ -1474,6 +1571,16 @@ def _read_state(path: Path, born: str, *, quiet: bool = False) -> _EmbedState | 
             catchup_moved=int(raw.get("catchup_moved", 0)),
             catchup_kept=int(raw.get("catchup_kept", 0)),
             catchup_deleted=int(raw.get("catchup_deleted", 0)),
+            # Likewise for the repair fields: absent means "no repair pending".
+            repair_phase=str(raw.get("repair_phase") or ""),
+            repair_last_page_id=int(raw.get("repair_last_page_id", -1)),
+            repair_expected=int(raw.get("repair_expected", 0)),
+            repair_pages=int(raw.get("repair_pages", 0)),
+            repair_fixed=int(raw.get("repair_fixed", 0)),
+            repair_embedded=int(raw.get("repair_embedded", 0)),
+            repair_moved=int(raw.get("repair_moved", 0)),
+            repair_kept=int(raw.get("repair_kept", 0)),
+            repair_deleted=int(raw.get("repair_deleted", 0)),
         )
     except FileNotFoundError:
         return None

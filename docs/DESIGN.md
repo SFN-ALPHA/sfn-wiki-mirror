@@ -206,7 +206,7 @@ step 6, D14), run by hand; [ROADMAP.md](ROADMAP.md) has the rest.
 
 - **The container:** hostname `wikipedia-mirror`, an address reserved in the router's DHCP server, Debian 12, 6 vCPU,
   8 GB RAM at the time (24 vCPU and 32 GB since 2026-11-27), 150 GB local disk. Debian 12 ships Python 3.11 only, so the installer builds 3.13 from
-  source. Qdrant 1.12.4.
+  source. Qdrant 1.12.4 then; 1.12.6 since 2026-12-04 ([D18](DECISIONS.md#d18)).
 - **The snapshot:** `enwiki_namespace_0` dated 2026-10-01, 7,338,688 records, 151 GB compressed in 435 chunks of
   236-372 MB. One chunk downloaded in 6 s and unpacks to 2.1 GB of NDJSON (HTML and wikitext per article).
   Rendered HTML per article: median 70K characters, 90th percentile 226K, largest 1.0M.
@@ -576,6 +576,7 @@ It runs at background priority on whichever nodes are awake, so a monthly update
 | Chunker fingerprint | Both indexes | Build beside, then move the alias. The semantic index needs about 85 GB of headroom for this |
 | Embedding model | The semantic index | Build beside, then move the alias |
 | The audit fails | The damaged index | Build beside, then move the alias |
+| The semantic collection's point count differs from its state (a lost write, as Qdrant 1.12.4 lost on 2026-12-04) | Nothing: the collection is repaired in place | `wiki-mirror embed-now --repair` ([D18](DECISIONS.md#d18)), in hours; the maintenance job's exact count shows the drift in health. `--full` (days) only if the repair refuses. A damaged keyword index is still only rebuilt |
 
 ### 12.8 Phases and measurements
 

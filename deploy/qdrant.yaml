@@ -1,4 +1,6 @@
-# Qdrant 1.12.4 settings for the mirror's LXC (24 vCPU, 32 GB RAM, 8 GB at the least; local SSD).
+# Qdrant 1.12.6 settings for the mirror's LXC (24 vCPU, 32 GB RAM, 8 GB at the least; local SSD).
+# The source behind the comments below was read at tag v1.12.4; 1.12.5 and 1.12.6 are
+# data-consistency fixes and change none of the settings or the CPU-budget rules quoted here.
 #
 # Installed by install.sh to /etc/wiki-mirror/qdrant.yaml and read by
 # wiki-mirror-qdrant.service (`--config-path`). Only keys that differ from Qdrant's

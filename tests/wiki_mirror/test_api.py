@@ -13,7 +13,11 @@ semantic_unavailable, never keyword results, never the key or the query), and he
 `search_modes` and `searchable_reason`. The causes that turn health `degraded` for a person to act
 on (docs/DECISIONS.md D12): a held, failed or rolled-back code update, a deferral past
 `UPDATE_DEFERRED_DAYS` and a build silent for `BUILD_STALLED_HOURS`, each with its boundary, its
-clearing, its one log line each way, and the reading of a missing or invalid time as unknown. One
+clearing, its one log line each way, and the reading of a missing or invalid time as unknown; and a
+served collection that holds another number of points than its state says, as the maintenance job
+counted it (a count for another promise, for a run in progress or while a build runs is ignored,
+and health never counts), and a pending repair that has written nothing for
+`REPAIR_STALLED_HOURS`, which the count check cannot see. One
 test drives the route through every embedding failure that logs (busy, rejected, bad_reply,
 unreachable, breaker_open), with the key and the question in the fake server's own error text and
 every logger at DEBUG, and finds neither in a log line or a reply.
@@ -62,6 +66,7 @@ from wiki_mirror.api import (
     BUILD_STALLED_HOURS,
     MAINTENANCE_STALE_MINUTES,
     QDRANT_CRASH_REPORT_HOURS,
+    REPAIR_STALLED_HOURS,
     SEMANTIC_BEHIND_DAYS,
     STALE_AFTER_DAYS,
     UPDATE_DEFERRED_DAYS,
@@ -2512,3 +2517,270 @@ def test_health_semantic_index_current_is_ok_however_long_the_snapshot_has_serve
 ) -> None:
     report = _behind_report(tmp_path, frozen_clock, timedelta(days=10), caught_up=True)
     assert (report["status"], report["reasons"]) == ("ok", [])
+
+
+# -- a collection that holds another number of points than its state says --------------------------
+#
+# Qdrant 1.12.4 gave deleted points back on a restart (2026-12-04) and nothing said so until the
+# next catch-up refused at its base count. The maintenance job counts the served collections
+# exactly and records each count with the number the state promised; health compares, and never
+# counts itself.
+
+_LEXICAL = "wikipedia_lexical_20261001"
+
+
+@dataclass
+class _DriftBox:
+    """A box serving October with a semantic index, a fresh maintenance record, and its health."""
+
+    health: ServiceHealth
+    served: ServedSnapshot
+    config: MirrorConfig
+    #: The build state health reads; a test may change its phase.
+    build: FakeStateStore
+    #: The number of points each collection's state promises.
+    lexical: int
+    semantic: int
+
+    def write_counts(self, *counts: dict[str, Any]) -> None:
+        """Replace the record's counts with these (the fixture record is otherwise untouched)."""
+        path = self.config.data_dir / "state" / "maintenance.json"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["counts"] = list(counts)
+        path.write_text(json.dumps(record), encoding="utf-8")
+
+    def change_semantic_state(self, **changes: object) -> None:
+        """Change fields of the semantic collection's state, as a run in progress does."""
+        path = semantic_state_file(self.config.data_dir, "20261001")
+        state = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({**state, **changes}), encoding="utf-8")
+
+    def written(self, ago: timedelta) -> None:
+        """Make the semantic state file's time `ago` before the health clock's (negative: after)."""
+        path = semantic_state_file(self.config.data_dir, "20261001")
+        stamp = (_RAN_AT + timedelta(minutes=5) - ago).timestamp()
+        os.utime(path, (stamp, stamp))
+
+
+def _count_entry(collection: str, exact: int, expected: int) -> dict[str, Any]:
+    """A count as the maintenance record holds it, taken just before the record was written."""
+    return {
+        "collection": collection,
+        "exact": exact,
+        "expected": expected,
+        "at": _stamp(_RAN_AT),
+        "invocation_id": "eca45b0334914a06bc0c80efc9d8cb79",
+    }
+
+
+@pytest.fixture
+def drift(tmp_path: Path, frozen_clock: FrozenClock) -> Iterator[_DriftBox]:
+    """A drift box whose record holds no counts yet: October served, semantic index complete."""
+    served, qdrant, settings = served_over(
+        tmp_path, _articles(), clock=frozen_clock.monotonic, semantic=FakeEmbeddingServer()
+    )
+    _write_maintenance(tmp_path, ran_at=_RAN_AT)
+    build = FakeStateStore(FakeState(phase="serving"))
+    health = ServiceHealth(
+        settings,
+        served,
+        qdrant,
+        state_reader=build.read,
+        clock=_Clock(_RAN_AT + timedelta(minutes=5)),
+    )
+    promised = {
+        name: json.loads(path.read_text(encoding="utf-8"))["passages"]
+        for name, path in (
+            ("lexical", settings.data_dir / "state" / "index_lexical_20261001.json"),
+            ("semantic", semantic_state_file(settings.data_dir, "20261001")),
+        )
+    }
+    box = _DriftBox(health, served, settings, build, promised["lexical"], promised["semantic"])
+    box.write_counts()
+    try:
+        yield box
+    finally:
+        served.close()
+
+
+def test_health_a_semantic_collection_holding_more_than_its_state_says_is_degraded(
+    drift: _DriftBox,
+) -> None:
+    held = drift.semantic + 3_771  # the live drift
+    drift.write_counts(_count_entry(_SEMANTIC, held, drift.semantic))
+    report = drift.health()
+    assert report["status"] == "degraded"
+    assert report["reasons"] == [
+        f"the semantic index holds {held:,} points but its state says {drift.semantic:,}; "
+        "run wiki-mirror embed-now --repair (docs/OPERATIONS.md)"
+    ]
+
+
+def test_health_a_keyword_collection_holding_another_number_than_its_state_says_is_degraded(
+    drift: _DriftBox,
+) -> None:
+    drift.write_counts(_count_entry(_LEXICAL, drift.lexical - 2, drift.lexical))
+    report = drift.health()
+    assert report["status"] == "degraded"
+    assert report["reasons"] == [
+        f"the keyword index holds {drift.lexical - 2:,} points but its state says "
+        f"{drift.lexical:,}; it was damaged since it was built (docs/OPERATIONS.md)"
+    ]
+
+
+def test_health_both_collections_drifting_give_two_reasons(drift: _DriftBox) -> None:
+    drift.write_counts(
+        _count_entry(_LEXICAL, drift.lexical + 1, drift.lexical),
+        _count_entry(_SEMANTIC, drift.semantic - 1, drift.semantic),
+    )
+    report = drift.health()
+    assert report["status"] == "degraded"
+    assert len(report["reasons"]) == 2
+
+
+def test_health_counts_that_equal_their_states_are_ok(drift: _DriftBox) -> None:
+    drift.write_counts(
+        _count_entry(_LEXICAL, drift.lexical, drift.lexical),
+        _count_entry(_SEMANTIC, drift.semantic, drift.semantic),
+    )
+    report = drift.health()
+    assert (report["status"], report["reasons"]) == ("ok", [])
+
+
+def test_health_a_record_with_no_counts_is_ok(drift: _DriftBox) -> None:
+    assert (drift.health()["status"], drift.health()["reasons"]) == ("ok", [])
+
+
+def test_health_without_a_maintenance_record_there_is_no_count_to_compare(
+    drift: _DriftBox,
+) -> None:
+    (drift.config.data_dir / "state" / "maintenance.json").unlink()
+    report = drift.health()
+    assert (report["maintenance"], report["status"], report["reasons"]) == (None, "ok", [])
+
+
+def test_health_a_count_taken_for_another_promise_is_ignored(drift: _DriftBox) -> None:
+    # A catch-up or a repair finished since the count: the state's number moved, and a count made
+    # against the old one says nothing (the job counts again within its next run).
+    drift.write_counts(_count_entry(_SEMANTIC, drift.semantic + 5, drift.semantic - 100))
+    report = drift.health()
+    assert (report["status"], report["reasons"]) == ("ok", [])
+
+
+def test_health_a_count_of_a_collection_that_is_not_served_is_ignored(drift: _DriftBox) -> None:
+    drift.write_counts(_count_entry("wikipedia_lexical_20260901", 1, 2))
+    report = drift.health()
+    assert (report["status"], report["reasons"]) == ("ok", [])
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"catchup_target": "20261101"}, {"repair_phase": "sweep"}, {"complete": False}],
+    ids=["catch-up-pending", "repair-pending", "run-unfinished"],
+)
+def test_health_a_semantic_collection_a_run_is_changing_promises_nothing(
+    drift: _DriftBox, changes: dict[str, object]
+) -> None:
+    drift.write_counts(_count_entry(_SEMANTIC, drift.semantic + 5, drift.semantic))
+    drift.change_semantic_state(**changes)
+    report = drift.health()
+    assert not [reason for reason in report["reasons"] if "points but its state says" in reason]
+
+
+def test_health_does_not_look_at_the_counts_while_a_build_runs(drift: _DriftBox) -> None:
+    drift.write_counts(_count_entry(_LEXICAL, drift.lexical + 1, drift.lexical))
+    drift.build.state = FakeState(phase="indexing", updated_at=_stamp(_RAN_AT))
+    report = drift.health()
+    assert not [reason for reason in report["reasons"] if "points but its state says" in reason]
+
+
+def test_health_never_counts_points_itself(
+    drift: _DriftBox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise AssertionError("health asked Qdrant for a count")
+
+    monkeypatch.setattr(QdrantClient, "count", refuse)
+    drift.write_counts(_count_entry(_SEMANTIC, drift.semantic + 1, drift.semantic))
+    assert drift.health()["status"] == "degraded"
+
+
+def test_health_a_count_drift_is_logged_once_when_it_starts_and_once_when_it_clears(
+    drift: _DriftBox, caplog: pytest.LogCaptureFixture
+) -> None:
+    drift.write_counts(_count_entry(_SEMANTIC, drift.semantic + 1, drift.semantic))
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.api"):
+        for _ in range(3):
+            assert drift.health()["status"] == "degraded"
+        drift.write_counts(_count_entry(_SEMANTIC, drift.semantic, drift.semantic))
+        for _ in range(2):
+            assert drift.health()["status"] == "ok"
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum("the semantic index holds" in line for line in messages) == 1
+    cleared = [line for line in messages if f"the count:{_SEMANTIC} cause of degraded" in line]
+    assert len(cleared) == 1
+
+
+def test_health_a_count_drift_reason_carries_numbers_and_a_command_only(drift: _DriftBox) -> None:
+    drift.write_counts(_count_entry(_SEMANTIC, drift.semantic + 1, drift.semantic))
+    [reason] = drift.health()["reasons"]
+    assert reason.startswith("the semantic index holds ")
+    assert "wikipedia_semantic_20261001" not in reason
+
+
+# A pending repair promises no count, so the drift check cannot see the collection; a repair that
+# nothing is carrying on (refused, killed) is its own cause, read from when its state was written.
+
+
+def test_health_a_pending_repair_that_has_written_nothing_for_hours_is_degraded(
+    drift: _DriftBox,
+) -> None:
+    drift.change_semantic_state(repair_phase="sweep")
+    drift.written(timedelta(hours=REPAIR_STALLED_HOURS, seconds=1))
+    # The drift is there and unseen: no count is promised while the repair is pending.
+    drift.write_counts(_count_entry(_SEMANTIC, drift.semantic + 5, drift.semantic))
+    report = drift.health()
+    assert report["status"] == "degraded"
+    assert report["reasons"] == [
+        f"a repair of the semantic index was started and has written nothing for "
+        f"{REPAIR_STALLED_HOURS} hours, and its point count is not checked until it finishes; "
+        "run wiki-mirror embed-now --repair (docs/OPERATIONS.md)"
+    ]
+
+
+def test_health_a_pending_repair_that_wrote_within_the_limit_is_ok(drift: _DriftBox) -> None:
+    drift.change_semantic_state(repair_phase="sweep")
+    drift.written(timedelta(hours=REPAIR_STALLED_HOURS))
+    report = drift.health()
+    assert (report["status"], report["reasons"]) == ("ok", [])
+
+
+def test_health_a_state_written_after_the_clock_is_no_evidence_of_a_stalled_repair(
+    drift: _DriftBox,
+) -> None:
+    drift.change_semantic_state(repair_phase="sweep")
+    drift.written(timedelta(hours=-5))
+    report = drift.health()
+    assert (report["status"], report["reasons"]) == ("ok", [])
+
+
+def test_health_an_old_state_with_no_repair_pending_is_ok(drift: _DriftBox) -> None:
+    drift.written(timedelta(days=30))
+    report = drift.health()
+    assert (report["status"], report["reasons"]) == ("ok", [])
+
+
+def test_health_a_stalled_repair_is_logged_once_when_it_starts_and_once_when_it_clears(
+    drift: _DriftBox, caplog: pytest.LogCaptureFixture
+) -> None:
+    drift.change_semantic_state(repair_phase="sweep")
+    drift.written(timedelta(hours=REPAIR_STALLED_HOURS + 1))
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.api"):
+        for _ in range(3):
+            assert drift.health()["status"] == "degraded"
+        drift.change_semantic_state(repair_phase="")
+        for _ in range(2):
+            assert drift.health()["status"] == "ok"
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum("a repair of the semantic index was started" in line for line in messages) == 1
+    assert sum("the repair_pending cause of degraded has cleared" in line for line in messages) == 1

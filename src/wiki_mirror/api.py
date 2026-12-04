@@ -46,7 +46,15 @@ Non-obvious constraints:
   build has stamped its state no more recently than `BUILD_STALLED_HOURS` ago. A sixth is the
   semantic index being left behind: complete, but of an older snapshot than the one served for
   more than `SEMANTIC_BEHIND_DAYS` (the unattended catch-up did not run or did not finish). A
-  reason never carries a key, a query or article text, nor any free text read from a file.
+  seventh is a served collection, keyword or semantic, that holds another number of points than
+  its state says: Qdrant 1.12.4 gave back deleted points on a restart (2026-12-04), and nothing
+  else would have said so before the next catch-up refused. Health does not count (an exact count
+  takes seconds and health is polled): it reads the counts the maintenance job records
+  (`maintenance_record.CountReport`) and ignores one that the state has moved on from. An eighth
+  covers the one blind spot of that check: while a repair is pending the state promises no count,
+  so a repair that was refused or killed would leave health `ok` for good; one that has written
+  nothing for `REPAIR_STALLED_HOURS` is `degraded` (a running one writes every window). A reason
+  never carries a key, a query or article text, nor any free text read from a file.
 * **`status` is the one field a monitor watches** (D12): anything but `ok` means a person should
   look, and a box that does not answer is the same alarm. These extra causes only turn a serving
   mirror (`ok` or `degraded`) `degraded`; `building` and `empty` say more than they would.
@@ -103,10 +111,17 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from wiki_mirror.build import read_build_state
 from wiki_mirror.config import MirrorConfig
 from wiki_mirror.embed import ALIAS as SEMANTIC_ALIAS
-from wiki_mirror.embed import semantic_index_complete, semantic_index_info
+from wiki_mirror.embed import (
+    semantic_index_complete,
+    semantic_index_info,
+    semantic_recorded_passages,
+    semantic_repair_stamp,
+)
+from wiki_mirror.index import recorded_passages
 from wiki_mirror.keys import ClientKeys
 from wiki_mirror.maintenance_record import (
     MAX_TEXT_CHARS,
+    CountReport,
     MaintenanceRecord,
     read_maintenance_record,
     record_as_dict,
@@ -168,6 +183,16 @@ BUILD_STALLED_HOURS: Final = 12
 #: same rule catches a refused catch-up, a dead embedding server and a run cut off by a reboot,
 #: none of which anyone is watching.
 SEMANTIC_BEHIND_DAYS: Final = 2
+
+#: Hours since a pending repair of the semantic collection last wrote its state after which health
+#: is `degraded`. A running repair writes the state after every window (1,024 pages: seconds to a
+#: few minutes), and its longest silences are the exact counts at the end (each under the 600 s a
+#: count may take, `embed._COUNT_TIMEOUT_SECONDS`) and the 60 s wait between them, so nothing
+#: legitimate is quiet for 2 hours. Past that, the repair was refused, killed or left unfinished,
+#: and until it finishes the state promises no count, so the count check cannot see drift. The
+#: lock is not the test: the API user does not open the build lock, and an embed run writes no
+#: build state (`embed.semantic_repair_stamp`).
+REPAIR_STALLED_HOURS: Final = 2
 
 #: The time format of the maintenance record (`maintenance_record`): UTC, second resolution.
 _RECORD_TIME_FORMAT: Final = "%Y-%m-%dT%H:%M:%SZ"
@@ -305,6 +330,8 @@ class ServiceHealth:
             *self._update_reasons(update),
             *self._build_stalled_reasons(build),
             *self._semantic_behind_reasons(semantic, applied, build),
+            *self._count_drift_reasons(record, collection, semantic, build),
+            *self._repair_pending_reasons(semantic),
         ]
         if status in ("ok", "degraded") and extra:
             status, reasons = "degraded", [*reasons, *extra]
@@ -592,6 +619,82 @@ class ServiceHealth:
                 )
         return self._track_all({"semantic_behind": behind})
 
+    def _count_drift_reasons(
+        self,
+        record: MaintenanceRecord | None,
+        collection: str | None,
+        semantic: Mapping[str, Any] | None,
+        build: Mapping[str, Any],
+    ) -> list[str]:
+        """The `degraded` causes of a served collection that holds another number than its state.
+
+        The maintenance job counts the keyword collection and the semantic one exactly now and
+        then, and records each count beside the number the state promised at that moment
+        (`maintenance_record.CountReport`); health compares and never counts, because an exact
+        count costs seconds and health is polled. A count is read only when it is still about
+        what the state promises now: a catch-up, a repair or a build that finished since moved
+        the state's number, and the old count then says nothing (the job counts again within one
+        run); and while a catch-up or a repair is pending the state promises nothing at all.
+        While a build runs the whole check is silent, as the other record-derived causes are.
+        Each cause is logged once when it starts and once when it clears. No record, or none that
+        counted, is no cause.
+
+        Args:
+            record: The maintenance record, or None when there is none that can be trusted.
+            collection: The keyword collection being served, or None.
+            semantic: The `semantic` block of the report, or None.
+            build: The build state as `_build` returns it.
+        """
+        found: dict[str, str] = {}
+        if record is not None and build.get("phase") not in _BUILDING_PHASES:
+            data_dir = self._config.data_dir
+            promises: dict[str, tuple[str, int | None]] = {}
+            if collection is not None:
+                promises[collection] = ("keyword", recorded_passages(data_dir, collection))
+            if semantic is not None:
+                name = semantic["collection"]
+                total = semantic_recorded_passages(data_dir, name, quiet=True)
+                promises[name] = ("semantic", total)
+            for count in record.counts:
+                kind, promised = promises.get(count.collection, ("", None))
+                if promised == count.expected and count.exact != count.expected:
+                    found[f"count:{count.collection}"] = _drift_reason(kind, count)
+        with self._lock:
+            causes: dict[str, str | None] = {
+                key: None for key in self._raised if key.startswith("count:")
+            }
+            causes.update(found)
+            for key, reason in causes.items():
+                self._track(key, reason)
+        return list(found.values())
+
+    def _repair_pending_reasons(self, semantic: Mapping[str, Any] | None) -> list[str]:
+        """The `degraded` cause of a repair that was started and that nothing is carrying on.
+
+        While a repair is pending the state promises no count (`semantic_recorded_passages`), so
+        `_count_drift_reasons` is blind to the collection, and a repair that was refused or killed
+        would leave health `ok` for good. A pending repair whose state has not been written for
+        `REPAIR_STALLED_HOURS` is that: a running one writes it every window. A repair that is
+        running, or that has just been started or refused, raises nothing, nor does a state file
+        whose time is in the future of the clock (no clock is no evidence).
+
+        Args:
+            semantic: The `semantic` block of the report, or None.
+        """
+        stalled: str | None = None
+        if semantic is not None:
+            stamp = semantic_repair_stamp(self._config.data_dir, semantic["collection"], quiet=True)
+            if stamp is not None:
+                idle = self._clock() - datetime.fromtimestamp(stamp, UTC)
+                if idle > timedelta(hours=REPAIR_STALLED_HOURS):
+                    hours = int(idle.total_seconds() // 3600)
+                    stalled = (
+                        f"a repair of the semantic index was started and has written nothing for "
+                        f"{hours} hours, and its point count is not checked until it finishes; "
+                        "run wiki-mirror embed-now --repair (docs/OPERATIONS.md)"
+                    )
+        return self._track_all({"repair_pending": stalled})
+
     def _track_all(self, causes: Mapping[str, str | None]) -> list[str]:
         """Track each cause (`_track`) under the lock and return the reasons now in force."""
         with self._lock:
@@ -710,6 +813,21 @@ class ServiceHealth:
             logger.info("health: the snapshot served is fresh again", extra={"component": "api"})
         self._stale_logged = stale
         return stale
+
+
+def _drift_reason(kind: str, count: CountReport) -> str:
+    """The sentence for a collection that holds `count.exact` points where its state says another.
+
+    Numbers and a command only: no text read from a file. The semantic index has a repair; the
+    keyword index is only ever built whole, so a damaged one is rebuilt (docs/OPERATIONS.md, "A
+    point count that differs from its state").
+    """
+    held = f"holds {count.exact:,} points but its state says {count.expected:,}"
+    if kind == "semantic":
+        return (
+            f"the semantic index {held}; run wiki-mirror embed-now --repair (docs/OPERATIONS.md)"
+        )
+    return f"the keyword index {held}; it was damaged since it was built (docs/OPERATIONS.md)"
 
 
 def _record_time(text: str | None) -> datetime | None:

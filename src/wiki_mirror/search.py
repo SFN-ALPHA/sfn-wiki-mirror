@@ -39,6 +39,12 @@ Non-obvious constraints:
   normal running; during a W3 monthly update the index is a mix of two months' text, and W3
   will resolve such a hit against the previous month's store instead of dropping it (docs/DESIGN.md
   section 12.6).
+* **A passage whose payload cannot be read is not a hit.** A point without an integer `page_id`,
+  `chunk` or `text_hash` cannot be checked against the store, so it is dropped before any ranking
+  (`_hit_of`), and the query answers from the rest. Qdrant 1.12.4 gave deleted points back on a
+  restart with an empty payload (docs/DECISIONS.md D18), and one of them in a top-N must not
+  fail the whole query. One warning per query names how many were dropped; it is the loud path
+  together with health's count check and `embed-now --repair`, which removes them.
 * **An exact title beats any score.** A person who asks for "Photosynthesis" wants the article,
   and a lexical ranker can bury it under pages that merely repeat the word. `by_title` also
   resolves redirects, so "Einstein" finds "Albert Einstein".
@@ -227,6 +233,17 @@ class _Hit:
     text_hash: int
 
 
+#: What one collection's query yields (`WikiSearch._ranked_passages`): the passages by point id,
+#: best first, and the ids of the points dropped for want of a readable payload.
+_Ranked = tuple[dict[int, _Hit], list[int]]
+
+#: The payload fields a passage needs to be checked against the store and cut from it.
+_REQUIRED_FIELDS: Final = ("page_id", "chunk", "text_hash")
+
+#: Point ids a query's warning names at most: enough to find the points, few enough to stay a line.
+_UNVERIFIABLE_IDS_LOGGED: Final = 5
+
+
 class WikiSearch:
     """Search and windowed reads over one snapshot's article store and passage index."""
 
@@ -311,7 +328,9 @@ class WikiSearch:
         Returns:
             One result per article, best first: an exact title (or redirect) match, then
             articles by passage score, then disambiguation pages by passage score. The shape is
-            the same in every mode; `score` is the mode's own (`SearchResult.score`).
+            the same in every mode; `score` is the mode's own (`SearchResult.score`). A passage
+            whose payload cannot be read is left out, with one warning for the query
+            (`_ranked_passages`).
 
         Raises:
             SemanticUnavailableError: `mode` is `semantic` or `hybrid` and there is no semantic
@@ -337,12 +356,13 @@ class WikiSearch:
         # queries are each far shorter than a thread hand-off is worth to reason about, until a
         # measurement on the full-size index says otherwise. The embedding comes first so that a
         # server that is down fails the search before any Qdrant work is done.
-        semantic = (
+        semantic, semantic_lost = (
             self._dense_passages(binding, text, points, request_id)
             if binding is not None and mode != "lexical"
-            else {}
+            else ({}, [])
         )
-        lexical = self._lexical_passages(weights, points) if weights else {}
+        lexical, lexical_lost = self._lexical_passages(weights, points) if weights else ({}, [])
+        _warn_unverifiable([*lexical_lost, *semantic_lost], mode, request_id)
         if mode == "lexical":
             passages = list(lexical.values())
         elif mode == "semantic":
@@ -408,8 +428,12 @@ class WikiSearch:
         end = self._window_end(text, start)
         return _window(article, self._store.snapshot.date, start, end, len(text), text[start:end])
 
-    def _lexical_passages(self, weights: dict[int, float], points: int) -> dict[int, _Hit]:
-        """The best `points` passages of the keyword collection for an encoded query."""
+    def _lexical_passages(self, weights: dict[int, float], points: int) -> _Ranked:
+        """The best `points` passages of the keyword collection for an encoded query.
+
+        Returns:
+            What `_ranked_passages` returns.
+        """
         return self._ranked_passages(
             self._collection,
             models.SparseVector(indices=list(weights.keys()), values=list(weights.values())),
@@ -419,7 +443,7 @@ class WikiSearch:
 
     def _dense_passages(
         self, binding: SemanticBinding, text: str, points: int, request_id: str | None
-    ) -> dict[int, _Hit]:
+    ) -> _Ranked:
         """The best `points` passages of the semantic collection for a question.
 
         Args:
@@ -427,6 +451,9 @@ class WikiSearch:
             text: The question.
             points: Most passages to fetch.
             request_id: Forwarded to the embedding server, or None.
+
+        Returns:
+            What `_ranked_passages` returns.
 
         Raises:
             SemanticUnavailableError: The question could not be embedded. Only its kind and the
@@ -456,12 +483,19 @@ class WikiSearch:
         using: str | None,
         points: int,
         search_params: models.SearchParams | None = None,
-    ) -> dict[int, _Hit]:
+    ) -> _Ranked:
         """Ask one collection for its best passages, best first, keyed by point id.
 
         The two collections share point ids and payload fields, so one reader serves both. A
-        payload without `text_hash` (an index from before W1.5) raises `KeyError`, as one without
-        `page_id` would: its snippets cannot be verified, and failing loudly beats serving them.
+        point whose payload has no integer `page_id`, `chunk` or `text_hash` (`_hit_of`) is left
+        out and its id reported: its snippet could not be checked against the store, so it is
+        not served, and it is dropped here, before ranks are taken or limits applied, so the
+        query still answers from the rest. It used to raise `KeyError`, which failed the whole
+        query for one such point: Qdrant 1.12.4 gave deleted points back with empty payloads
+        (docs/DECISIONS.md D18), and a count check and `embed-now --repair` are what remove
+        them, not a failing search. A point missing from this list is not missing from the
+        other in hybrid mode, and the fusion keys on what each list holds, so no reference
+        dangles.
 
         Args:
             collection: The concrete collection to query.
@@ -473,7 +507,9 @@ class WikiSearch:
                 `_QUANTIZATION_RESCORE` and `_QUANTIZATION_OVERSAMPLING`.
 
         Returns:
-            Passage hits in rank order (a dict keeps insertion order), the first being the best.
+            `(passages, unverifiable)`: the hits in rank order (a dict keeps insertion order), the
+            first being the best, and the ids of the points that were dropped, in the order
+            Qdrant returned them.
         """
         response = self._client.query_points(
             collection_name=collection,
@@ -484,17 +520,14 @@ class WikiSearch:
             search_params=search_params,
         )
         passages: dict[int, _Hit] = {}
+        unverifiable: list[int] = []
         for point in response.points:
-            payload = point.payload or {}
-            passages[int(point.id)] = _Hit(
-                page_id=int(payload["page_id"]),
-                chunk=int(payload["chunk"]),
-                section=str(payload.get("section", "")),
-                score=float(point.score),
-                disambiguation=bool(payload.get("disambiguation", False)),
-                text_hash=int(payload["text_hash"]),
-            )
-        return passages
+            hit = _hit_of(point)
+            if hit is None:
+                unverifiable.append(int(point.id))
+            else:
+                passages[int(point.id)] = hit
+        return passages, unverifiable
 
     def _window_end(self, text: str, start: int) -> int:
         """Where the window starting at `start` ends: a break in its last 15%, else the limit."""
@@ -507,6 +540,60 @@ class WikiSearch:
             if at != -1:
                 return at + len(separator)
         return limit
+
+
+def _hit_of(point: models.ScoredPoint) -> _Hit | None:
+    """The passage a scored point stands for, or None when its payload cannot be verified.
+
+    A passage must carry `page_id`, `chunk` and `text_hash` as integers: the first two say which
+    article and which cut to show, the last that the cut matches the store's text. A resurrected
+    point has an empty payload (docs/DECISIONS.md D18), and a payload with another type in a
+    field is no better evidence: neither is guessed at (`3.5` is not page 3, `True` is not
+    page 1). `section` and `disambiguation` are display fields and keep their defaults.
+
+    Args:
+        point: One scored point of a query, with its payload.
+
+    Returns:
+        The passage, or None: the caller drops the point and counts it.
+    """
+    payload = point.payload or {}
+    page_id, chunk, text_hash = (payload.get(key) for key in _REQUIRED_FIELDS)
+    if type(page_id) is not int or type(chunk) is not int or type(text_hash) is not int:
+        return None
+    return _Hit(
+        page_id=page_id,
+        chunk=chunk,
+        section=str(payload.get("section", "")),
+        score=float(point.score),
+        disambiguation=bool(payload.get("disambiguation", False)),
+        text_hash=text_hash,
+    )
+
+
+def _warn_unverifiable(point_ids: list[int], mode: str, request_id: str | None) -> None:
+    """Log one warning for a query that dropped passages it could not verify, or nothing.
+
+    One line per query, not per point: the count and the first few point ids (a point id is
+    `page_id * 10000 + chunk`, as the page ids this module already logs), never a query, a title
+    or text.
+
+    Args:
+        point_ids: The ids dropped from both lists of the query, in the order they were seen.
+        mode: The search mode, for the line.
+        request_id: The request's id, which the line carries in `extra`.
+    """
+    if not point_ids:
+        return
+    logger.warning(
+        "search: passages dropped from the %s results for want of a readable payload: %d "
+        "(first point ids %s); the index holds points that a repair removes "
+        "(wiki-mirror embed-now --repair, docs/OPERATIONS.md)",
+        mode,
+        len(point_ids),
+        point_ids[:_UNVERIFIABLE_IDS_LOGGED],
+        extra={"component": "search", "event": "passages_unverifiable", "request_id": request_id},
+    )
 
 
 def _best_per_article(passages: Iterable[_Hit]) -> dict[int, _Hit]:

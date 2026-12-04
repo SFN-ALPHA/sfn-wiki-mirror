@@ -147,6 +147,7 @@ __all__ = [
     "indexable_chunks",
     "indexed_chunker",
     "passage_payload",
+    "recorded_passages",
     "run_index",
 ]
 
@@ -379,6 +380,30 @@ def applied_snapshot(data_dir: Path, collection: str) -> str | None:
     state = _state_object(data_dir, collection)
     value = None if state is None else state.get("applied_snapshot")
     return value if isinstance(value, str) and _SNAPSHOT_TAG.fullmatch(value) else None
+
+
+def recorded_passages(data_dir: Path, collection: str) -> int | None:
+    """The point count the index state of `collection` promises, or None.
+
+    The maintenance job counts the served collection exactly every so often and health compares
+    the count with this (docs/OPERATIONS.md, "A point count that differs from its state"). The
+    keyword index is only ever built whole, so the count the build recorded is the count the
+    collection holds until something damages it.
+
+    Args:
+        data_dir: The service's local data directory.
+        collection: A collection name this module created (`wikipedia_lexical_<born>`).
+
+    Returns:
+        `passages` of the state when the build completed; None when it cannot be known: the name
+        is not one this module creates, there is no state file, it is unreadable, unfinished, or
+        has no whole-number count.
+    """
+    state = _state_object(data_dir, collection)
+    if state is None or state.get("complete") is not True:
+        return None
+    value = state.get("passages")
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
 def run_index(

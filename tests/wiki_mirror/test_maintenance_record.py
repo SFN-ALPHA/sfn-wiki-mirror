@@ -3,8 +3,9 @@
 `python -m wiki_mirror maintain` writes `state/maintenance.json`; health and `wiki-mirror status`
 read it. The reader must never raise and never half-trust a file, so every way the file can be
 wrong (absent, unreadable, not JSON, another schema, a field of the wrong type, a status or action
-nobody defined) has a named test that ends in None. The good case is the hand-written record of the
-2026-10-23 crash in `tests/fixtures/maintenance/`.
+nobody defined, a `counts` entry that is missing a field or has a bad one) has a named test that
+ends in None. The good case is the hand-written record of the 2026-10-23 crash in
+`tests/fixtures/maintenance/`.
 
 See docs/OPERATIONS.md ("The maintenance job").
 """
@@ -21,6 +22,7 @@ import pytest
 from wiki_mirror.maintenance_record import (
     MAX_ITEMS,
     MAX_TEXT_CHARS,
+    CountReport,
     MaintenanceAction,
     MaintenanceRecord,
     QdrantUnitReport,
@@ -34,7 +36,16 @@ pytestmark = pytest.mark.unit
 
 _FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "maintenance"
 _FIXTURE = _FIXTURES / "maintenance_after_crash.json"
-_FIELDS = ["ran_at", "qdrant", "collections", "actions", "last_action", "problems", "schema"]
+_FIELDS = [
+    "ran_at",
+    "qdrant",
+    "collections",
+    "actions",
+    "last_action",
+    "problems",
+    "counts",
+    "schema",
+]
 
 
 def _good() -> dict[str, Any]:
@@ -111,7 +122,7 @@ def test_read_maintenance_record_invalid_utf8_is_none(tmp_path: Path) -> None:
     assert read_maintenance_record(tmp_path) is None
 
 
-@pytest.mark.parametrize("schema", [1, 3])
+@pytest.mark.parametrize("schema", [1, 2, 4])
 def test_read_maintenance_record_another_schema_is_none(tmp_path: Path, schema: int) -> None:
     _write(tmp_path, json.dumps({**_good(), "schema": schema}))
     assert read_maintenance_record(tmp_path) is None
@@ -192,6 +203,100 @@ def test_read_maintenance_record_an_unknown_action_is_none(tmp_path: Path) -> No
     good["actions"][0]["action"] = "deleted_everything"
     _write(tmp_path, json.dumps(good))
     assert read_maintenance_record(tmp_path) is None
+
+
+def test_read_maintenance_record_counts_come_back_as_written(tmp_path: Path) -> None:
+    _write(tmp_path, json.dumps(_good()))
+    record = read_maintenance_record(tmp_path)
+    assert record is not None
+    assert record.counts == (
+        CountReport(
+            collection="wikipedia_lexical_20261001",
+            exact=41590915,
+            expected=41590915,
+            at="2026-10-23T12:30:04Z",
+            invocation_id="eca45b0334914a06bc0c80efc9d8cb79",
+        ),
+        CountReport(
+            collection="wikipedia_semantic_20261001",
+            exact=41590915,
+            expected=41590915,
+            at="2026-10-23T12:30:04Z",
+            invocation_id="eca45b0334914a06bc0c80efc9d8cb79",
+        ),
+    )
+
+
+def test_read_maintenance_record_a_count_without_an_invocation_id_is_allowed(
+    tmp_path: Path,
+) -> None:
+    good = _good()
+    good["counts"][0]["invocation_id"] = None
+    _write(tmp_path, json.dumps(good))
+    record = read_maintenance_record(tmp_path)
+    assert record is not None
+    assert record.counts[0].invocation_id is None
+
+
+def test_read_maintenance_record_no_counts_is_an_empty_tuple(tmp_path: Path) -> None:
+    _write(tmp_path, json.dumps({**_good(), "counts": []}))
+    record = read_maintenance_record(tmp_path)
+    assert record is not None
+    assert record.counts == ()
+
+
+@pytest.mark.parametrize("missing", ["collection", "exact", "expected", "at", "invocation_id"])
+def test_read_maintenance_record_a_count_missing_a_field_is_none(
+    tmp_path: Path, missing: str
+) -> None:
+    good = _good()
+    del good["counts"][0][missing]
+    _write(tmp_path, json.dumps(good))
+    assert read_maintenance_record(tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("exact", -1),
+        ("exact", True),
+        ("exact", "41590915"),
+        ("exact", 1.5),
+        ("expected", -1),
+        ("expected", None),
+        ("collection", 7),
+        ("at", None),
+        ("invocation_id", 7),
+    ],
+)
+def test_read_maintenance_record_a_bad_count_field_is_none(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    good = _good()
+    good["counts"][0][field] = value
+    _write(tmp_path, json.dumps(good))
+    assert read_maintenance_record(tmp_path) is None
+
+
+@pytest.mark.parametrize("counts", [None, {}, "none", 7, [None], ["x"]])
+def test_read_maintenance_record_counts_that_are_not_a_list_of_objects_is_none(
+    tmp_path: Path, counts: object
+) -> None:
+    _write(tmp_path, json.dumps({**_good(), "counts": counts}))
+    assert read_maintenance_record(tmp_path) is None
+
+
+def test_write_maintenance_record_cuts_overlong_counts_and_their_names(tmp_path: Path) -> None:
+    count = CountReport("c" * 5000, 5, 5, "2026-10-23T12:00:00Z", None)
+    record = MaintenanceRecord(
+        ran_at="2026-10-23T12:00:00Z",
+        qdrant=QdrantUnitReport(True, True),
+        counts=(count,) * (MAX_ITEMS + 5),
+    )
+    write_maintenance_record(tmp_path, record)
+    written = json.loads(maintenance_record_file(tmp_path).read_text(encoding="utf-8"))
+    assert len(written["counts"]) == MAX_ITEMS
+    assert len(written["counts"][0]["collection"]) == MAX_TEXT_CHARS
 
 
 def test_read_maintenance_record_null_last_action_is_allowed(tmp_path: Path) -> None:

@@ -18,7 +18,10 @@ replace the stage's own reason with its generic one.
 `--full`, `--dry-run` and `--catch-up-only`, which exclude one another; the last is what the
 automatic start after a build runs: a catch-up or nothing, exit 0 with no embedding_url or where a
 full run would start, a refusal still 2, and a finished catch-up ending the run at once, with no
-wait for Qdrant's optimizer): the stages are recorders in the wiring tests,
+wait for Qdrant's optimizer); `--repair` is a fourth thing, which excludes `--full` and
+`--catch-up-only` and takes `--dry-run` (it never asks `choose_mode`, prints counts only, needs no
+key on a dry run, and refuses with 2 or finds the lock taken with 1): the stages are recorders in
+the wiring tests,
 and the real engine runs over two real stores and an in-memory Qdrant in the last group. Failure
 paths named there: every `EmbedRefused` is exit 2 and leaves the build state alone (through
 `choose_mode` and through the engine; and for real: over the safety valve, the store of the
@@ -71,7 +74,7 @@ from wiki_mirror.build import (
     read_build_state,
     write_build_state,
 )
-from wiki_mirror.catchup import CatchUpReport
+from wiki_mirror.catchup import CatchUpReport, RepairReport
 from wiki_mirror.embed import EmbedError, EmbedRefused, semantic_state_file
 from wiki_mirror.keys import hash_key
 from wiki_mirror.maintain import QDRANT_TIMEOUT_SECONDS, UnitReading, run_maintenance
@@ -1015,6 +1018,20 @@ class _EmbedWorld:
         self.choose_args: dict[str, Any] = {}
         self.embedder_seen: list[Any] = []
         self.dry_run_seen: list[bool] = []
+        #: What `run_repair` was asked: the embedder it was given, and whether it was a dry run.
+        self.repair_seen: list[tuple[Any, bool]] = []
+        self.repair_report = RepairReport(
+            pages=7_270_000,
+            fixed=412,
+            embedded=3,
+            moved=1,
+            kept=20,
+            deleted=2_367,
+            passages=41_848_746,
+            expected=41_848_746,
+            seconds=7_300.0,
+            dry_run=False,
+        )
         self.report = CatchUpReport(
             mode="catch_up",
             target="20261201",
@@ -1034,6 +1051,7 @@ class _EmbedWorld:
         monkeypatch.setattr(cli, "choose_mode", self._choose)
         monkeypatch.setattr(cli, "run_embed", self._run_embed)
         monkeypatch.setattr(cli, "run_catch_up", self._run_catch_up)
+        monkeypatch.setattr(cli, "run_repair", self._run_repair)
 
     def close(self) -> None:
         """The Qdrant client's close."""
@@ -1063,6 +1081,15 @@ class _EmbedWorld:
         if self.refuse is not None:
             raise self.refuse
         return replace(self.report, dry_run=dry_run)
+
+    async def _run_repair(
+        self, config: object, client: object, embedder: Any, *, dry_run: bool = False
+    ) -> RepairReport:
+        self.calls.append("run_repair")
+        self.repair_seen.append((embedder, dry_run))
+        if self.refuse is not None:
+            raise self.refuse
+        return replace(self.repair_report, dry_run=dry_run)
 
 
 def test_embed_with_nothing_to_do_prints_it_and_runs_neither_stage(
@@ -1133,24 +1160,33 @@ def test_embed_dry_run_where_a_full_run_would_start_is_refused_and_starts_nothin
 @pytest.mark.parametrize(
     ("flags", "expected"),
     [
-        ([], (False, False, False)),
-        (["--full"], (True, False, False)),
-        (["--dry-run"], (False, True, False)),
-        (["--catch-up-only"], (False, False, True)),
+        ([], (False, False, False, False)),
+        (["--full"], (True, False, False, False)),
+        (["--dry-run"], (False, True, False, False)),
+        (["--catch-up-only"], (False, False, True, False)),
+        (["--repair"], (False, False, False, True)),
+        (["--repair", "--dry-run"], (False, True, False, True)),
+        (["--dry-run", "--repair"], (False, True, False, True)),
     ],
 )
 def test_embed_flags_reach_the_stage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     flags: list[str],
-    expected: tuple[bool, bool, bool],
+    expected: tuple[bool, bool, bool, bool],
 ) -> None:
-    seen: list[tuple[bool, bool, bool]] = []
+    seen: list[tuple[bool, bool, bool, bool]] = []
 
     def stage(
-        config: object, out: object, *, full: bool, dry_run: bool, catch_up_only: bool
+        config: object,
+        out: object,
+        *,
+        full: bool,
+        dry_run: bool,
+        catch_up_only: bool,
+        repair: bool,
     ) -> int:
-        seen.append((full, dry_run, catch_up_only))
+        seen.append((full, dry_run, catch_up_only, repair))
         return 0
 
     monkeypatch.setattr(cli, "_embed", stage)
@@ -1160,7 +1196,15 @@ def test_embed_flags_reach_the_stage(
 
 @pytest.mark.parametrize(
     "flags",
-    [["--full", "--dry-run"], ["--catch-up-only", "--full"], ["--catch-up-only", "--dry-run"]],
+    [
+        ["--full", "--dry-run"],
+        ["--catch-up-only", "--full"],
+        ["--catch-up-only", "--dry-run"],
+        ["--repair", "--full"],
+        ["--full", "--repair"],
+        ["--repair", "--catch-up-only"],
+        ["--repair", "--dry-run", "--full"],
+    ],
 )
 def test_embed_flags_that_exclude_each_other_exit_2_and_start_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str]
@@ -1322,6 +1366,126 @@ def test_embed_help_names_the_new_flags() -> None:
     assert raised.value.code == 0
     assert "--full" in out.getvalue()
     assert "--dry-run" in out.getvalue()
+    assert "--repair" in out.getvalue()
+
+
+# -- embed --repair: the collection brought back to what its snapshot's store says ---------------
+
+
+def test_embed_repair_runs_the_sweep_with_an_embedder_and_prints_counts_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "catch_up")
+    monkeypatch.setenv("EMBEDDING_API_KEY", "sentinel-key")
+    out = io.StringIO()
+    config = make_config(tmp_path, embedding_url="http://100.64.0.9:8080")
+    assert cli._embed(config, out, repair=True) == 41_848_746
+    # Neither the lexical collection nor the served snapshot is looked at: the sweep reads the
+    # store of the semantic state's own snapshot.
+    assert world.calls == ["run_repair"]
+    assert world.choose_args == {}
+    [(embedder, dry_run)] = world.repair_seen
+    assert (embedder._api_key, dry_run) == ("sentinel-key", False)
+    line = out.getvalue()
+    assert line == (
+        "repair done in 7300 s: 7270000 pages swept, 412 needed work; embedded=3 moved=1 "
+        "kept=20 deleted=2367; 41848746 points held now (41848746 expected)\n"
+    )
+    assert "sentinel-key" not in line
+
+
+def test_embed_repair_dry_run_needs_no_embedder_and_no_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "catch_up")
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    world.repair_report = replace(world.repair_report, passages=41_852_517)
+    out = io.StringIO()
+    assert cli._embed(make_config(tmp_path), out, repair=True, dry_run=True) == 41_852_517
+    assert world.calls == ["run_repair"]
+    assert world.repair_seen == [(None, True)]
+    assert out.getvalue() == (
+        "repair, dry run, nothing written: 7270000 pages swept, 412 disagree with the store; "
+        "would write embedded=3 moved=1 kept=20 deleted=2367; 41852517 points held now, "
+        "41848746 expected\n"
+    )
+
+
+def test_embed_repair_through_the_command_line_runs_the_sweep_and_exits_0(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "catch_up")
+    monkeypatch.setenv("EMBEDDING_API_KEY", "sentinel-key")
+    code, out, _ = _run(["--config", str(_settings(tmp_path, _EMBED_URL)), "embed", "--repair"])
+    assert code == 0
+    assert world.calls == ["run_repair"]
+    assert out.startswith("repair done in")
+
+
+def test_embed_repair_dry_run_through_the_command_line_runs_the_sweep_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "catch_up")
+    write_build_state(tmp_path / "data", BuildState(phase="serving"))
+    before = _state(tmp_path)
+    code, out, _ = _run(
+        ["--config", str(_settings(tmp_path, _EMBED_URL)), "embed", "--repair", "--dry-run"]
+    )
+    assert code == 0
+    assert world.repair_seen == [(None, True)]
+    assert out.startswith("repair, dry run, nothing written:")
+    assert _state(tmp_path) == before
+
+
+@pytest.mark.parametrize("flags", [["--repair"], ["--repair", "--dry-run"]])
+def test_embed_repair_without_an_embedding_url_exits_2_and_says_which_setting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str]
+) -> None:
+    world = _EmbedWorld(monkeypatch, "catch_up")
+    code, _, err = _run(["--config", str(_settings(tmp_path)), "embed", *flags])
+    assert code == 2
+    assert "embedding_url" in err
+    assert world.calls == []
+
+
+def test_embed_repair_refusal_exits_2_with_its_message_and_leaves_the_build_state_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A catch-up pending, a store that is not the collection's, the trip, a count that stays wrong:
+    # all `EmbedRefused` (qualified in test_catchup.py); here, what the command line does with
+    # one: exit 2, so the unit's RestartPreventExitStatus=2 stops the retries.
+    world = _EmbedWorld(monkeypatch, "catch_up")
+    world.refuse = EmbedRefused("a catch-up of the collection is pending; run `embed --full`")
+    write_build_state(tmp_path / "data", BuildState(phase="serving"))
+    before = _state(tmp_path)
+    code, _, err = _run(["--config", str(_settings(tmp_path, _EMBED_URL)), "embed", "--repair"])
+    assert code == 2
+    assert "a catch-up of the collection is pending" in err
+    assert _state(tmp_path) == before
+    with build_lock(tmp_path / "data"):  # the lock was let go
+        pass
+
+
+def test_embed_repair_failing_for_another_reason_exits_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "catch_up")
+    world.refuse = EmbedError("the embedding server went away")
+    code, _, err = _run(["--config", str(_settings(tmp_path, _EMBED_URL)), "embed", "--repair"])
+    assert code == 1
+    assert "went away" in err
+
+
+@pytest.mark.parametrize("flags", [["--repair"], ["--repair", "--dry-run"]])
+def test_embed_repair_while_a_build_holds_the_lock_exits_1_and_touches_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str]
+) -> None:
+    world = _EmbedWorld(monkeypatch, "catch_up")
+    with build_lock(tmp_path / "data"):
+        code, _, err = _run(["--config", str(_settings(tmp_path, _EMBED_URL)), "embed", *flags])
+    assert code == 1
+    assert "a build is already running" in err
+    assert world.calls == []
 
 
 # -- embed against the real engine ---------------------------------------------------------------

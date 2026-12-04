@@ -61,12 +61,28 @@ same time and never more than their number; a crash and a resume, and a repair, 
 A finished catch-up does not wait for Qdrant's optimizer (D17): there is no wait to qualify here,
 and `test_catchup_module_no_longer_has_a_wait_for_green` pins that it is gone.
 
+The repair (`run_repair`, "the repair" at the end) is qualified last, over the October world: a
+collection that a full run just wrote, damaged by hand the way Qdrant 1.12.4 damaged the live one
+(deleted points that came back, a stale copy of a point) and the ways a sweep must also find
+(a page the store lacks, in the middle and above the last page; a stale payload; a vector on the
+wrong id). The oracle is the same: the collection ends equal to a full run over the store it
+reflects, and a clean one is not written to at all, legacy points included. Failure paths named
+there: a crash after every kind of write and at the checkpoints, resumed with nothing embedded
+twice; a dry run that writes nothing, not even the state; a catch-up that is pending, and a
+repair that is, each refusing the other; a store of the wrong size; the trip and its refusal on a
+rerun, for the tail above the store's last page too, checked before any of it is deleted; a
+Qdrant older than the fix for deletes (refused for a write run, warned about for a dry run, an
+unreadable version refused); a crash at every checkpoint of one-page windows over pages the store
+lacks; a lost write found by the final count (and the second sweep it costs, once); a count that
+moves during the settling wait; and a log that carries no text.
+
 See docs/DESIGN.md section 12.6.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import itertools
 import json
@@ -102,9 +118,11 @@ from wiki_mirror.catchup import (
     HeldPoint,
     KeepGroup,
     PageOps,
+    RepairReport,
     choose_mode,
     reconcile,
     run_catch_up,
+    run_repair,
 )
 from wiki_mirror.config import MirrorConfig
 from wiki_mirror.embed import (
@@ -3580,6 +3598,9 @@ def test_catch_up_base_count_mismatch_refuses(tmp_path: Path) -> None:
     state, points = _state_bytes(world), _dump(world.client, _COLLECTION)
     with pytest.raises(EmbedRefused, match=r"holds 53 points but its state says 54") as refused:
         _run(world)
+    # The way out is the repair, looked at first and then run, and the full run behind it.
+    assert "embed --repair --dry-run" in str(refused.value)
+    assert "then `embed --repair` to fix it" in str(refused.value)
     assert "embed --full" in str(refused.value)
     _nothing_written(world, state, points)
 
@@ -3826,3 +3847,1316 @@ def test_catchup_module_no_longer_has_a_wait_for_green() -> None:
     assert not hasattr(catchup, "wait_for_green")
     assert "wait_for_green" not in catchup.__all__
     assert not [name for name in vars(catchup) if name.startswith("GREEN_")]
+
+
+# -- the repair: what a page's operations say ----------------------------------------------------
+
+
+@pytest.mark.unit
+def test_reconcile_passages_counts_the_targets_passages_and_is_zero_for_a_removed_page() -> None:
+    for article in (*_old_articles(), *_new_articles()):
+        assert reconcile(article.page_id, article, None, []).passages == len(
+            embeddable_passages(article)[0]
+        )
+    assert reconcile(_PAGE, None, _page(), _Collection.full_run(_page()).held()).passages == 0
+
+
+@pytest.mark.unit
+def test_reconcile_passages_is_not_part_of_what_two_page_operations_are_compared_by() -> None:
+    assert PageOps((), (), (), (), 0, 5) == PageOps((), (), (), (), 0, 7)
+
+
+@pytest.mark.unit
+def test_reconcile_the_same_article_as_target_and_old_has_a_delta_of_zero() -> None:
+    article = _page()
+    held = _Collection.full_run(article).held()
+    ops = reconcile(_PAGE, article, article, held)
+    assert (ops.delta, ops.passages, ops.needs_work) == (0, 5, False)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "ops",
+    [
+        PageOps((KeepGroup({"revision_id": 2}, (1,)),), (), (), (), 0),
+        PageOps((), ((1, 2, {}),), (), (), 0),
+        PageOps((), (), ((2, "text", {}),), (), 0),
+        PageOps((), (), (), (3,), 0),
+    ],
+    ids=["keep", "move", "embed", "delete"],
+)
+def test_page_operations_with_any_write_need_work(ops: PageOps) -> None:
+    assert ops.needs_work is True
+
+
+@pytest.mark.unit
+def test_page_operations_without_a_write_need_no_work() -> None:
+    assert PageOps((), (), (), (), 3, 5).needs_work is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("store_articles", "state_articles", "refused"),
+    [
+        (1000, 1000, False),
+        (1010, 1000, False),  # exactly the tolerance: one percent
+        (990, 1000, False),
+        (1011, 1000, True),
+        (989, 1000, True),
+        (0, 1000, True),
+        (5, 0, False),  # a state that never recorded its size has nothing to compare with
+        (0, 0, True),  # but an empty store is never a store to sweep against
+    ],
+)
+def test_repair_store_size_is_checked_against_the_articles_the_run_completed_over(
+    store_articles: int, state_articles: int, refused: bool
+) -> None:
+    store: Any = SimpleNamespace(count=lambda: store_articles)
+    state: Any = SimpleNamespace(applied_snapshot=_OLD_TAG, articles=state_articles)
+    if refused:
+        with pytest.raises(EmbedRefused, match=r"article store of snapshot 20261001"):
+            catchup._check_store(_COLLECTION, store, state)
+    else:
+        catchup._check_store(_COLLECTION, store, state)
+
+
+# -- the repair: the sweep over a collection that a full run just wrote --------------------------
+
+#: The October world: pages 1 to 8 and 11 to 24 (22 articles) and 54 passages. The collection a
+#: full run writes is what a repair must leave, however it was damaged.
+_OCTOBER_PAGES = 22
+_OCTOBER_PASSAGES = 54
+
+#: Damage that happened to the live collection or could: the vectors and ids a sweep must find.
+_BAD_COPY = {"text_hash": 12345, "embed_hash": 99}
+
+
+def _repair(
+    world: _World,
+    embedder: _Embedder | None = None,
+    *,
+    client: Any = None,
+    dry_run: bool = False,
+    sleeps: _Sleeps | None = None,
+    **options: Any,
+) -> RepairReport:
+    """Run the repair as the `embed --repair` command would, over October's store.
+
+    The client is wrapped in a `_Chaos` that does nothing unless told to; the settling wait is
+    recorded in `sleeps` (the world's, by default) and takes no time.
+    """
+    return asyncio.run(
+        run_repair(
+            world.config,
+            client or _Chaos(world.client),
+            None if dry_run else (embedder or _Embedder()),
+            dry_run=dry_run,
+            sleep=sleeps or world.sleeps,
+            **options,
+        )
+    )
+
+
+def _assert_october(world: _World, tmp_path: Path, *, legacy: bool = False) -> set[int]:
+    """The collection equals a full run over October's store: what a repair must leave."""
+    return _assert_full_run(world, tmp_path, new=world.old, date="2026-10-01", legacy=legacy)
+
+
+def _plant(
+    world: _World, point_id: int, *, hashed: bool = True, bare: bool = False, **payload: Any
+) -> None:
+    """Write a point as damage leaves one: a made-up payload, and a vector no text made.
+
+    `payload` goes over the made-up one. With `hashed` False it has no `embed_hash`, as the live
+    collection's points have not. With `bare` it has no payload at all, as the points Qdrant
+    1.12.4 gave back on 2026-12-04 are believed to have (the payload row is deleted durably, the
+    deletion mark is not).
+    """
+    fields: dict[str, Any] = {
+        "page_id": point_id // PASSAGE_STRIDE,
+        "revision_id": 1,
+        "chunk": point_id % PASSAGE_STRIDE,
+        "section": "",
+        "disambiguation": False,
+        "text_hash": 1,
+        "embed_hash": 2,
+    }
+    fields.update(payload)
+    if not hashed:
+        del fields["embed_hash"]
+    if bare:
+        fields = {}
+    world.client.upsert(
+        _COLLECTION,
+        points=[models.PointStruct(id=point_id, vector=[1.0, 2.0, 3.0, 4.0], payload=fields)],
+        wait=True,
+    )
+
+
+def _lose(world: _World, *point_ids: int) -> None:
+    """Delete points, as a lost write does."""
+    world.client.delete(_COLLECTION, points_selector=models.PointIdsList(points=list(point_ids)))
+
+
+def _passage_text(world: _World, page_id: int, chunk: int) -> str:
+    """The text a full run over October's store embeds for one passage."""
+    article = next(article for article in world.old if article.page_id == page_id)
+    return next(text for piece, text in embeddable_passages(article)[0] if piece.index == chunk)
+
+
+def _damage(world: _World, *, legacy: bool) -> list[str]:
+    """Every kind of damage a sweep must find, spread over the pages so that windows hold it.
+
+    A point that came back on page 1; a stale copy on page 2 and a missing point on page 3 (each
+    needs a vector); a stale payload on page 5; the points of page 9, which the store lacks, and
+    of pages 40 and above, which are above its last; one more that came back on page 16.
+
+    Returns:
+        The texts a repair must embed: the stale copy's and the missing point's.
+    """
+    hashed = not legacy
+    _plant(world, passage_point_id(1, 8), hashed=hashed)
+    _plant(world, passage_point_id(2, 2), hashed=hashed, **_BAD_COPY)
+    _lose(world, passage_point_id(3, 1))
+    world.client.set_payload(
+        _COLLECTION, payload={"revision_id": 1}, points=[passage_point_id(5, 0)]
+    )
+    _plant(world, passage_point_id(9, 0), hashed=hashed)
+    _plant(world, passage_point_id(16, 6), hashed=hashed)
+    _plant(world, passage_point_id(40, 0), hashed=hashed)
+    return [_passage_text(world, 2, 2), _passage_text(world, 3, 1)]
+
+
+@pytest.mark.contract
+@_SEEDS
+def test_repair_clean_collection_writes_nothing_and_embeds_nothing(
+    tmp_path: Path, legacy: bool
+) -> None:
+    world = _world(tmp_path, legacy=legacy)
+    before, state = _dump(world.client, _COLLECTION), _state(world)
+    chaos, embedder = _Chaos(world.client), _Embedder()
+    report = _repair(world, embedder, client=chaos, window_pages=2, scroll_pages=3)
+    assert chaos.writes == []
+    assert embedder.requests == []
+    assert (report.pages, report.fixed) == (_OCTOBER_PAGES, 0)
+    assert (report.embedded, report.moved, report.kept, report.deleted) == (0, 0, 0, 0)
+    assert (report.passages, report.expected, report.dry_run) == (54, 54, False)
+    # A legacy point is kept as it is: no write gives it an `embed_hash` (D16).
+    _assert_same_points(_dump(world.client, _COLLECTION), before)
+    # The state is as it was: the repair's fields are back to their defaults, the count recorded.
+    assert _state(world) == state
+    assert _state(world)["repair_phase"] == ""
+    assert world.sleeps.seconds == [60.0]
+
+
+@pytest.mark.contract
+@_SEEDS
+@pytest.mark.parametrize("scroll_pages", [1, 4, 512])
+def test_repair_points_that_came_back_on_a_listed_page_are_deleted(
+    tmp_path: Path, legacy: bool, scroll_pages: int
+) -> None:
+    world = _world(tmp_path, legacy=legacy)
+    # Page 2 holds chunks 0 to 3 and page 11 chunks 0 and 1: ids a later month deleted.
+    for point_id in (passage_point_id(2, 7), passage_point_id(2, 9), passage_point_id(11, 5)):
+        _plant(world, point_id, hashed=not legacy)
+    chaos, embedder = _Chaos(world.client), _Embedder()
+    report = _repair(world, embedder, client=chaos, window_pages=2, scroll_pages=scroll_pages)
+    assert (report.fixed, report.deleted) == (2, 3)
+    assert (report.embedded, report.moved, report.kept) == (0, 0, 0)
+    assert {method for method, _ in chaos.writes} == {"delete"}
+    assert frozenset().union(*(pages for _, pages in chaos.writes)) == {2, 11}
+    assert embedder.requests == []
+    _assert_october(world, tmp_path, legacy=legacy)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("scroll_pages", [1, 3, 512])
+def test_repair_points_of_a_page_the_store_lacks_are_deleted_wherever_the_page_is(
+    tmp_path: Path, scroll_pages: int
+) -> None:
+    world = _world(tmp_path)
+    # Page 0 is before the store's first page, 9 between 8 and 11, 40 and 41 above its last (24).
+    orphans = [
+        passage_point_id(0, 1),
+        passage_point_id(9, 0),
+        passage_point_id(9, 1),
+        passage_point_id(40, 0),
+        passage_point_id(41, 3),
+    ]
+    for point_id in orphans:
+        _plant(world, point_id)
+    report = _repair(world, window_pages=2, scroll_pages=scroll_pages)
+    assert (report.deleted, report.fixed) == (5, 4)  # four pages, none of them the store's
+    assert report.pages == _OCTOBER_PAGES + 4
+    _assert_october(world, tmp_path)
+
+
+@pytest.mark.contract
+@_SEEDS
+def test_repair_stale_copy_is_embedded_again_and_nothing_else_is_written(
+    tmp_path: Path, legacy: bool
+) -> None:
+    world = _world(tmp_path, legacy=legacy)
+    # Another text's vector under a hash and text hash that are not this passage's: what the
+    # point held before a month's edit, brought back.
+    _plant(world, passage_point_id(2, 2), hashed=not legacy, **_BAD_COPY)
+    chaos, embedder = _Chaos(world.client), _Embedder()
+    report = _repair(world, embedder, client=chaos, window_pages=2)
+    assert (report.embedded, report.moved, report.kept, report.deleted, report.fixed) == (
+        1,
+        0,
+        0,
+        0,
+        1,
+    )
+    assert embedder.texts == [_passage_text(world, 2, 2)]
+    assert chaos.writes == [("upsert", frozenset({2}))]
+    _assert_october(world, tmp_path, legacy=legacy)
+
+
+@pytest.mark.contract
+@_SEEDS
+def test_repair_stale_payload_is_written_over_the_point_it_belongs_to_and_the_vector_is_kept(
+    tmp_path: Path, legacy: bool
+) -> None:
+    world = _world(tmp_path, legacy=legacy)
+    point_id = passage_point_id(2, 1)
+    world.client.set_payload(
+        _COLLECTION, payload={"revision_id": 1, "disambiguation": True}, points=[point_id]
+    )
+    chaos, embedder = _Chaos(world.client), _Embedder()
+    report = _repair(world, embedder, client=chaos, window_pages=2)
+    assert (report.kept, report.embedded, report.moved, report.deleted, report.fixed) == (
+        1,
+        0,
+        0,
+        0,
+        1,
+    )
+    [(keys, ids)] = chaos.payload_operations
+    assert (set(keys), ids) == ({"revision_id", "disambiguation"}, [point_id])
+    assert chaos.calls["upsert"] == 0
+    assert embedder.requests == []
+    _assert_october(world, tmp_path, legacy=legacy)
+
+
+@pytest.mark.contract
+@_SEEDS
+def test_repair_missing_point_of_a_listed_page_is_embedded(tmp_path: Path, legacy: bool) -> None:
+    world = _world(tmp_path, legacy=legacy)
+    _lose(world, passage_point_id(8, 1))
+    embedder = _Embedder()
+    report = _repair(world, embedder, window_pages=2)
+    assert (report.embedded, report.passages) == (1, _OCTOBER_PASSAGES)
+    assert embedder.texts == [_passage_text(world, 8, 1)]
+    _assert_october(world, tmp_path, legacy=legacy)
+
+
+@pytest.mark.contract
+def test_repair_a_vector_on_the_wrong_id_is_moved_before_the_id_it_sits_on_is_overwritten(
+    tmp_path: Path,
+) -> None:
+    world = _world(tmp_path)
+    low, high = passage_point_id(2, 1), passage_point_id(2, 2)
+    [source] = world.client.retrieve(_COLLECTION, ids=[high], with_payload=True, with_vectors=True)
+    # The passage that belongs on (2, 2) sits on (2, 1), a stale copy of an earlier layout of the
+    # page, and (2, 2) is gone. The passage that belongs on (2, 1) is embedded over the copy, so
+    # the copy's vector has to be read first.
+    world.client.upsert(
+        _COLLECTION,
+        points=[
+            models.PointStruct(id=low, vector=source.vector, payload={**source.payload, "chunk": 1})
+        ],
+        wait=True,
+    )
+    _lose(world, high)
+    embedder = _Embedder()
+    report = _repair(world, embedder, window_pages=2)
+    assert (report.embedded, report.moved) == (1, 1)
+    assert embedder.texts == [_passage_text(world, 2, 1)]
+    _assert_october(world, tmp_path)
+
+
+@pytest.mark.contract
+@_SEEDS
+def test_repair_run_again_after_it_finished_writes_nothing(tmp_path: Path, legacy: bool) -> None:
+    world = _world(tmp_path, legacy=legacy)
+    _damage(world, legacy=legacy)
+    _repair(world, window_pages=2, scroll_pages=3)
+    state = _state_bytes(world)
+    chaos, embedder = _Chaos(world.client), _Embedder()
+    report = _repair(world, embedder, client=chaos, window_pages=2, scroll_pages=3)
+    assert (chaos.writes, embedder.requests) == ([], [])
+    assert report.fixed == 0
+    assert _state_bytes(world) == state
+    _assert_october(world, tmp_path, legacy=legacy)
+
+
+# -- the repair: a dry run -----------------------------------------------------------------------
+
+
+@pytest.mark.contract
+def test_repair_dry_run_writes_nothing_and_reports_what_a_repair_would_do(tmp_path: Path) -> None:
+    world = _world(tmp_path)
+    _damage(world, legacy=False)
+    state, points = _state_bytes(world), _dump(world.client, _COLLECTION)
+    chaos = _Chaos(world.client)
+    report = _repair(world, dry_run=True, client=chaos, window_pages=2, scroll_pages=3)
+    assert chaos.writes == []
+    assert report.dry_run is True
+    # The pages that disagree: 1, 16, 9 and 40 (points to delete), 2 and 3 (a vector), 5 (payload).
+    assert report.fixed == 7
+    assert (report.embedded, report.moved, report.kept, report.deleted) == (2, 0, 1, 4)
+    assert report.pages == _OCTOBER_PAGES + 2  # the store's, and pages 9 and 40, which it lacks
+    # The collection as it is now (54, four planted, one lost: the planted copy is not new), and
+    # what the store says it should hold.
+    assert (report.passages, report.expected) == (_OCTOBER_PASSAGES + 3, _OCTOBER_PASSAGES)
+    _nothing_written(world, state, points)
+
+
+@pytest.mark.contract
+def test_repair_dry_run_of_a_clean_collection_finds_nothing(tmp_path: Path) -> None:
+    world = _world(tmp_path)
+    state, points = _state_bytes(world), _dump(world.client, _COLLECTION)
+    report = _repair(world, dry_run=True, window_pages=2)
+    assert (report.fixed, report.embedded, report.kept, report.deleted) == (0, 0, 0, 0)
+    assert (report.passages, report.expected) == (54, 54)
+    _nothing_written(world, state, points)
+
+
+@pytest.mark.contract
+def test_repair_dry_run_embeds_nothing_and_reads_moves_without_writing_them(
+    tmp_path: Path,
+) -> None:
+    world = _world(tmp_path)
+    low, high = passage_point_id(2, 1), passage_point_id(2, 2)
+    [source] = world.client.retrieve(_COLLECTION, ids=[high], with_payload=True, with_vectors=True)
+    world.client.upsert(
+        _COLLECTION,
+        points=[
+            models.PointStruct(id=low, vector=source.vector, payload={**source.payload, "chunk": 1})
+        ],
+        wait=True,
+    )
+    _lose(world, high)
+    state, points = _state_bytes(world), _dump(world.client, _COLLECTION)
+    report = _repair(world, dry_run=True)
+    assert (report.embedded, report.moved) == (1, 1)
+    _nothing_written(world, state, points)
+
+
+@pytest.mark.contract
+def test_repair_dry_run_of_a_pending_repair_reports_the_whole_collection_and_writes_nothing(
+    tmp_path: Path,
+) -> None:
+    world = _world(tmp_path)
+    _damage(world, legacy=False)
+    chaos = _Chaos(world.client)
+    chaos.kill_after = ("delete", 1)
+    with pytest.raises(_KilledError):
+        _repair(world, client=chaos, window_pages=2, scroll_pages=3)
+    assert _state(world)["repair_phase"] == "sweep"
+    state, points = _state_bytes(world), _dump(world.client, _COLLECTION)
+    report = _repair(world, dry_run=True, window_pages=2, scroll_pages=3)
+    # The first window (pages 1 and 2) was written but for its checkpoint, so two pages are mended
+    # already and the five others are found: the dry run starts over from the first page.
+    assert (report.dry_run, report.fixed, report.deleted, report.embedded) == (True, 5, 3, 1)
+    _nothing_written(world, state, points)
+
+
+# -- the repair: refusals, and what a refusal leaves ---------------------------------------------
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_repair_refuses_while_a_catch_up_is_pending_and_writes_nothing(
+    tmp_path: Path, dry_run: bool
+) -> None:
+    world = _world(tmp_path)
+    chaos = _Chaos(world.client)
+    chaos.kill_after = ("upsert", 1)
+    with pytest.raises(_KilledError):
+        _run(world, client=chaos, window_pages=2)
+    state, points = _state_bytes(world), _dump(world.client, _COLLECTION)
+    lists = [path.read_bytes() for path in _lists(world)]
+    embedder = _Embedder()
+    with pytest.raises(
+        EmbedRefused, match=rf"a catch-up of {_COLLECTION} to snapshot {_NEW_TAG} is pending"
+    ) as refused:
+        _repair(world, embedder, dry_run=dry_run)
+    assert "embed --full" in str(refused.value)
+    assert embedder.requests == []
+    assert _state_bytes(world) == state
+    assert [path.read_bytes() for path in _lists(world)] == lists
+    _assert_same_points(_dump(world.client, _COLLECTION), points)
+
+
+@pytest.mark.contract
+def test_repair_pending_blocks_the_catch_up_and_choose_mode_until_it_is_finished(
+    tmp_path: Path,
+) -> None:
+    world = _world(tmp_path)
+    _damage(world, legacy=False)
+    chaos = _Chaos(world.client)
+    chaos.kill_after = ("delete", 1)
+    with pytest.raises(_KilledError):
+        _repair(world, client=chaos, window_pages=2, scroll_pages=3)
+    state, points = _state_bytes(world), _dump(world.client, _COLLECTION)
+    embedder = _Embedder()
+    with pytest.raises(EmbedRefused, match=r"a repair of .* is pending") as refused:
+        _run(world, embedder, window_pages=2)
+    assert "embed --repair" in str(refused.value)
+    # Even where nothing else is due: the collection is not what its state says.
+    with pytest.raises(EmbedRefused, match=r"a repair of .* is pending"):
+        _choose(world, tag=_OLD_TAG)
+    with pytest.raises(EmbedRefused, match=r"a repair of .* is pending"):
+        _run(world, embedder, dry_run=True)
+    assert embedder.requests == []
+    assert _state_bytes(world) == state
+    _assert_same_points(_dump(world.client, _COLLECTION), points)
+    _repair(world, window_pages=2, scroll_pages=3)
+    assert _choose(world) == "catch_up"
+    _run(world, window_pages=2)
+    _assert_full_run(world, tmp_path)
+
+
+@pytest.mark.contract
+def test_repair_makes_the_catch_up_base_check_pass_again(tmp_path: Path) -> None:
+    world = _world(tmp_path)
+    # Qdrant gave back two points on restart: 56 held, and the state says 54.
+    _plant(world, passage_point_id(2, 7))
+    _plant(world, passage_point_id(40, 0))
+    with pytest.raises(EmbedRefused, match=r"holds 56 points but its state says 54"):
+        _run(world, window_pages=2)
+    report = _repair(world, window_pages=2)
+    assert (report.deleted, report.passages) == (2, 54)
+    assert _state(world)["passages"] == 54
+    _run(world, window_pages=2)
+    _assert_full_run(world, tmp_path)
+
+
+@pytest.mark.contract
+def test_repair_records_the_count_the_store_gives_when_it_is_the_state_that_was_wrong(
+    tmp_path: Path,
+) -> None:
+    world = _world(tmp_path)
+    path = world.config.data_dir / "state" / f"index_semantic_{_OLD_TAG}.json"
+    state = _state(world)
+    state["passages"] = 60
+    path.write_text(json.dumps(state), encoding="utf-8")
+    with pytest.raises(EmbedRefused, match=r"holds 54 points but its state says 60"):
+        _run(world)
+    chaos = _Chaos(world.client)
+    _repair(world, client=chaos)
+    assert chaos.writes == []
+    assert _state(world)["passages"] == 54
+    _run(world, window_pages=2)
+    _assert_full_run(world, tmp_path)
+
+
+@pytest.mark.contract
+def test_repair_refuses_a_store_of_another_size_than_the_run_completed_over(
+    tmp_path: Path,
+) -> None:
+    world = _world(tmp_path)
+    path = world.config.data_dir / "state" / f"index_semantic_{_OLD_TAG}.json"
+    state = _state(world)
+    state["articles"] = 100
+    path.write_text(json.dumps(state), encoding="utf-8")
+    _plant(world, passage_point_id(40, 0))
+    written, points = _state_bytes(world), _dump(world.client, _COLLECTION)
+    with pytest.raises(EmbedRefused, match=r"has 22 articles, but .* was completed over 100"):
+        _repair(world)
+    # The sweep would have deleted every page this store lacks: nothing was written.
+    assert _state_bytes(world) == written
+    _assert_same_points(_dump(world.client, _COLLECTION), points)
+
+
+@pytest.mark.contract
+def test_repair_of_the_store_of_the_applied_snapshot_gone_refuses(tmp_path: Path) -> None:
+    world = _world(tmp_path)
+    store_path(world.config.data_dir, make_snapshot("2026-10-01")).unlink()
+    state, points = _state_bytes(world), _dump(world.client, _COLLECTION)
+    with pytest.raises(EmbedRefused, match=r"article store of snapshot 20261001"):
+        _repair(world)
+    _nothing_written(world, state, points)
+
+
+@pytest.mark.contract
+def test_repair_without_a_semantic_collection_refuses(tmp_path: Path) -> None:
+    world = _world(tmp_path)
+    with pytest.raises(EmbedRefused, match=r"no semantic collection to bring forward"):
+        asyncio.run(run_repair(world.config, memory_client(), _Embedder()))
+
+
+@pytest.mark.contract
+def test_repair_without_an_embedder_refuses_unless_it_is_a_dry_run(tmp_path: Path) -> None:
+    world = _world(tmp_path)
+    with pytest.raises(ValueError, match="needs an embedder"):
+        asyncio.run(run_repair(world.config, world.client, None))
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("option", ["builders", "scroll_pages"])
+def test_repair_a_number_of_builders_or_a_block_size_below_one_is_refused(
+    tmp_path: Path, option: str
+) -> None:
+    world = _world(tmp_path)
+    with pytest.raises(ValueError, match="must be positive"):
+        _repair(world, **{option: 0})
+
+
+@pytest.mark.contract
+def test_repair_trip_refuses_and_a_rerun_refuses_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _world(tmp_path)
+    monkeypatch.setattr(catchup, "_REPAIR_TRIP_POINTS", 2)
+    # Page 2 has three points that came back, one more than the trip allows; page 20 has one more.
+    for point_id in (passage_point_id(2, 7), passage_point_id(2, 8), passage_point_id(2, 9)):
+        _plant(world, point_id)
+    _plant(world, passage_point_id(20, 5))
+    with pytest.raises(EmbedRefused, match=r"deleted 3 points, more than the 2 that") as refused:
+        _repair(world, window_pages=2)
+    assert "embed --full" in str(refused.value)
+    state = _state(world)
+    assert (state["repair_phase"], state["repair_deleted"], state["repair_last_page_id"]) == (
+        "sweep",
+        3,
+        2,
+    )
+    # The counters are in the state, so the next start refuses before it builds a window.
+    again, chaos = _Embedder(), _Chaos(world.client)
+    with pytest.raises(EmbedRefused, match=r"deleted 3 points, more than the 2 that"):
+        _repair(world, again, client=chaos, window_pages=2)
+    assert (again.requests, chaos.writes) == ([], [])
+    assert _state(world)["repair_last_page_id"] == 2
+
+
+@pytest.mark.contract
+def test_repair_tail_over_the_trip_refuses_before_deleting_any_of_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _world(tmp_path)
+    monkeypatch.setattr(catchup, "_REPAIR_TRIP_POINTS", 2)
+    # Six points above the store's last page, three more than the trip allows.
+    tail = [passage_point_id(40 + n, 0) for n in range(6)]
+    for point_id in tail:
+        _plant(world, point_id)
+    with pytest.raises(
+        EmbedRefused, match=r"about to delete 6 more above the store's last page, more than the 2"
+    ) as refused:
+        _repair(world, window_pages=2)
+    assert "embed --full" in str(refused.value)
+    # A delete that is counted afterwards is a delete that was made: none of it was.
+    assert len(world.client.retrieve(_COLLECTION, ids=tail)) == len(tail)
+    state = _state(world)
+    assert (state["repair_phase"], state["repair_deleted"]) == ("sweep", 0)
+    # A rerun finds the same tail and refuses again without touching it.
+    again, chaos = _Embedder(), _Chaos(world.client)
+    with pytest.raises(EmbedRefused, match=r"about to delete 6 more"):
+        _repair(world, again, client=chaos, window_pages=2)
+    assert (again.requests, chaos.writes) == ([], [])
+    assert len(world.client.retrieve(_COLLECTION, ids=tail)) == len(tail)
+
+
+@pytest.mark.contract
+def test_repair_tail_within_the_trip_is_deleted_and_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _world(tmp_path)
+    monkeypatch.setattr(catchup, "_REPAIR_TRIP_POINTS", 6)
+    tail = [passage_point_id(40 + n, 0) for n in range(6)]
+    for point_id in tail:
+        _plant(world, point_id)
+    report = _repair(world, window_pages=2)
+    assert report.deleted == 6
+    assert world.client.retrieve(_COLLECTION, ids=tail) == []
+    _assert_october(world, tmp_path)
+
+
+# -- the repair: the Qdrant version it writes into -----------------------------------------------
+#
+# Qdrant 1.12.4 loses a delete or a write applied while a segment is optimized (fixed in 1.12.5;
+# D18 chooses 1.12.6 and says to upgrade before repairing). The real in-memory client reports its
+# own library's version (1.12.2), so the fixture reports 1.12.6 and these tests change what it says.
+
+
+class _Versioned:
+    """A client that reports another server version and passes everything else through."""
+
+    def __init__(self, client: QdrantClient, version: str) -> None:
+        """Wrap `client`, answering `info` with `version`."""
+        self._client = client
+        self._version = version
+
+    def info(self) -> models.VersionInfo:
+        """What a server's root answers with."""
+        return models.VersionInfo(title="qdrant - vector search engine", version=self._version)
+
+    def __getattr__(self, name: str) -> Any:
+        """Pass anything else to the wrapped client."""
+        return getattr(self._client, name)
+
+
+def _on_version(
+    world: _World, engine: str, version: str, embedder: _Embedder | None = None, **options: Any
+) -> _Chaos:
+    """Run the `engine` ("repair" or "catch-up") over `world` on a Qdrant of `version`.
+
+    Returns:
+        The wrapper that saw the run, for what it was asked to write.
+    """
+    chaos = _Chaos(_Versioned(world.client, version))
+    if engine == "repair":
+        _repair(world, embedder, client=chaos, **options)
+    else:
+        _run(world, embedder, client=chaos, **options)
+    return chaos
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("engine", ["repair", "catch-up"])
+@pytest.mark.parametrize("version", ["1.12.4", "1.12.0", "1.11.12", "0.11.0"])
+def test_a_write_run_on_a_qdrant_older_than_the_fix_refuses_and_writes_nothing(
+    tmp_path: Path, engine: str, version: str
+) -> None:
+    world = _world(tmp_path)
+    if engine == "repair":
+        _damage(world, legacy=False)
+    state, points = _state_bytes(world), _dump(world.client, _COLLECTION)
+    embedder = _Embedder()
+    with pytest.raises(
+        EmbedRefused,
+        match=rf"a {engine} would write into a Qdrant that cannot keep it: "
+        rf"Qdrant is '{re.escape(version)}', older than 1\.12\.5",
+    ) as refused:
+        _on_version(world, engine, version, embedder)
+    assert "D18" in str(refused.value)
+    assert "Upgrade Qdrant" in str(refused.value)
+    assert embedder.requests == []
+    _nothing_written(world, state, points)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("engine", ["repair", "catch-up"])
+@pytest.mark.parametrize("version", ["", "latest", "v1.12.6", "1.12"])
+def test_a_write_run_on_a_version_it_cannot_read_refuses_and_writes_nothing(
+    tmp_path: Path, engine: str, version: str
+) -> None:
+    world = _world(tmp_path)
+    state, points = _state_bytes(world), _dump(world.client, _COLLECTION)
+    embedder = _Embedder()
+    with pytest.raises(EmbedRefused, match=r"which is not major\.minor\.patch") as refused:
+        _on_version(world, engine, version, embedder)
+    assert f"version {version!r}" in str(refused.value)
+    assert embedder.requests == []
+    _nothing_written(world, state, points)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("engine", ["repair", "catch-up"])
+@pytest.mark.parametrize("version", ["1.12.5", "1.12.6", "1.12.10", "1.13.0"])
+def test_a_write_run_on_a_qdrant_with_the_fix_goes_ahead(
+    tmp_path: Path, engine: str, version: str
+) -> None:
+    world = _world(tmp_path)
+    if engine == "repair":
+        _damage(world, legacy=False)
+    chaos = _on_version(world, engine, version)
+    assert chaos.writes != []
+    if engine == "repair":
+        _assert_october(world, tmp_path)
+    else:
+        _assert_full_run(world, tmp_path)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("engine", ["repair", "catch-up"])
+def test_a_dry_run_on_a_qdrant_older_than_the_fix_warns_and_writes_nothing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, engine: str
+) -> None:
+    world = _world(tmp_path)
+    if engine == "repair":
+        _damage(world, legacy=False)
+    state, points = _state_bytes(world), _dump(world.client, _COLLECTION)
+    with caplog.at_level(logging.WARNING):
+        chaos = _on_version(world, engine, "1.12.4", dry_run=True)
+    assert chaos.writes == []
+    _nothing_written(world, state, points)
+    warned = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "older than 1.12.5" in record.getMessage()
+    ]
+    assert len(warned) == 1
+    assert "this dry run writes nothing, a real run would refuse" in warned[0]
+
+
+# -- the repair: the count, the settling wait ----------------------------------------------------
+
+
+@pytest.mark.contract
+def test_repair_waits_once_before_recording_and_the_state_is_not_done_while_it_waits(
+    tmp_path: Path,
+) -> None:
+    seen: list[dict[str, Any]] = []
+    world = _world(tmp_path)
+    world.sleeps = _Sleeps(lambda: seen.append(_state(world)))
+    _damage(world, legacy=False)
+    _repair(world, window_pages=2, scroll_pages=3)
+    assert world.sleeps.seconds == [catchup._SETTLE_SECONDS] == [60.0]
+    # While it waited the repair was not recorded: pending, with the count the store gives.
+    assert [(state["repair_phase"], state["repair_expected"]) for state in seen] == [("sweep", 54)]
+    assert _state(world)["repair_phase"] == ""
+
+
+@pytest.mark.contract
+def test_repair_a_lost_new_point_is_found_by_the_count_and_swept_once_more(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = _world(tmp_path)
+    missing = passage_point_id(3, 1)
+    _lose(world, missing)
+    chaos = _Chaos(world.client)
+    chaos.lose = {missing}  # the one upsert that restores it is dropped
+    embedder = _Embedder()
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.catchup"):
+        report = _repair(world, embedder, client=chaos, window_pages=2)
+    assert "53 points where 54 are expected after a sweep; sweeping again" in caplog.text
+    assert embedder.texts == [_passage_text(world, 3, 1)] * 2  # once lost, once written
+    assert (report.passages, world.sleeps.seconds) == (54, [60.0])
+    _assert_october(world, tmp_path)
+
+
+@pytest.mark.contract
+def test_repair_count_still_wrong_after_the_second_sweep_refuses_and_stays_pending(
+    tmp_path: Path,
+) -> None:
+    world = _world(tmp_path)
+    missing = passage_point_id(3, 1)
+    _lose(world, missing)
+    chaos = _Chaos(world.client)
+    chaos.lose = {missing}
+    chaos.lose_limit = None
+    with pytest.raises(
+        EmbedRefused,
+        match=r"holds 53 points after the repair swept every page twice, where the store of "
+        r"snapshot 20261001 gives 54",
+    ) as refused:
+        _repair(world, client=chaos, window_pages=2)
+    assert "embed --repair --dry-run" in str(refused.value)
+    assert world.sleeps.seconds == []
+    assert _state(world)["repair_phase"] == "sweep"
+    # A later run, with the write working, sweeps once more and records the count.
+    _repair(world, window_pages=2)
+    assert _state(world)["repair_phase"] == ""
+    _assert_october(world, tmp_path)
+
+
+@pytest.mark.contract
+def test_repair_count_that_moved_during_the_wait_sends_the_run_back_through_the_sweep(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = _world(tmp_path)
+
+    def lose_a_point_once() -> None:
+        # The first wait: Qdrant restarts and one point, written a moment ago and not yet
+        # flushed, is gone. Only the count shows it (a brand-new id has nothing to compare with).
+        if len(world.sleeps.seconds) == 1:
+            _lose(world, passage_point_id(3, 1))
+
+    world.sleeps = _Sleeps(lose_a_point_once)
+    embedder = _Embedder()
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.catchup"):
+        _repair(world, embedder, window_pages=2)
+    assert "after the wait where 54 were counted before it; sweeping again" in caplog.text
+    assert embedder.texts == [_passage_text(world, 3, 1)]
+    assert world.sleeps.seconds == [60.0, 60.0]
+    _assert_october(world, tmp_path)
+
+
+@pytest.mark.contract
+def test_repair_count_that_moves_during_two_waits_refuses_and_stays_pending(
+    tmp_path: Path,
+) -> None:
+    world = _world(tmp_path)
+    world.sleeps = _Sleeps(lambda: _lose(world, passage_point_id(3, 1)))
+    with pytest.raises(
+        EmbedRefused, match=r"held 54 points when the repair had swept it and 53 after waiting"
+    ):
+        _repair(world, window_pages=2)
+    assert world.sleeps.seconds == [60.0, 60.0]
+    assert _state(world)["repair_phase"] == "sweep"
+
+
+# -- the repair: killed and resumed --------------------------------------------------------------
+
+
+@pytest.mark.contract
+@_SEEDS
+@pytest.mark.parametrize(
+    "kill",
+    [
+        ("upsert", 1),
+        ("upsert", 2),
+        ("batch_update_points", 1),
+        ("delete", 1),
+        ("delete", 2),
+        ("delete", 3),
+        ("delete", 4),  # the last: the points above the store's last page
+        ("count", 1),
+    ],
+)
+def test_repair_killed_after_a_write_and_resumed_equals_a_full_run(
+    tmp_path: Path, legacy: bool, kill: tuple[str, int]
+) -> None:
+    world = _world(tmp_path, legacy=legacy)
+    wanted = _damage(world, legacy=legacy)
+    chaos = _Chaos(world.client)
+    chaos.kill_after = kill
+    first = _Embedder()
+    with pytest.raises(_KilledError):
+        _repair(world, first, client=chaos, window_pages=2, scroll_pages=3)
+    assert _state(world)["repair_phase"] == "sweep"
+    second = _Embedder()
+    _repair(world, second, window_pages=2, scroll_pages=3)
+    # A window written and not checkpointed is found written: it embeds nothing the first run did
+    # not, and never a text that was not damaged.
+    assert set(second.texts) <= set(wanted)
+    assert len(second.texts) <= len(wanted)
+    _assert_october(world, tmp_path, legacy=legacy)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("writer", [_kill_before_state_write, _kill_after_state_write])
+@pytest.mark.parametrize("nth", [1, 2, 4, 9, 13, 14, 15])
+def test_repair_killed_at_a_checkpoint_and_resumed_equals_a_full_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writer: Any, nth: int
+) -> None:
+    world = _world(tmp_path)
+    wanted = _damage(world, legacy=False)
+    with monkeypatch.context() as patched:
+        writer(patched, nth)
+        with pytest.raises(_KilledError):
+            _repair(world, window_pages=2, scroll_pages=3)
+    second = _Embedder()
+    _repair(world, second, window_pages=2, scroll_pages=3)
+    assert set(second.texts) <= set(wanted)
+    _assert_october(world, tmp_path)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("writer", [_kill_before_state_write, _kill_after_state_write])
+@pytest.mark.parametrize("nth", [1, 2, 3, 9, 10, 11, 12, 13, 24])
+@pytest.mark.parametrize("scroll_pages", [1, 5])
+def test_repair_of_orphan_pages_killed_at_a_checkpoint_and_resumed_equals_a_full_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    writer: Any,
+    nth: int,
+    scroll_pages: int,
+) -> None:
+    world = _world(tmp_path)
+    wanted = _damage(world, legacy=False)
+    # More points of pages the store lacks, with no payload: below its first page, between pages 8
+    # and 11 (where the checkpoints of one-page windows fall on and between them), and on page 10.
+    for point_id in (passage_point_id(0, 3), passage_point_id(10, 0), passage_point_id(10, 4)):
+        _plant(world, point_id, bare=True)
+    with monkeypatch.context() as patched:
+        writer(patched, nth)
+        # A kill that falls past the last write of the state does not fire: the run completes.
+        with contextlib.suppress(_KilledError):
+            _repair(world, window_pages=1, scroll_pages=scroll_pages)
+    second = _Embedder()
+    _repair(world, second, window_pages=1, scroll_pages=scroll_pages)
+    assert set(second.texts) <= set(wanted)
+    _assert_october(world, tmp_path)
+    assert _state(world)["repair_phase"] == ""
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("builders", [1, 4])
+def test_repair_windows_are_the_same_with_one_builder_as_with_four(
+    tmp_path: Path, builders: int
+) -> None:
+    world = _world(tmp_path)
+    _damage(world, legacy=False)
+    chaos = _Chaos(world.client)
+    report = _repair(world, client=chaos, window_pages=2, scroll_pages=3, builders=builders)
+    assert (report.embedded, report.kept, report.deleted, report.fixed) == (2, 1, 4, 7)
+    # One write call a kind of write a window: the windows are cut by pages, whichever thread
+    # prepared them.
+    assert chaos.writes == [
+        ("upsert", frozenset({2})),
+        ("delete", frozenset({1})),
+        ("upsert", frozenset({3})),
+        ("batch_update_points", frozenset({5})),
+        ("delete", frozenset({9})),
+        ("delete", frozenset({16})),
+        ("delete", frozenset({40})),
+    ]
+    assert _builders_left() == []
+    _assert_october(world, tmp_path)
+
+
+# -- the repair: what is logged ------------------------------------------------------------------
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_repair_logs_counts_never_text(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, dry_run: bool
+) -> None:
+    world = _world(tmp_path)
+    _damage(world, legacy=False)
+    with caplog.at_level(logging.DEBUG):
+        _repair(world, dry_run=dry_run, progress_seconds=0.0, window_pages=2, scroll_pages=3)
+    logged = [record.getMessage() for record in caplog.records]
+    assert any("repair" in line and "pages" in line and "deleted" in line for line in logged)
+    forbidden = [article.title for article in world.old] + ["committee", "covered here"]
+    for line in logged:
+        assert not [secret for secret in forbidden if secret in line], line
+
+
+# -- the repair: points found by id, whatever their payload says ---------------------------------
+#
+# Qdrant 1.12.4 gave deleted points back with no payload (its row is deleted durably) and with their
+# old vector, listed still under their old page in the payload index (2026-12-04). A filter on the
+# payload finds some such points and misses the others, so the sweep reads by id, takes the page
+# from the id, and treats a payload it cannot read as a point of unknown text.
+
+
+class _Scrolled:
+    """A client whose scroll answers a fixed list of ids a request at a time, and logs requests."""
+
+    def __init__(self, ids: list[Any], *, per_request: int = 2) -> None:
+        """Answer these ids (any type), `per_request` at a time, with no payload."""
+        self._ids = ids
+        self._per_request = per_request
+        #: The `offset` of every request, in order.
+        self.offsets: list[Any] = []
+
+    def scroll(self, **kwargs: Any) -> tuple[list[Any], Any]:
+        """The next records from the offset on, and the offset after them (None at the end)."""
+        offset = kwargs["offset"]
+        self.offsets.append(offset)
+        start = next(
+            (
+                position
+                for position, point_id in enumerate(self._ids)
+                if offset is None
+                or point_id == offset
+                or (isinstance(point_id, int) and isinstance(offset, int) and point_id >= offset)
+            ),
+            len(self._ids),
+        )
+        chunk = self._ids[start : start + self._per_request]
+        after = start + self._per_request
+        return (
+            [SimpleNamespace(id=point_id, payload=None) for point_id in chunk],
+            self._ids[after] if after < len(self._ids) else None,
+        )
+
+
+@pytest.mark.contract
+def test_scroll_ids_finds_points_by_id_whatever_their_payload_says(tmp_path: Path) -> None:
+    world = _world(tmp_path)
+    page2 = [passage_point_id(2, chunk) for chunk in range(4)]
+    page3 = [passage_point_id(3, chunk) for chunk in range(4)]
+    world.client.clear_payload(_COLLECTION, points_selector=models.PointIdsList(points=page2))
+    world.client.set_payload(_COLLECTION, payload={"page_id": 99}, points=page3)
+    found = catchup._scroll_ids(world.client, _COLLECTION, 2, 3, True)
+    assert {page: [point_id for point_id, _ in points] for page, points in found.items()} == {
+        2: page2,
+        3: page3,
+    }
+    assert [payload for _, payload in found[2]] == [{}] * 4
+    # The page is the id's: a filter on the payload's finds neither of the two pages.
+    assert catchup._scroll_pages(world.client, _COLLECTION, [2, 3], True) == {}
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize(
+    ("first", "last", "pages"),
+    [
+        (0, 1, [1]),
+        (3, 5, [3, 4, 5]),
+        (8, 11, [8, 11]),
+        (9, 10, []),
+        (23, None, [23, 24]),
+        (25, None, []),
+    ],
+    ids=["from-zero", "inside", "across-a-gap", "inside-a-gap", "to-the-end", "past-the-end"],
+)
+@pytest.mark.parametrize("per_request", [1000, 3])
+def test_scroll_ids_reads_exactly_the_pages_of_the_range(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first: int,
+    last: int | None,
+    pages: list[int],
+    per_request: int,
+) -> None:
+    world = _world(tmp_path)
+    monkeypatch.setattr(catchup, "_SCROLL_POINTS", per_request)
+    found = catchup._scroll_ids(world.client, _COLLECTION, first, last, False)
+    assert list(found) == pages
+    assert [payload for points in found.values() for _, payload in points] == [{}] * sum(
+        len(points) for points in found.values()
+    )
+
+
+@pytest.mark.unit
+def test_scroll_ids_stops_at_the_first_request_that_crosses_the_last_id() -> None:
+    ids = [passage_point_id(page, chunk) for page in range(1, 6) for chunk in range(2)]
+    client = _Scrolled(ids, per_request=3)
+    found = catchup._scroll_ids(client, "c", 1, 2, False)  # type: ignore[arg-type]
+    assert list(found) == [1, 2]
+    # Ids 10000, 10001, 20000 | 20001, 30000 (past the range: the last request) and no more.
+    assert client.offsets == [passage_point_id(1, 0), passage_point_id(2, 1)]
+
+
+@pytest.mark.unit
+def test_scroll_ids_a_point_id_that_is_not_a_number_refuses() -> None:
+    client = _Scrolled([passage_point_id(1, 0), "7f4b8a62-0b1c-4a52-9d64-2f1d3d7a1c11"])
+    with pytest.raises(EmbedRefused, match="id that is not a number"):
+        catchup._scroll_ids(client, "c", 1, None, False)  # type: ignore[arg-type]
+
+
+@pytest.mark.unit
+def test_scroll_ids_points_that_come_back_out_of_order_refuse() -> None:
+    client = _Scrolled([passage_point_id(2, 0), passage_point_id(1, 0)])
+    with pytest.raises(EmbedRefused, match="did not come back in id order"):
+        catchup._scroll_ids(client, "c", 1, None, False)  # type: ignore[arg-type]
+
+
+@pytest.mark.unit
+def test_held_points_lenient_reads_an_empty_payload_as_a_point_of_unknown_text() -> None:
+    point_id = passage_point_id(2, 3)
+    [held] = catchup._held_points(2, [(point_id, {})], lenient=True)
+    assert held == HeldPoint(point_id, 3, None, None, 0, "", False)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "damage",
+    [
+        {"text_hash": None},
+        {"text_hash": "not a number"},
+        {"chunk": None},
+        {"page_id": 9},
+        {"page_id": None},
+    ],
+    ids=["no-text-hash", "text-hash-not-a-number", "no-chunk", "another-page", "no-page"],
+)
+def test_held_points_lenient_reads_a_payload_that_is_not_the_points_own_as_unknown(
+    damage: dict[str, Any],
+) -> None:
+    payload = {
+        "page_id": 2,
+        "revision_id": 71,
+        "chunk": 3,
+        "section": "History",
+        "disambiguation": False,
+        "text_hash": 5,
+        "embed_hash": 6,
+    }
+    point_id = passage_point_id(2, 3)
+    assert catchup._held_points(2, [(point_id, payload)], lenient=True)[0].text_hash == 5
+    [held] = catchup._held_points(2, [(point_id, {**payload, **damage})], lenient=True)
+    assert (held.text_hash, held.embed_hash) == (None, None)
+
+
+@pytest.mark.unit
+def test_held_points_not_lenient_still_refuses_a_payload_it_cannot_read() -> None:
+    with pytest.raises(EmbedRefused, match="page 2 has a payload this catch-up cannot read"):
+        catchup._held_points(2, [(passage_point_id(2, 0), {})])
+
+
+def _unknown(chunk: int) -> HeldPoint:
+    """A held point of page `_PAGE` whose payload could not be read."""
+    return HeldPoint(_id(chunk), chunk, None, None, 0, "", False)
+
+
+@pytest.mark.unit
+def test_reconcile_a_point_of_unknown_text_on_a_passage_id_is_embedded_over_not_kept() -> None:
+    article = _page()
+    held = [point for point in _Collection.full_run(article).held() if point.point_id != _id(2)]
+    ops = reconcile(_PAGE, article, article, [*held, _unknown(2)])
+    assert [(point_id, payload["chunk"]) for point_id, _, payload in ops.embeds] == [(_id(2), 2)]
+    assert (ops.keep_updates, ops.moves, ops.deletes) == ((), (), ())
+
+
+@pytest.mark.unit
+def test_reconcile_a_point_of_unknown_text_on_an_id_that_is_no_passage_is_deleted() -> None:
+    article = _page()
+    held = _Collection.full_run(article).held()
+    ops = reconcile(_PAGE, article, article, [*held, _unknown(7), _unknown(9)])
+    assert ops.deletes == (_id(7), _id(9))
+    assert (ops.keep_updates, ops.moves, ops.embeds) == ((), (), ())
+
+
+@pytest.mark.unit
+def test_reconcile_a_point_of_unknown_text_is_never_the_source_of_a_move() -> None:
+    article = _page()
+    held = _Collection.full_run(article).held()
+    # What is held for chunk 2's text sits on id 1 now, with no payload to say so: it is not
+    # taken for a source, so chunk 2 (gone from its own id) is embedded, not moved.
+    kept = [point for point in held if point.point_id not in (_id(1), _id(2))]
+    ops = reconcile(_PAGE, article, article, [*kept, _unknown(1)])
+    assert sorted(point_id for point_id, _, _ in ops.embeds) == [_id(1), _id(2)]
+    assert ops.moves == ()
+
+
+@pytest.mark.unit
+def test_reconcile_a_point_of_unknown_text_on_a_page_the_store_lacks_is_deleted() -> None:
+    ops = reconcile(_PAGE, None, None, [_unknown(0), _unknown(5)])
+    assert ops.deletes == (_id(0), _id(5))
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("damage", ["empty", "only-page-id", "foreign-page"])
+@_SEEDS
+def test_repair_points_of_ids_that_are_no_passage_are_deleted_whatever_their_payload_says(
+    tmp_path: Path, legacy: bool, damage: str
+) -> None:
+    world = _world(tmp_path, legacy=legacy)
+    # A listed page's extra id, one on a page the store lacks (9, between 8 and 11) and one
+    # above its last page (40): as many ways of coming back as the payload has.
+    extras = [passage_point_id(2, 7), passage_point_id(9, 0), passage_point_id(40, 0)]
+    for point_id in extras:
+        if damage == "empty":
+            _plant(world, point_id, bare=True)
+        elif damage == "only-page-id":
+            _plant(world, point_id, bare=True)
+            world.client.set_payload(
+                _COLLECTION, payload={"page_id": point_id // PASSAGE_STRIDE}, points=[point_id]
+            )
+        else:
+            _plant(world, point_id, hashed=not legacy, page_id=777)
+    chaos, embedder = _Chaos(world.client), _Embedder()
+    report = _repair(world, embedder, client=chaos, window_pages=2, scroll_pages=3)
+    assert (report.deleted, report.fixed, report.embedded, report.kept) == (3, 3, 0, 0)
+    assert {method for method, _ in chaos.writes} == {"delete"}
+    assert embedder.requests == []
+    _assert_october(world, tmp_path, legacy=legacy)
+
+
+@pytest.mark.contract
+@_SEEDS
+@pytest.mark.parametrize("old_vector", [True, False], ids=["old-vector", "right-vector"])
+def test_repair_a_point_on_a_passage_id_with_no_payload_is_overwritten_with_the_right_vector(
+    tmp_path: Path, legacy: bool, old_vector: bool
+) -> None:
+    world = _world(tmp_path, legacy=legacy)
+    point_id = passage_point_id(2, 2)
+    if old_vector:
+        # What the 2,367 are: the vector the point had before the month's edit, no payload.
+        _plant(world, point_id, bare=True)
+    else:
+        # Whether its vector is the right one cannot be known without it, and nothing is assumed.
+        world.client.clear_payload(
+            _COLLECTION, points_selector=models.PointIdsList(points=[point_id])
+        )
+    chaos, embedder = _Chaos(world.client), _Embedder()
+    report = _repair(world, embedder, client=chaos, window_pages=2)
+    assert (report.embedded, report.moved, report.kept, report.deleted, report.fixed) == (
+        1,
+        0,
+        0,
+        0,
+        1,
+    )
+    assert embedder.texts == [_passage_text(world, 2, 2)]
+    assert chaos.writes == [("upsert", frozenset({2}))]
+    _assert_october(world, tmp_path, legacy=legacy)
+
+
+@pytest.mark.contract
+def test_repair_a_point_that_names_another_page_than_its_id_is_overwritten_not_kept(
+    tmp_path: Path,
+) -> None:
+    world = _world(tmp_path)
+    point_id = passage_point_id(2, 1)
+    world.client.set_payload(_COLLECTION, payload={"page_id": 9}, points=[point_id])
+    embedder = _Embedder()
+    report = _repair(world, embedder, window_pages=2)
+    assert (report.embedded, report.kept) == (1, 0)
+    assert embedder.texts == [_passage_text(world, 2, 1)]
+    _assert_october(world, tmp_path)
+
+
+@pytest.mark.contract
+def test_repair_a_point_with_no_payload_is_never_the_source_of_a_move(tmp_path: Path) -> None:
+    world = _world(tmp_path)
+    low, high = passage_point_id(2, 1), passage_point_id(2, 2)
+    [source] = world.client.retrieve(_COLLECTION, ids=[high], with_payload=True, with_vectors=True)
+    # Chunk 2's vector is on id (2, 1) and says nothing about itself, and (2, 2) is gone: there
+    # is no source, so both are embedded, which is what the empty payload leaves a repair able to
+    # prove (with the payload it would be a move, `..._is_moved_before_...`).
+    world.client.upsert(
+        _COLLECTION,
+        points=[models.PointStruct(id=low, vector=source.vector, payload={})],
+        wait=True,
+    )
+    _lose(world, high)
+    embedder = _Embedder()
+    report = _repair(world, embedder, window_pages=2)
+    assert (report.embedded, report.moved) == (2, 0)
+    _assert_october(world, tmp_path)
+
+
+@pytest.mark.contract
+def test_repair_writes_a_pages_upserts_before_its_deletes_and_never_both_for_one_id(
+    tmp_path: Path,
+) -> None:
+    world = _world(tmp_path)
+    # Page 2: an unreadable point on a passage id (overwritten) and one that came back with no
+    # payload on an id that is none (deleted): two different ids, one upsert and one delete.
+    _plant(world, passage_point_id(2, 1), bare=True)
+    _plant(world, passage_point_id(2, 8), bare=True)
+    chaos = _Chaos(world.client)
+    _repair(world, client=chaos, window_pages=2)
+    assert chaos.writes == [("upsert", frozenset({2})), ("delete", frozenset({2}))]
+    _assert_october(world, tmp_path)
+
+
+@pytest.mark.contract
+def test_repair_dry_run_finds_the_points_with_no_payload_and_writes_nothing(
+    tmp_path: Path,
+) -> None:
+    world = _world(tmp_path)
+    _plant(world, passage_point_id(2, 1), bare=True)  # a passage id: overwritten
+    _plant(world, passage_point_id(2, 8), bare=True)  # no passage id: deleted
+    _plant(world, passage_point_id(9, 0), bare=True)  # a page the store lacks
+    state, points = _state_bytes(world), _dump(world.client, _COLLECTION)
+    chaos = _Chaos(world.client)
+    report = _repair(world, dry_run=True, client=chaos, window_pages=2, scroll_pages=3)
+    assert chaos.writes == []
+    # Two pages: page 2 (one overwritten, one deleted) and page 9, which the store lacks.
+    assert (report.fixed, report.embedded, report.deleted) == (2, 1, 2)
+    assert (report.passages, report.expected) == (_OCTOBER_PASSAGES + 2, _OCTOBER_PASSAGES)
+    _nothing_written(world, state, points)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("scroll_pages", [1, 4, 512])
+def test_repair_reads_every_point_once_over_blocks_of_any_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scroll_pages: int
+) -> None:
+    world = _world(tmp_path)
+    monkeypatch.setattr(catchup, "_SCROLL_POINTS", 5)  # several requests a block
+    seen: list[int] = []
+    real = catchup._scroll_ids
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        found = real(*args, **kwargs)
+        seen.extend(point_id for points in found.values() for point_id, _ in points)
+        return found
+
+    monkeypatch.setattr(catchup, "_scroll_ids", recording)
+    report = _repair(world, window_pages=2, scroll_pages=scroll_pages)
+    # Every point of the collection was in some block, once: the blocks cut the id space.
+    assert sorted(seen) == sorted(point_id for point_id, _, _ in _dump(world.client, _COLLECTION))
+    assert (report.fixed, report.passages) == (0, _OCTOBER_PASSAGES)

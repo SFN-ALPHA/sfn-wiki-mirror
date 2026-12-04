@@ -4,7 +4,8 @@
 user `wikimirror-sync`. One run reads Qdrant's systemd unit and its memory, asks Qdrant about every
 mirror collection (`wikipedia_lexical_*`, `wikipedia_semantic_*`), repairs two things, and writes
 `<data_dir>/state/maintenance.json` (`maintenance_record`) for `/v1/wiki/health` and
-`wiki-mirror status`. The two repairs:
+`wiki-mirror status`. It also counts the two served collections exactly now and then (below). The
+two repairs:
 
 * **Resume.** A collection whose status is `grey` has optimizations pending that Qdrant does not
   start. Qdrant 1.12 does not restart them after it restarts until some update operation arrives:
@@ -79,6 +80,21 @@ Non-obvious constraints:
   build leaves it there. The embedding run never writes the build state (`__main__`), so a
   killed one has nothing to mark. The marking is a problem in the run's record and a log line
   (`build_interrupted`), not an action: actions are per collection.
+* **The exact counts: rare, quiet, and compared with what the state promised.** Qdrant 1.12.4
+  gave back 3,771 points on a clean restart (2026-12-04): deleted points came back, and nothing
+  said so until the next catch-up refused at its base count. An exact count of the semantic
+  collection took about 7 s on the box (the lexical one about 26 s, 2026-10-19), so health, which
+  is polled, never takes one. This job does, for the collections the two aliases point at, when
+  the previous count is more than `_COUNT_EVERY_HOURS` old, when Qdrant has been started since it
+  (its systemd invocation changed: a restart is exactly when this happened), when the state's
+  number moved (a catch-up, a repair or a build finished), or when there is none. It records
+  each count beside the number the collection's state promised at that moment
+  (`maintenance_record.CountReport`), and health compares the two. A count is only taken while
+  nothing is changing the collection: the build lock is free (a build or an embedding run would
+  hold it) and the state promises a number (`embed.semantic_recorded_passages`: not while a
+  catch-up or a repair is pending), and it is thrown away if the lock was taken or the promise
+  changed while it was being made. A count that cannot be taken is a problem in the record, and
+  is tried again next run.
 * **Nothing Qdrant or systemd does stops the record.** Qdrant not answering, `systemctl` missing
   or slow, an unreadable cgroup file: each becomes `None` fields and a problem sentence, and the
   record is still written. The command exits 1 only when the record cannot be written or the
@@ -104,7 +120,7 @@ import shlex
 import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
 
@@ -124,6 +140,7 @@ from wiki_mirror.config import MirrorConfig
 from wiki_mirror.maintenance_record import (
     COLLECTION_STATUSES,
     CollectionReport,
+    CountReport,
     MaintenanceAction,
     MaintenanceRecord,
     QdrantUnitReport,
@@ -166,9 +183,14 @@ _UNIT_PROPERTIES: Final = (
 #: milliseconds; a longer wait means systemd is wedged, which is itself the finding.
 _SYSTEMCTL_TIMEOUT_SECONDS: Final = 10
 
-#: Longest the job waits for one Qdrant call, seconds. The job runs every 15 minutes and a
-#: Qdrant that does not answer within a minute is the finding, not something to wait out.
-QDRANT_TIMEOUT_SECONDS: Final = 60
+#: Longest the job waits for one Qdrant call, seconds: the client's HTTP timeout (`_maintain`) and
+#: the server-side limit the exact count asks for (`_count_exactly`), which the client's would cut
+#: short if it were lower. The exact count of the 41M-point keyword collection took 26 s warm
+#: (`embed._COUNT_TIMEOUT_SECONDS`), and the job counts just after Qdrant starts, with its caches
+#: cold, so Qdrant's own 60 s default was too close; 120 s is that with margin, and two counts
+#: plus the other calls still fit the unit's `TimeoutStartSec=5min`. The job runs every 15
+#: minutes, and a Qdrant that does not answer in two is the finding, not something to wait out.
+QDRANT_TIMEOUT_SECONDS: Final = 120
 
 #: The collections the job looks after: the names `index` and `embed` create.
 _MIRROR_PREFIXES: Final = ("wikipedia_lexical_", "wikipedia_semantic_")
@@ -228,6 +250,13 @@ _RESUMES_AFTER_RESTARTS: Final = 1
 #: The user the operator runs a hand resume as: the build user (`SYNC_USER` in
 #: `deploy/install.sh`), which the job itself runs as.
 _SYNC_USER: Final = "wikimirror-sync"
+
+#: Hours after which an exact point count is taken again (module docstring). A count costs about
+#: 7 s of Qdrant's time for the semantic collection and about 26 s for the lexical one, so twice a
+#: day is under a minute of it a day; and the restart that caused the drift this watches for
+#: (2026-12-04) triggers a count of its own, so the interval only bounds how long a damage that no
+#: restart explains (a lost write, a point deleted by hand) goes unseen.
+_COUNT_EVERY_HOURS: Final = 12
 
 #: The build phases in which a build is running and has not finished: the same three as
 #: `api._BUILDING_PHASES` (private there, so stated again here). `serving` is not one: it is the
@@ -505,9 +534,10 @@ def run_maintenance(
     failed (`_Job.mark_interrupted_build`, which does not need Qdrant); ask Qdrant about every
     mirror collection (if it does not answer, record that and stop); resume the `grey` ones
     unless the crash-loop guard holds them (module docstring); reconcile the semantic
-    collection's settings; write the record. Nothing in the previous record decides what is
-    sent: the guard reads systemd's restart count afresh, so a missing, damaged or foreign record
-    changes nothing but the carried `last_action` and crash time.
+    collection's settings; count the served collections exactly if that is due; write the record.
+    Nothing in the previous record decides what is sent: the guard reads systemd's restart count
+    afresh, so a missing, damaged or foreign record changes nothing but the carried `last_action`
+    and crash time, and the counts, which are taken again.
 
     Args:
         config: Service settings (`data_dir`, `min_free_disk_gb`).
@@ -533,6 +563,7 @@ def run_maintenance(
     job.problems.extend(reading.problems)
     job.mark_interrupted_build()
     job.heal()
+    job.take_counts()
     last_action = job.actions[-1] if job.actions else (previous.last_action if previous else None)
     record = MaintenanceRecord(
         ran_at=_stamp(clock),
@@ -541,6 +572,7 @@ def run_maintenance(
         actions=tuple(job.actions),
         last_action=last_action,
         problems=tuple(job.problems),
+        counts=tuple(job.counts),
     )
     write_maintenance_record(config.data_dir, record)
     for problem in record.problems:
@@ -560,6 +592,14 @@ def run_maintenance(
 def _stamp(clock: Clock) -> str:
     """The clock's current time as a record time (UTC, `YYYY-MM-DDTHH:MM:SSZ`)."""
     return clock().astimezone(UTC).strftime(_STAMP)
+
+
+def _parse_stamp(text: str) -> datetime | None:
+    """A record time (`_STAMP`) as an aware datetime, or None if it is not one."""
+    try:
+        return datetime.strptime(text, _STAMP).replace(tzinfo=UTC)
+    except ValueError:
+        return None
 
 
 def _require_writable_state(data_dir: Path) -> None:
@@ -621,12 +661,17 @@ class _Job:
             clock: The current time, timezone-aware.
             unit: This run's reading of Qdrant's unit, `last_crash_at` filled in.
             previous: The previous run's record, or None on the first run. Only its `resumed`
-                actions are read, for the "still paused" problem; no decision depends on it.
+                actions are read, for the "still paused" problem, and its counts, to know when
+                the next is due; no decision about what to send depends on it.
         """
         self._config = config
         self._client = client
         self._clock = clock
         self._unit = unit
+        self._previous_counts = previous.counts if previous else ()
+        #: The mirror aliases and the collections they point at, as `heal` found them; empty when
+        #: Qdrant did not answer.
+        self._aliases: dict[str, str] = {}
         #: The previous run's `resumed` actions by collection. One that is `grey` again now was
         #: not helped by the resume. Only that run's own actions count, not the carried
         #: `last_action`: a resume long ago says nothing about a pause today.
@@ -638,6 +683,7 @@ class _Job:
         self.reports: list[CollectionReport] = []
         self.actions: list[MaintenanceAction] = []
         self.problems: list[str] = []
+        self.counts: list[CountReport] = []
 
     def mark_interrupted_build(self) -> None:
         """Write `phase: failed` into a build state that says in progress when no build runs.
@@ -721,6 +767,7 @@ class _Job:
             # and assertion errors. Whichever it is, Qdrant did not answer, and the record says so.
             self.problems.append(f"Qdrant did not answer: {type(exc).__name__}")
             return
+        self._aliases = aliases
         alias_of = {
             collection: alias
             for alias, collection in aliases.items()
@@ -731,6 +778,139 @@ class _Job:
             info = self._describe(name)
             if info is not None:
                 self._look_after(name, alias_of.get(name), info, is_target=name == target)
+
+    def take_counts(self) -> None:
+        """Count the two served collections exactly where that is due, and carry the other counts.
+
+        For each of the lexical and the semantic alias's collection whose state promises a count
+        (`_promised`): the previous count is carried forward if it is still about the state's
+        number and not due again (`_count_is_due`), and a new one is taken otherwise, if nothing
+        is changing the collections (`_busy`). A count that was due and could not be taken (the
+        lock is held, Qdrant did not answer) leaves the previous one, if any, in the record, and
+        is due again next run. Nothing here raises.
+        """
+        promised = self._promised()
+        previous = {count.collection: count for count in self._previous_counts}
+        due: dict[str, int] = {}
+        for name, expected in promised.items():
+            before = previous.get(name)
+            # A count made for another promise (a catch-up, a repair or a build finished since)
+            # says nothing about this one: it is dropped, not carried.
+            current = before if before is not None and before.expected == expected else None
+            if current is not None:
+                self.counts.append(current)
+            if current is None or self._count_is_due(current):
+                due[name] = expected
+        names = list(due)
+        for position, name in enumerate(names):
+            # Asked before each count, not once: a count takes seconds, and a run that took the
+            # lock meanwhile has made the next one pointless.
+            busy = self._busy()
+            if busy is not None:
+                logger.info(
+                    "maintain: not counting %s now: %s",
+                    ", ".join(sorted(names[position:])),
+                    busy,
+                    extra={"component": "maintain", "event": "count_deferred"},
+                )
+                return
+            fresh = self._count_exactly(name, due[name])
+            if fresh is not None:
+                self.counts = [count for count in self.counts if count.collection != name]
+                self.counts.append(fresh)
+
+    def _promised(self) -> dict[str, int]:
+        """The point counts the states of the served collections promise now, by collection.
+
+        The lexical alias's collection by its index state, the semantic alias's by its embed
+        state; a collection whose state promises nothing (a run is changing it, or there is no
+        usable state) is left out.
+        """
+        data_dir = self._config.data_dir
+        promised: dict[str, int] = {}
+        lexical = self._aliases.get(index.ALIAS)
+        if lexical is not None:
+            kept = index.recorded_passages(data_dir, lexical)
+            if kept is not None:
+                promised[lexical] = kept
+        semantic = self._aliases.get(embed.ALIAS)
+        if semantic is not None:
+            total = embed.semantic_recorded_passages(data_dir, semantic, quiet=True)
+            if total is not None:
+                promised[semantic] = total
+        return promised
+
+    def _count_is_due(self, count: CountReport) -> bool:
+        """Whether a count is old enough, or older than the Qdrant that is running now.
+
+        Due when it is `_COUNT_EVERY_HOURS` old, when its time is unreadable or in the future (a
+        damaged stamp must not silence the counts), or when Qdrant's unit has a different
+        invocation id than at the count (it was started since: the restart this watches for). An
+        unknown id now cannot tell, so it is not a reason by itself.
+        """
+        taken = _parse_stamp(count.at)
+        now = self._clock().astimezone(UTC)
+        if taken is None or taken > now or now - taken >= timedelta(hours=_COUNT_EVERY_HOURS):
+            return True
+        invocation = self._unit.invocation_id
+        return invocation is not None and invocation != count.invocation_id
+
+    def _busy(self) -> str | None:
+        """A sentence saying something may be changing the collections now, or None.
+
+        The build lock, probed and let go at once as for a settings change
+        (`_what_settings_wait_for`): a build or an embedding run holds it for as long as it runs,
+        and a collection that is being written has no count worth recording.
+        """
+        try:
+            with build_lock(self._config.data_dir):
+                pass
+        except BuildLockedError:
+            return "a build or embedding run holds the build lock"
+        except OSError as exc:
+            return f"the build lock could not be checked ({type(exc).__name__})"
+        return None
+
+    def _count_exactly(self, name: str, expected: int) -> CountReport | None:
+        """One collection's exact point count, as a record entry; None if it is not to be trusted.
+
+        The count is thrown away when, by the time it returns, a run holds the build lock or the
+        state promises another number: either may have changed the collection under it. A
+        drift is a warning in the log (the numbers only); health says it in words.
+
+        Args:
+            name: The collection.
+            expected: What its state promised before the count.
+        """
+        try:
+            exact = int(
+                self._client.count(
+                    collection_name=name, exact=True, timeout=QDRANT_TIMEOUT_SECONDS
+                ).count
+            )
+        except Exception as exc:
+            # Broad for the reason in `heal`: one count that fails must not stop the record.
+            self.problems.append(
+                f"{name}: could not count its points exactly ({type(exc).__name__})"
+            )
+            return None
+        if self._busy() is not None or self._promised().get(name) != expected:
+            return None
+        if exact != expected:
+            logger.warning(
+                "maintain: %s holds %d points but its state says %d",
+                name,
+                exact,
+                expected,
+                extra={"component": "maintain", "event": "count_drift"},
+            )
+        return CountReport(
+            collection=name,
+            exact=exact,
+            expected=expected,
+            at=_stamp(self._clock),
+            invocation_id=self._unit.invocation_id,
+        )
 
     def _describe(self, name: str) -> models.CollectionInfo | None:
         """Qdrant's description of one collection, or None (with a problem unless it is gone)."""

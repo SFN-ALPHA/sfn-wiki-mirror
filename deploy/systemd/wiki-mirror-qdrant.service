@@ -67,7 +67,7 @@
 # own 2G cap) then sums to 28 + 2 + 1.5 + 0.25 + about 1.25 = 33 GB of caps on a 32 GB box, the
 # same over-commit D15 accepted: the process really uses a few hundred MB. A box with less RAM
 # lowers the cap by the difference and pays in cache. The anonymous peak during a monthly build,
-# when two keyword indexes exist side by side, is an estimate (12 GB) and still to be measured. A
+# when two keyword indexes exist side by side, was measured at 13.7 GB (2026-11-27, D11). A
 # cap set at runtime with `systemctl set-property --runtime` lasts until reboot, where this value
 # applies again (as after the next install.sh run): a reboot during a build restores 28G, and
 # the build, resumed, lowers it at its start.

@@ -10,13 +10,16 @@
 # Usage:
 #   wiki-mirror status                  the mirror's health, the units, the next scheduled build
 #   wiki-mirror build-now               start a build now (hours; follow it with `wiki-mirror logs build`)
-#   wiki-mirror embed-now [--dry-run|--full]
+#   wiki-mirror embed-now [--dry-run|--full|--repair [--dry-run]]
 #                                 bring the semantic index up to the served snapshot: after the first
 #                                 run a catch-up of hours that embeds only what changed (follow it
 #                                 with `wiki-mirror logs embed`; resumes where it stopped). --dry-run
 #                                 plans the catch-up in the foreground and prints its counts, writing
 #                                 nothing; run it first. --full embeds every passage into a new
-#                                 collection (days), on purpose only
+#                                 collection (days), on purpose only. --repair sweeps every page of
+#                                 the collection and fixes it to exactly what its snapshot's article
+#                                 store says (hours), for a point count that no longer matches its
+#                                 state; --repair --dry-run counts what is wrong, writing nothing
 #   wiki-mirror logs [api|build|embed|maintain|qdrant]
 #                                 follow a unit's journal (default: api); maintain is the
 #                                 15-minute job that heals and reports on Qdrant
@@ -463,20 +466,34 @@ cmd_build_now() {
 #                        when a run succeeds (ExecStopPost), so a later start, automatic or by
 #                        `systemctl start`, is a catch-up only again; a refused run (exit 2)
 #                        keeps it, and the next embed-now rewrites it.
+#   embed-now --repair   the same with `--repair` (`EMBED_ARGS=--repair`): a sweep of every page of
+#                        the semantic collection against the article store of the snapshot it
+#                        reflects, for a collection whose point count no longer matches its state
+#                        (Qdrant gave deleted points back on a restart, 2026-12-04). Hours; it
+#                        resumes where it stopped and refuses while a catch-up is pending.
 #   embed-now --dry-run  plan the catch-up in the foreground and print its counts; nothing is
 #                        written or embedded. It runs as the unit's user, on the unit's clean
 #                        environment, and needs no embedding key (a dry run builds no embedding
 #                        client), so embedding.env is not loaded: nothing here can echo the key.
+#   embed-now --repair --dry-run
+#                        the same sweep in the foreground, read-only: how many pages disagree and
+#                        how many points are extra. It reads and cuts every article of the store,
+#                        so it takes about as long as the repair's own sweep (hours, not minutes);
+#                        run it first, and again afterwards to see that nothing is left. It holds
+#                        the build lock for those hours, like any run, so a build or an automatic
+#                        start that fires meanwhile exits 1 on the lock.
 cmd_embed_now() {
     require_root embed-now
     local mode=""
-    case "$#:${1:-}" in
-        0:)          ;;
-        1:--full)    mode=full ;;
-        1:--dry-run) mode=dry-run ;;
-        *) die "usage: wiki-mirror embed-now [--dry-run|--full]" ;;
+    case "$#:${1:-}:${2:-}" in
+        0::)                                       ;;
+        1:--full:)                                 mode=full ;;
+        1:--dry-run:)                              mode=dry-run ;;
+        1:--repair:)                               mode=repair ;;
+        2:--repair:--dry-run | 2:--dry-run:--repair) mode=repair-dry-run ;;
+        *) die "usage: wiki-mirror embed-now [--dry-run|--full|--repair [--dry-run]]" ;;
     esac
-    if [[ "$mode" == dry-run ]]; then
+    if [[ "$mode" == dry-run || "$mode" == repair-dry-run ]]; then
         # Any active state, auto-restart included: the unit would start in the middle of a plan
         # that takes some thirty minutes and fail on the lock it holds.
         if [[ "$(systemctl is-active "$EMBED_UNIT" 2>/dev/null || true)" =~ ^(active|activating)$ ]]; then
@@ -491,32 +508,39 @@ cmd_embed_now() {
     if [[ "$(systemctl is-active "$BUILD_UNIT" 2>/dev/null || true)" =~ ^(active|activating)$ ]]; then
         die "a build is running or waiting to retry - follow it with: wiki-mirror logs build"
     fi
-    if [[ "$mode" == dry-run ]]; then
+    if [[ "$mode" == dry-run || "$mode" == repair-dry-run ]]; then
         # Into the data directory like the unit's WorkingDirectory; `env -i` is the unit's clean
         # environment (no proxy variable can send the loopback call to Qdrant elsewhere). The exit
         # code is the program's: 2 when it refuses, with its reason on stderr.
         local status=0
+        local -a dry_args=(--dry-run)
+        if [[ "$mode" == repair-dry-run ]]; then
+            dry_args=(--repair --dry-run)
+        fi
         ( cd "$DATA_DIR" && runuser -u "$SYNC_USER" -- env -i PATH=/usr/bin:/bin \
-            "$VENV/bin/python" -I -m wiki_mirror --config "$CONF_DIR/mirror.yaml" embed --dry-run ) || status=$?
+            "$VENV/bin/python" -I -m wiki_mirror --config "$CONF_DIR/mirror.yaml" embed "${dry_args[@]}" ) || status=$?
         exit "$status"
     fi
     # Always written, for a plain run too: the unit's own default is `--catch-up-only` (what the
     # automatic start after a build runs), and the file overrides it. An empty value is the plain
     # run, which may also start a full first run or resume an unfinished one.
     mkdir -p -m 0755 "$(dirname "$EMBED_ARGS_FILE")"
-    if [[ "$mode" == full ]]; then
-        ( umask 022 && printf 'EMBED_ARGS=--full\n' > "$EMBED_ARGS_FILE" )
-    else
-        ( umask 022 && printf 'EMBED_ARGS=\n' > "$EMBED_ARGS_FILE" )
-    fi
+    case "$mode" in
+        full)   ( umask 022 && printf 'EMBED_ARGS=--full\n' > "$EMBED_ARGS_FILE" ) ;;
+        repair) ( umask 022 && printf 'EMBED_ARGS=--repair\n' > "$EMBED_ARGS_FILE" ) ;;
+        *)      ( umask 022 && printf 'EMBED_ARGS=\n' > "$EMBED_ARGS_FILE" ) ;;
+    esac
     systemctl reset-failed "$EMBED_UNIT" 2>/dev/null || true
     # --no-block: the run takes hours, a full one days, and the shell should come back.
     systemctl start --no-block "$EMBED_UNIT"
-    if [[ "$mode" == full ]]; then
-        printf 'Full embedding run started: every passage goes into a new collection (days).\n'
-    else
-        printf 'Embedding run started: a catch-up to the served snapshot (hours), or a full run if there is no semantic index yet.\n'
-    fi
+    case "$mode" in
+        full)
+            printf 'Full embedding run started: every passage goes into a new collection (days).\n' ;;
+        repair)
+            printf 'Repair run started: every page of the article store the semantic collection reflects (its applied snapshot) is checked against the collection and fixed in place (hours).\n' ;;
+        *)
+            printf 'Embedding run started: a catch-up to the served snapshot (hours), or a full run if there is no semantic index yet.\n' ;;
+    esac
     printf 'It is checkpointed: a stop, a failure or a reboot resumes where it left off.\n'
     printf '  follow:  wiki-mirror logs embed\n'
     printf '  stop:    systemctl stop %s\n' "$EMBED_UNIT"

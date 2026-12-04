@@ -47,5 +47,21 @@
     "detail": "status was grey (optimizations pending after a Qdrant restart); resumed them"
   },
   "problems": [],
-  "schema": 2
+  "counts": [
+    {
+      "collection": "wikipedia_lexical_20261001",
+      "exact": 41590915,
+      "expected": 41590915,
+      "at": "2026-10-23T12:30:04Z",
+      "invocation_id": "eca45b0334914a06bc0c80efc9d8cb79"
+    },
+    {
+      "collection": "wikipedia_semantic_20261001",
+      "exact": 41590915,
+      "expected": 41590915,
+      "at": "2026-10-23T12:30:04Z",
+      "invocation_id": "eca45b0334914a06bc0c80efc9d8cb79"
+    }
+  ],
+  "schema": 3
 }

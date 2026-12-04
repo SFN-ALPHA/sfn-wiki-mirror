@@ -27,6 +27,15 @@ change does not. Memory over 90% of the cap or a disk under its floor (or one th
 measured) holds a `grey` collection too. A hold lifts by itself when the count is back at zero,
 and a change the fake Qdrant applies settles instead of repeating.
 
+The exact counts (the drift Qdrant 1.12.4 left on 2026-12-04) are qualified last: both served
+collections are counted exactly and each count is recorded beside what its state promised; a
+collection a run is changing (a full run, a pending catch-up or repair) or whose state is absent is
+not counted; nothing is counted while the build lock is held, and a count that was made while a run
+took it, or while the state's promise moved, is thrown away; a count is carried until it is twelve
+hours old, until Qdrant has been started since, or until its promise is not the state's any more
+(a time in the future or unreadable is due); a count that fails is a problem and leaves the
+previous one; and the real client asks for an exact count of each collection.
+
 A build killed by a signal never writes `failed`: a state left in `downloading`, `parsing` or
 `indexing` with no process holding the build lock is rewritten as `failed` (counts kept) and
 reported as a problem; with the lock held, or in any other phase (the lock is not even taken), it
@@ -42,7 +51,9 @@ import json
 import logging
 import shutil
 import subprocess
-from datetime import UTC, datetime
+from contextlib import ExitStack
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -64,7 +75,7 @@ from tests.fixtures.qdrant_fakes import (
     semantic_info,
 )
 from tests.fixtures.wiki_mirror_fakes import make_config
-from wiki_mirror import build, embed, maintain
+from wiki_mirror import build, embed, index, maintain
 from wiki_mirror.build import build_lock
 from wiki_mirror.config import MirrorConfig
 from wiki_mirror.maintain import (
@@ -78,6 +89,7 @@ from wiki_mirror.maintain import (
 from wiki_mirror.maintenance_record import (
     MAX_TEXT_CHARS,
     CollectionReport,
+    CountReport,
     MaintenanceAction,
     MaintenanceRecord,
     QdrantUnitReport,
@@ -94,6 +106,13 @@ _RECORDED_START = "2026-10-23T07:12:23Z"
 
 #: The clock's stamp: `tests.fixtures.clock.EPOCH`.
 _NOW = "2026-01-01T12:00:00Z"
+
+#: The points both recorded collections hold (`tests/fixtures/qdrant/`), which the states
+#: written by `_mark_load` and `_mark_index` promise unless a test says otherwise.
+_POINTS = 41590915
+
+#: The invocation id of the recorded Qdrant unit (`tests/fixtures/systemd/`).
+_INVOCATION = "eca45b0334914a06bc0c80efc9d8cb79"
 
 _OLD_SEMANTIC = "wikipedia_semantic_20260901"
 
@@ -151,13 +170,25 @@ def _mirror(*, semantic: models.CollectionInfo | None = None, **kwargs: Any) -> 
     return FakeQdrant({SEMANTIC: semantic or semantic_info(), LEXICAL: lexical_info()}, **kwargs)
 
 
-def _mark_load(config: MirrorConfig, *, complete: bool, born: str = "20261001") -> None:
-    """Write the semantic collection's index state, as the embed stage leaves it."""
+def _mark_load(
+    config: MirrorConfig,
+    *,
+    complete: bool,
+    born: str = "20261001",
+    passages: int = _POINTS,
+    **changes: Any,
+) -> None:
+    """Write the semantic collection's index state, as the embed stage leaves it.
+
+    It promises `passages` points, which by default are the ones the recorded collections hold,
+    so that an exact count of the fakes finds no drift; `changes` are other fields of the state
+    (a pending catch-up or repair).
+    """
     state = embed._EmbedState(
         born=born,
         last_page_id=10,
         articles=10,
-        passages=20,
+        passages=passages,
         over_stride=0,
         empty=0,
         complete=complete,
@@ -166,7 +197,14 @@ def _mark_load(config: MirrorConfig, *, complete: bool, born: str = "20261001") 
         dimensions=1024,
         text_form=embed.TEXT_FORM,
     )
-    embed._write_state(embed.semantic_state_file(config.data_dir, born), state)
+    embed._write_state(embed.semantic_state_file(config.data_dir, born), replace(state, **changes))
+
+
+def _mark_index(config: MirrorConfig, *, passages: int = _POINTS, born: str = "20261001") -> None:
+    """Write the keyword collection's index state: the two fields the counts read."""
+    path = index.index_state_file(config.data_dir, born)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"complete": True, "passages": passages}), encoding="utf-8")
 
 
 def _run(
@@ -736,7 +774,7 @@ def _leave_record(config: MirrorConfig, state: str) -> None:
     if state == "damaged":
         path.write_text("{ not json", encoding="utf-8")
     elif state == "other-schema":
-        text = path.read_text(encoding="utf-8").replace('"schema": 2', '"schema": 3')
+        text = path.read_text(encoding="utf-8").replace('"schema": 3', '"schema": 4')
         path.write_text(text, encoding="utf-8")
     # The premise of every test using this: a damaged or foreign record reads as no record.
     assert (read_maintenance_record(config.data_dir) is not None) is (state == "fixture")
@@ -2299,4 +2337,361 @@ def test_run_maintenance_marks_a_killed_build_even_when_qdrant_does_not_answer(
     assert build.read_build_state(config.data_dir).phase == "failed"
     assert "Qdrant did not answer: ResponseHandlingException" in record.problems
     assert len(record.problems) == 2
+
+
+# -- the exact counts: the drift Qdrant 1.12.4 left on 2026-12-04 ---------------------------------
+#
+# A restart gave back deleted points and nothing said so until a catch-up refused at its base
+# count. The job counts the two served collections exactly, rarely and quietly, and records each
+# count beside what its state promised; health compares the two (test_api.py).
+
+
+def _count(
+    name: str,
+    *,
+    exact: int = _POINTS,
+    expected: int = _POINTS,
+    at: str = _NOW,
+    invocation: str | None = _INVOCATION,
+) -> CountReport:
+    """A count as the record holds it: by default one just taken, right, under the recorded unit."""
+    return CountReport(
+        collection=name, exact=exact, expected=expected, at=at, invocation_id=invocation
+    )
+
+
+def _ago(clock: FrozenClock, **elapsed: float) -> str:
+    """The record's stamp of a moment `elapsed` (`timedelta` keywords) before the clock's now."""
+    return (clock.now_value - timedelta(**elapsed)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _leave_counts(config: MirrorConfig, *counts: CountReport) -> None:
+    """Leave a previous run's record that holds these counts."""
+    record = MaintenanceRecord(ran_at=_NOW, qdrant=_unit(), counts=counts)
+    write_maintenance_record(config.data_dir, record)
+
+
+def _by_collection(record: MaintenanceRecord) -> dict[str, CountReport]:
+    """The record's counts by collection name."""
+    return {count.collection: count for count in record.counts}
+
+
+def _both_states(config: MirrorConfig) -> None:
+    """Both served collections' states promise the points the recorded collections hold."""
+    _mark_load(config, complete=True)
+    _mark_index(config)
+
+
+@pytest.mark.contract
+def test_counts_the_two_served_collections_exactly_and_records_what_their_states_promise(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _both_states(config)
+    qdrant = _mirror()
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.counted == [(LEXICAL, True), (SEMANTIC, True)]
+    assert _by_collection(record) == {LEXICAL: _count(LEXICAL), SEMANTIC: _count(SEMANTIC)}
+    assert record.problems == ()
+    # And the record on disk has them: that is what health reads.
+    assert read_maintenance_record(config.data_dir) == record
+
+
+@pytest.mark.contract
+def test_counts_a_collection_that_holds_more_than_its_state_says_records_both_and_warns(
+    config: MirrorConfig,
+    cgroup_root: Path,
+    frozen_clock: FrozenClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The live drift: 41,848,746 recorded, 41,852,517 held (2026-12-04).
+    _mark_load(config, complete=True, passages=41_848_746)
+    qdrant = _mirror()
+    qdrant.counts[SEMANTIC] = 41_852_517
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.maintain"):
+        record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert _by_collection(record)[SEMANTIC] == _count(
+        SEMANTIC, exact=41_852_517, expected=41_848_746
+    )
+    assert "holds 41852517 points but its state says 41848746" in caplog.text
+    assert record.problems == ()  # a drift is health's to say, not a problem of the job's own
+
+
+@pytest.mark.contract
+def test_counts_only_the_collections_whose_state_promises_a_number(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _mark_load(config, complete=True)  # no index state for the keyword collection
+    qdrant = _mirror()
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.counted == [(SEMANTIC, True)]
+    assert list(_by_collection(record)) == [SEMANTIC]
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize(
+    "changes",
+    [{"complete": False}, {"catchup_target": "20261201"}, {"repair_phase": "sweep"}],
+    ids=["a-full-run", "a-catch-up-pending", "a-repair-pending"],
+)
+def test_counts_nothing_of_a_semantic_collection_a_run_is_changing(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock, changes: dict[str, Any]
+) -> None:
+    # While a run is pending, its state promises nothing: the points are two months' at once.
+    complete = changes.pop("complete", True)
+    _mark_load(config, complete=complete, **changes)
+    _mark_index(config)
+    qdrant = _mirror()
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.counted == [(LEXICAL, True)]
+    assert list(_by_collection(record)) == [LEXICAL]
+
+
+@pytest.mark.contract
+def test_counts_nothing_while_a_build_or_an_embedding_run_holds_the_lock(
+    config: MirrorConfig,
+    cgroup_root: Path,
+    frozen_clock: FrozenClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _both_states(config)
+    qdrant = _mirror()
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.maintain"), build_lock(config.data_dir):
+        record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.counted == []
+    assert record.counts == ()
+    assert record.problems == ()
+    assert "not counting" in caplog.text
+
+
+@pytest.mark.contract
+def test_counts_a_previous_count_that_is_due_stays_in_the_record_while_the_lock_is_held(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _both_states(config)
+    old = [_count(name, at=_ago(frozen_clock, hours=13)) for name in (LEXICAL, SEMANTIC)]
+    _leave_counts(config, *old)
+    qdrant = _mirror()
+    with build_lock(config.data_dir):
+        record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.counted == []
+    assert record.counts == tuple(old)
+
+
+@pytest.mark.contract
+def test_counts_a_fresh_count_under_the_same_qdrant_is_carried_and_nothing_is_counted(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _both_states(config)
+    fresh = [_count(name, at=_ago(frozen_clock, hours=1)) for name in (LEXICAL, SEMANTIC)]
+    _leave_counts(config, *fresh)
+    qdrant = _mirror()
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.counted == []
+    assert record.counts == tuple(fresh)
+
+
+@pytest.mark.contract
+def test_counts_again_once_qdrant_has_been_started_since_the_last_count(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    # A restart is exactly when the drift happened: a count an hour old, from before it, is not
+    # trusted though it is far from due.
+    _both_states(config)
+    before = [
+        _count(name, at=_ago(frozen_clock, hours=1), invocation="before-the-restart")
+        for name in (LEXICAL, SEMANTIC)
+    ]
+    _leave_counts(config, *before)
+    qdrant = _mirror()
+    qdrant.counts[SEMANTIC] = _POINTS + 3_771
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert sorted(name for name, _ in qdrant.counted) == [LEXICAL, SEMANTIC]
+    counts = _by_collection(record)
+    assert counts[SEMANTIC] == _count(SEMANTIC, exact=_POINTS + 3_771)
+    assert counts[LEXICAL] == _count(LEXICAL)
+
+
+@pytest.mark.contract
+def test_counts_an_unreadable_invocation_now_is_not_a_reason_to_count_again(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _both_states(config)
+    fresh = [
+        _count(name, at=_ago(frozen_clock, hours=1), invocation="before-the-restart")
+        for name in (LEXICAL, SEMANTIC)
+    ]
+    _leave_counts(config, *fresh)
+    qdrant = _mirror()
+    record = _run(config, qdrant, cgroup_root, frozen_clock, show=_show(InvocationID=""))
+    assert qdrant.counted == []
+    assert record.counts == tuple(fresh)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize(
+    ("elapsed", "due"),
+    [
+        ({"hours": 11, "minutes": 59}, False),
+        ({"hours": 12}, True),
+        ({"hours": 30}, True),
+    ],
+    ids=["just-under-12-hours", "12-hours", "30-hours"],
+)
+def test_counts_again_when_the_last_count_is_twelve_hours_old(
+    config: MirrorConfig,
+    cgroup_root: Path,
+    frozen_clock: FrozenClock,
+    elapsed: dict[str, float],
+    due: bool,
+) -> None:
+    _both_states(config)
+    last = _ago(frozen_clock, **elapsed)
+    _leave_counts(config, _count(LEXICAL, at=last), _count(SEMANTIC, at=last))
+    qdrant = _mirror()
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert bool(qdrant.counted) is due
+    assert {count.at == _NOW for count in record.counts} == {due}
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("stamp", ["2099-01-01T00:00:00Z", "yesterday", ""])
+def test_counts_a_count_with_a_time_in_the_future_or_unreadable_is_due(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock, stamp: str
+) -> None:
+    # A damaged stamp must not silence the counts for good.
+    _both_states(config)
+    _leave_counts(config, *[_count(name, at=stamp) for name in (LEXICAL, SEMANTIC)])
+    qdrant = _mirror()
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert len(qdrant.counted) == 2
+    assert {count.at for count in record.counts} == {_NOW}
+
+
+@pytest.mark.contract
+def test_counts_a_count_made_for_another_promise_is_dropped_and_taken_again(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    # A catch-up (or a repair, or a build) finished since: the state's number moved, and the old
+    # count, however fresh, says nothing about the new one.
+    _both_states(config)
+    stale = [
+        _count(name, exact=100, expected=100, at=_ago(frozen_clock, minutes=5))
+        for name in (LEXICAL, SEMANTIC)
+    ]
+    _leave_counts(config, *stale)
+    qdrant = _mirror()
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert len(qdrant.counted) == 2
+    assert _by_collection(record) == {LEXICAL: _count(LEXICAL), SEMANTIC: _count(SEMANTIC)}
+
+
+@pytest.mark.contract
+def test_counts_a_count_made_for_another_promise_is_not_carried_when_it_cannot_be_retaken(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _both_states(config)
+    _leave_counts(config, _count(SEMANTIC, exact=100, expected=100))
+    with build_lock(config.data_dir):
+        record = _run(config, _mirror(), cgroup_root, frozen_clock)
+    assert record.counts == ()
+
+
+@pytest.mark.contract
+def test_counts_a_count_that_fails_is_a_problem_and_the_other_collection_is_still_counted(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _both_states(config)
+    qdrant = _mirror(errors={f"count:{SEMANTIC}": _refused()})
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert record.problems == (
+        f"{SEMANTIC}: could not count its points exactly (ResponseHandlingException)",
+    )
+    assert list(_by_collection(record)) == [LEXICAL]
+
+
+@pytest.mark.contract
+def test_counts_a_count_that_fails_leaves_the_previous_one_that_was_due_in_the_record(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _both_states(config)
+    old = _count(SEMANTIC, at=_ago(frozen_clock, hours=13))
+    _leave_counts(config, old)
+    qdrant = _mirror(errors={f"count:{SEMANTIC}": _refused()})
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert _by_collection(record)[SEMANTIC] == old
+    assert len(record.problems) == 1
+
+
+@pytest.mark.contract
+def test_counts_a_count_is_thrown_away_when_a_run_takes_the_lock_while_it_is_made(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _both_states(config)
+    qdrant = _mirror()
+    with ExitStack() as held:
+        qdrant.during_count = lambda name: held.enter_context(build_lock(config.data_dir))
+        record = _run(config, qdrant, cgroup_root, frozen_clock)
+    # The first count was made, the lock was taken in the middle of it, and the number is not
+    # one to record: the collection was being written. No problem either: it is simply later.
+    assert [name for name, _ in qdrant.counted] == [LEXICAL]
+    assert record.counts == ()
+    assert record.problems == ()
+
+
+@pytest.mark.contract
+def test_counts_a_count_is_thrown_away_when_the_state_changes_its_promise_while_it_is_made(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _mark_load(config, complete=True)
+    qdrant = _mirror()
+    # A catch-up finishes between the promise being read and the count returning.
+    qdrant.during_count = lambda name: _mark_load(config, complete=True, passages=_POINTS + 5)
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert [name for name, _ in qdrant.counted] == [SEMANTIC]
+    assert record.counts == ()
+
+
+@pytest.mark.contract
+def test_counts_nothing_when_qdrant_does_not_answer_about_its_aliases(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _both_states(config)
+    qdrant = _mirror(errors={"get_aliases": _refused()})
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.counted == []
+    assert record.counts == ()
+
+
+@pytest.mark.contract
+def test_counts_a_collection_that_has_no_alias_is_not_counted(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _both_states(config)
+    qdrant = _mirror(aliases={"wikipedia_lexical": LEXICAL})
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.counted == [(LEXICAL, True)]
+    assert list(_by_collection(record)) == [LEXICAL]
+
+
+@pytest.mark.contract
+def test_counts_over_the_real_client_ask_for_an_exact_count_of_each_served_collection(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _both_states(config)
+    requests: list[httpx.Request] = []
+    client = _real_client("collection_semantic_yellow.json", requests)
+    try:
+        record = _run(config, client, cgroup_root, frozen_clock)
+    finally:
+        client.close()
+    asked = [
+        (r.url.path, json.loads(r.content)["exact"])
+        for r in requests
+        if r.url.path.endswith("/points/count")
+    ]
+    assert asked == [
+        (f"/collections/{LEXICAL}/points/count", True),
+        (f"/collections/{SEMANTIC}/points/count", True),
+    ]
+    assert _by_collection(record) == {LEXICAL: _count(LEXICAL), SEMANTIC: _count(SEMANTIC)}
 

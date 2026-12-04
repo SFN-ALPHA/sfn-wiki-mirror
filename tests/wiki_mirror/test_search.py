@@ -4,7 +4,9 @@
 articles, so ranking is the engine's own: the tests assert ordering rules and shapes, not exact
 scores. Reads need no index and are plain unit tests over a fake article source. Failure paths
 named here: an index hit the store lacks is dropped, and so is one whose `text_hash` says it was
-cut from different text than the store holds (logged by page id only).
+cut from different text than the store holds (logged by page id only), and so is a point whose
+payload is empty, lacks `page_id`, `chunk` or `text_hash`, or holds one that is not an integer
+(in every mode, with one warning per query that counts them and never names text).
 
 The semantic and hybrid modes run over the same corpus with a semantic collection built by the
 real `run_embed` and a fake model whose vectors count topic words (`tests/fixtures`), so which
@@ -20,11 +22,13 @@ See docs/DESIGN.md sections 5, 6 and 12 and docs/DECISIONS.md D10.
 from __future__ import annotations
 
 import logging
+import re
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
 import pytest
-from qdrant_client import models
+from qdrant_client import QdrantClient, models
 
 from tests.fixtures.wiki_mirror_fakes import (
     EMBEDDING_URL,
@@ -42,7 +46,7 @@ from tests.fixtures.wiki_mirror_fakes import (
 )
 from wiki_mirror.index import collection_name, run_index
 from wiki_mirror.query_embed import QueryEmbedder
-from wiki_mirror.records import Article, text_hash
+from wiki_mirror.records import Article, passage_point_id, text_hash
 from wiki_mirror.search import (
     SearchMode,
     SemanticBinding,
@@ -620,6 +624,176 @@ def test_search_semantic_hit_cut_from_different_text_than_the_store_holds_is_dro
     page_ids = [r.page_id for r in search.search("airship", 8, mode).results]
     assert 3 not in page_ids
     assert {1, 2, 5} & set(page_ids)
+
+
+# -- a point whose payload cannot be read ------------------------------------------------------
+#
+# Qdrant 1.12.4 gave deleted points back with an empty payload (docs/DECISIONS.md D18). A search
+# used to raise `KeyError` for one such point among its top passages, which was a 500 for the whole
+# query; the point is now dropped, loudly (one warning per query), and the rest are served.
+
+#: The one passage of the Zeppelin article: page 3, chunk 0.
+_ZEPPELIN_POINT = passage_point_id(3, 0)
+
+#: Each mode with a question that ranks the Zeppelin passage among several others.
+_QUESTIONS: list[tuple[SearchMode, str]] = [
+    ("lexical", "committee proposal minutes"),
+    ("semantic", "airship"),
+    ("hybrid", "airship"),
+]
+
+
+def _damage_zeppelin(
+    search: WikiSearch, damage: Callable[[QdrantClient, str, list[int]], None]
+) -> None:
+    """Damage the Zeppelin passage's point in the keyword and the semantic collection alike."""
+    binding = search._semantic[0]
+    assert binding is not None
+    for collection in (search._collection, binding.collection):
+        damage(search._client, collection, [_ZEPPELIN_POINT])
+
+
+def _search_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """What the search module logged (the in-memory Qdrant client warns on the root logger)."""
+    return [record for record in caplog.records if record.name == "wiki_mirror.search"]
+
+
+def _results_before_damage(search: WikiSearch, mode: SearchMode, question: str) -> list[int]:
+    """The page ids a question gives while every payload is intact.
+
+    Asserts what makes the comparison after the damage mean something: the Zeppelin page is among
+    the results, and so are others, which must all still be there afterwards, in order.
+    """
+    before = [r.page_id for r in search.search(question, 8, mode).results]
+    assert 3 in before
+    assert len(before) > 1
+    return before
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize(("mode", "question"), _QUESTIONS)
+def test_search_a_point_with_an_empty_payload_is_dropped_and_the_rest_are_served(
+    tmp_path: Path, mode: SearchMode, question: str
+) -> None:
+    search, _ = _paired(tmp_path, _corpus())
+    before = _results_before_damage(search, mode, question)
+    _damage_zeppelin(
+        search, lambda client, name, ids: client.overwrite_payload(name, payload={}, points=ids)
+    )
+    after = [r.page_id for r in search.search(question, 8, mode).results]
+    assert after == [page_id for page_id in before if page_id != 3]
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize(("mode", "question"), _QUESTIONS)
+@pytest.mark.parametrize("field", ["page_id", "chunk", "text_hash"])
+def test_search_a_point_missing_a_required_payload_field_is_dropped(
+    tmp_path: Path, mode: SearchMode, question: str, field: str
+) -> None:
+    search, _ = _paired(tmp_path, _corpus())
+    before = _results_before_damage(search, mode, question)
+    _damage_zeppelin(
+        search, lambda client, name, ids: client.delete_payload(name, keys=[field], points=ids)
+    )
+    after = [r.page_id for r in search.search(question, 8, mode).results]
+    assert after == [page_id for page_id in before if page_id != 3]
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize(("mode", "question"), _QUESTIONS)
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("page_id", "three"),
+        ("page_id", 3.5),
+        ("chunk", None),
+        ("chunk", True),
+        ("text_hash", "12345"),
+        ("text_hash", [1]),
+    ],
+    ids=["page-id-text", "page-id-float", "chunk-null", "chunk-bool", "hash-text", "hash-list"],
+)
+def test_search_a_point_whose_required_field_is_not_an_integer_is_dropped(
+    tmp_path: Path, mode: SearchMode, question: str, field: str, value: object
+) -> None:
+    search, _ = _paired(tmp_path, _corpus())
+    before = _results_before_damage(search, mode, question)
+    _damage_zeppelin(
+        search,
+        lambda client, name, ids: client.set_payload(name, payload={field: value}, points=ids),
+    )
+    after = [r.page_id for r in search.search(question, 8, mode).results]
+    assert after == [page_id for page_id in before if page_id != 3]
+
+
+@pytest.mark.contract
+def test_search_hybrid_point_dropped_from_one_list_is_still_found_by_the_other(
+    tmp_path: Path,
+) -> None:
+    search, _ = _paired(tmp_path, _corpus())
+    binding = search._semantic[0]
+    assert binding is not None
+    search._client.overwrite_payload(binding.collection, payload={}, points=[_ZEPPELIN_POINT])
+    reply = search.search("airship", 8, "hybrid")
+    zeppelin = [r for r in reply.results if r.page_id == 3]
+    # Only the keyword list names it now, so its fused score is that list's share alone.
+    assert [r.score for r in zeppelin] == [pytest.approx(1 / 61)]
+    assert len(reply.results) > 1
+
+
+@pytest.mark.contract
+def test_search_dropped_points_are_warned_once_per_query_with_the_count_and_the_request_id(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    search, _ = _paired(tmp_path, _corpus())
+    _damage_zeppelin(
+        search, lambda client, name, ids: client.overwrite_payload(name, payload={}, points=ids)
+    )
+    with caplog.at_level(logging.WARNING, logger="wiki_mirror.search"):
+        search.search("airship", 8, "hybrid", request_id="req-1")
+    (record,) = _search_records(caplog)
+    # The same point is missing from both lists of a hybrid query: one line, the two counted.
+    assert record.levelno == logging.WARNING
+    assert "hybrid results for want of a readable payload: 2 " in record.getMessage()
+    assert f"first point ids [{_ZEPPELIN_POINT}, {_ZEPPELIN_POINT}]" in record.getMessage()
+    assert (record.component, record.event, record.request_id) == (  # type: ignore[attr-defined]
+        "search",
+        "passages_unverifiable",
+        "req-1",
+    )
+    assert "airship" not in caplog.text
+    assert "Zeppelin" not in caplog.text
+
+
+@pytest.mark.contract
+def test_search_names_at_most_a_few_point_ids_in_its_one_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    search, _ = _paired(tmp_path, _corpus())
+    client = search._client
+    everything = [point.id for point in client.scroll(search._collection, limit=1_000)[0]]
+    assert len(everything) > 5
+    client.overwrite_payload(search._collection, payload={}, points=everything)
+    with caplog.at_level(logging.WARNING, logger="wiki_mirror.search"):
+        reply = search.search("committee proposal minutes", 8, "lexical")
+    # Every passage is unreadable: no result, an answer and not an error, and one line about it.
+    assert reply.results == ()
+    (record,) = _search_records(caplog)
+    assert f"for want of a readable payload: {len(everything)} " in record.getMessage()
+    named = re.search(r"first point ids \[(.*?)\]", record.getMessage())
+    assert named is not None
+    assert len(named[1].split(",")) == 5
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize(("mode", "question"), _QUESTIONS)
+def test_search_with_every_payload_readable_logs_no_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, mode: SearchMode, question: str
+) -> None:
+    search, _ = _paired(tmp_path, _corpus())
+    with caplog.at_level(logging.WARNING, logger="wiki_mirror.search"):
+        search.search(question, 8, mode)
+    assert _search_records(caplog) == []
 
 
 @pytest.mark.unit

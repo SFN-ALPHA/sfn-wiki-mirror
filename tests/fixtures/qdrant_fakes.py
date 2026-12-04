@@ -5,6 +5,7 @@
 from the recorded replies in `tests/fixtures/qdrant/` (the client's own types, so the job sees
 exactly what it sees from a server), records every `update_collection` it receives, raises what a
 test tells it to and, when asked, applies the updates it receives to the collections it serves.
+`count` answers from `counts`, or from the description's `points_count`.
 `recorded_transport` serves the recorded files over `httpx.MockTransport`, byte for byte, so a
 test can put the real client in front of them and see both what it parses and the request it sends.
 
@@ -33,7 +34,7 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -130,6 +131,7 @@ class FakeQdrant:
         *,
         errors: Mapping[str, Exception] | None = None,
         applies: bool = False,
+        version: str = "1.12.6",
     ) -> None:
         """Serve `collections` under `aliases`.
 
@@ -142,6 +144,8 @@ class FakeQdrant:
                 is refused). `update_collection:once` refuses only the next update, then goes
                 away: the first of two updates in one run fails and the second is taken.
             applies: Merge each update into the collection it names (module docstring).
+            version: What `info` reports as the server's version: the release D18 chooses, by
+                default.
         """
         self.collections = dict(collections)
         self.aliases = (
@@ -151,10 +155,19 @@ class FakeQdrant:
         )
         self.errors = dict(errors or {})
         self.applies = applies
+        self.version = version
         #: Every `update_collection` call, as its keyword arguments.
         self.updates: list[dict[str, Any]] = []
         #: Names `get_collection` was asked for.
         self.described: list[str] = []
+        #: What `count` answers, by collection; one not named is counted by its description's
+        #: `points_count`, which is what an exact count of an undamaged collection gives.
+        self.counts: dict[str, int] = {}
+        #: The names `count` was asked for, in order, and whether each was asked to be exact.
+        self.counted: list[tuple[str, bool]] = []
+        #: Called with the collection's name in the middle of every `count`, as a build that
+        #: takes the lock while Qdrant counts would be (a test says what it does).
+        self.during_count: Callable[[str], None] | None = None
         self.closed = False
 
     def set_status(self, name: str, status: str) -> None:
@@ -189,6 +202,23 @@ class FakeQdrant:
         self.described.append(collection_name)
         self._fail_if_told(f"get_collection:{collection_name}")
         return self.collections[collection_name]
+
+    def info(self) -> models.VersionInfo:
+        """The server's title and `version`, as its root answers."""
+        return models.VersionInfo(title="qdrant - vector search engine", version=self.version)
+
+    def count(
+        self, collection_name: str, *, exact: bool = True, **_kwargs: Any
+    ) -> models.CountResult:
+        """The number of points in a collection (`counts`, or its description's `points_count`)."""
+        self.counted.append((collection_name, exact))
+        self._fail_if_told(f"count:{collection_name}")
+        if self.during_count is not None:
+            self.during_count(collection_name)
+        number = self.counts.get(collection_name)
+        if number is None:
+            number = self.collections[collection_name].points_count or 0
+        return models.CountResult(count=number)
 
     def update_collection(self, collection_name: str, **kwargs: Any) -> bool:
         """Remember the update, and merge it into the collection if the fake applies updates."""
@@ -232,8 +262,10 @@ def recorded_transport(
 
     Serves `GET /aliases` (the recorded file), `GET /collections` (the names in `bodies`),
     `GET /collections/<name>` (the bytes given for it, untouched) and answers any `PATCH
-    /collections/<name>` with `{"result": true}`, as Qdrant does. Every request is appended to
-    `requests` first.
+    /collections/<name>` with `{"result": true}`, as Qdrant does, and `POST
+    /collections/<name>/points/count` with `{"result": {"count": N}}` (the OpenAPI shape of a count;
+    never recorded from the box), N being the `points_count` of the recorded body. Every request is
+    appended to `requests` first.
 
     Args:
         bodies: Collection name to the exact bytes `GET /collections/<name>` answers: a recorded
@@ -247,6 +279,13 @@ def recorded_transport(
         path = request.url.path
         if request.method == "PATCH":
             return httpx.Response(200, json={"result": True, "status": "ok", "time": 0.001})
+        if request.method == "POST" and path.endswith("/points/count"):
+            counted = path.removeprefix("/collections/").removesuffix("/points/count")
+            if counted in bodies:
+                points = json.loads(bodies[counted])["result"]["points_count"]
+                return httpx.Response(
+                    200, json={"result": {"count": points}, "status": "ok", "time": 0.001}
+                )
         if path == "/aliases":
             return httpx.Response(200, content=recorded_bytes("aliases.json"), headers=headers)
         if path == "/collections":

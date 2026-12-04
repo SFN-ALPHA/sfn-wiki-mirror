@@ -1,6 +1,6 @@
 # Roadmap
 
-**Audience:** whoever plans the next piece of work. Status as of 2026-11-29. The phase names (W0 to W3) come from
+**Audience:** whoever plans the next piece of work. Status as of 2026-12-04. The phase names (W0 to W3) come from
 [DESIGN.md §7](DESIGN.md#7-phases) and [§12.8](DESIGN.md#128-phases-and-measurements); the decisions are in
 [DECISIONS.md](DECISIONS.md).
 
@@ -11,7 +11,7 @@
 | W1.5 | Store schema 2, `text_hash`, collections not named after a snapshot, segment cap | Done 2026-10-17 |
 | First keyword build | 7,245,149 articles, 41,590,915 passages (snapshot 2026-10-01) | Done 2026-10-18; moved to NVMe the same day |
 | Nightly self-update | `update.sh` with deferral, format guard, rollback ([D4](DECISIONS.md#d4)) | Built 2026-10-17; opt-in for an installation (`--auto-update`), on for the maintainer's |
-| Monthly build | The timer's full build beside the live collection, then the alias swap | **The first unattended run (2026-11-02) failed** on Qdrant out-of-memory kills and went unseen for 25 days ([OPERATIONS.md](OPERATIONS.md#the-monthly-build)); fixed 2026-11-27 ([D11](DECISIONS.md#d11), `Wants=` on Qdrant, killed builds marked `failed`) and the November build resumed by hand on a 32 GB container; it finished and swapped in on 2026-11-27 (7,256,393 articles, 41,709,533 passages, no OOM kill). The build of the 2026-12-01 snapshot (the timer fires 2026-12-02 05:00 UTC) is the first test of the fix |
+| Monthly build | The timer's full build beside the live collection, then the alias swap | **The first unattended run (2026-11-02) failed** on Qdrant out-of-memory kills and went unseen for 25 days ([OPERATIONS.md](OPERATIONS.md#the-monthly-build)); fixed 2026-11-27 ([D11](DECISIONS.md#d11), `Wants=` on Qdrant, killed builds marked `failed`) and the November build resumed by hand on a 32 GB container; it finished and swapped in on 2026-11-27 (7,256,393 articles, 41,709,533 passages, no OOM kill). The build of the 2026-12-01 snapshot, the first test of the fix, ran unattended and passed: timer 2026-12-01 23:40 CST, serving 2026-12-02 09:22 (download about 40 min, parse 1 h 46 min, index 7 h 16 min; 7,270,257 articles, 41,848,744 passages; no OOM kill, no Qdrant restart) |
 | **Alerts** | Health's `status` is the one signal: it turns `degraded` on a failed build, a stale snapshot, a held, failed or rolled-back update, a long deferral, a stalled build and the maintenance causes, and an external monitor polls it ([D12](DECISIONS.md#d12), [OPERATIONS.md](OPERATIONS.md#alerts)) | **Built 2026-11-28** (pull, not push). The operator points a monitor at health with `wiki-mirror key add monitor`. Moved up from "later" by the November failure |
 | **Annotations** | What the parser drops today, kept beside the text: links, images, references, infobox fields, tables, math, quality signals and more; article reads return them | **Planned 2026-10-19**, [below](#article-annotations-and-the-reader); missed the 2026-11-02 build, target the 2027-01-02 build (or a hand-started rebuild) |
 | **Reader** | A web portal on the LAN: search, results, article text with clickable links, and a search lab that runs one question through `lexical`, `semantic` and `hybrid` side by side | **Next** (the operator's priority, 2026-11-28). Planned 2026-10-19, [below](#part-3-the-reader); it can start against today's article reads |
@@ -386,6 +386,15 @@ collection (hours), a full run only for the first run or on `embed-now --full`. 
 ([OPERATIONS.md](OPERATIONS.md#the-monthly-catch-up)), for a first run or when the automatic start did not
 happen (it starts by itself after each successful build since 2026-12-03, D15). Until a catch-up is done,
 `semantic` and `hybrid` answer 503, and while it runs they say the catch-up is in progress.
+
+**Built 2026-12-04 ([D18](DECISIONS.md#d18)): the repair, and Qdrant 1.12.6.** A graceful Qdrant restart after the
+catch-up gave back 3,771 points (and lost 2,367 rewritten ones): Qdrant 1.12.4 loses the writes made to a segment
+while it is optimized. The pin is now 1.12.6 (`deploy/install.sh`; the box is moved by hand, [Changing Qdrant's
+version](OPERATIONS.md#changing-qdrants-version)). `wiki-mirror embed-now --repair [--dry-run]` sweeps the whole
+collection by point id and brings it back to the applied snapshot's store in hours, where the only way out had been
+`--full` (three days), and the maintenance job takes exact counts so that health says `degraded` on a mismatch within
+the day. **Not yet measured on the box:** the repair's duration (estimated at two to three hours), and the upgrade
+itself, which the operator runs.
 
 **Plan corrections (2026-11-28) and what was built (2026-11-29):**
 

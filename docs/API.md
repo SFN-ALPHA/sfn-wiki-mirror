@@ -272,7 +272,13 @@ No parameters. Whether the service can be trusted, and what it is serving.
       "detail": "status was grey (optimizations pending, not started); resumed them"
     },
     "problems": [],
-    "schema": 2
+    "counts": [
+      {
+        "collection": "wikipedia_semantic_20261001", "exact": 41590915, "expected": 41590915,
+        "at": "2026-10-23T18:30:04Z", "invocation_id": "0b1c2d3e4f5a47688f9a0b1c2d3e4f5a"
+      }
+    ],
+    "schema": 3
   }
 }
 ```
@@ -292,7 +298,7 @@ The numbers in the `semantic` and `maintenance` blocks are an illustration of th
 | `update` | object or null | The last code update: `at`, `from`, `to` (commit ids; `to` may be null), `outcome` (`updated`, `current`, `deferred`, `held`, `failed`, `rolled_back`), `detail`, `unattended`, and `deferred_since` (when an unbroken run of `deferred` outcomes began; `null` for any other outcome, or when unknown). `null` if none recorded. A `held`, `failed` or `rolled_back` outcome, and a deferral older than 4 days, turn `status` `degraded` (below). |
 | `semantic` | object or null | The collection behind the `wikipedia_semantic` alias, asked from Qdrant on every call: `collection`, `status` (Qdrant's: `green`, `yellow` while it builds the search graph, `grey` when its optimizations are paused, `red` when the optimizer failed), `optimizer_status` (`ok`, or `error: <Qdrant's text>`, cut to 300 characters), `points`, `indexed_vectors`, `segments`, and `complete` (whether its embedding run finished, from the run's state file). `null` when there is no such alias or Qdrant could not be asked (when the passage count failed, the lookup is skipped and `semantic` is `null` for that poll). It also carries `searchable_reason`: why `semantic` and `hybrid` searches cannot be served now, one plain sentence (for example that the semantic index is of an earlier snapshot than the articles served), or `null` when they can. While more than 50,000 points are in unindexed segments (about 1 to 2 hours after a catch-up, while Qdrant indexes the rewritten segments; the collection may be `yellow` for hours longer while it vacuums, with search on) it reads `the semantic index is still being indexed (<n> passages not yet indexed); semantic and hybrid search come back when they are`, and for a `red` collection `Qdrant reports the semantic index <name> failed (status red); semantic and hybrid search come back when it recovers`. Reporting only: it never changes `status` by itself, because nothing depends on this collection unless a search asks for it (a semantic index left days behind does, see "A sixth cause" below). |
 | `search_modes` | array of strings | The modes a search can use right now: `lexical`, and `semantic` and `hybrid` when the semantic index is usable with the snapshot served and Qdrant has nothing significant left to index in its collection (`green`, or at most 50,000 points in unindexed segments). Empty while nothing is served. Read from the pairing the service keeps with local state and Qdrant; a health poll never calls the embedding server, so a down embedding server shows only as a failed search (`503 semantic_unavailable`), not here. |
-| `maintenance` | object or null | The maintenance job's last record, as written ([OPERATIONS.md](OPERATIONS.md#the-maintenance-job)): `ran_at` (UTC), `qdrant` (the unit: `found`, `active`, `restarts` after a failure, `invocation_id`, `started_at`, `last_crash_at`, `anon_bytes` and `memory_max_bytes` of its cgroup; `found` is `true` when the unit exists, `false` when it is not installed and `null` when it could not be read), `collections` (each mirror collection as the job saw it: its status, counts and `held`, the reason the job is not touching it, or `null`; the list is empty when Qdrant did not answer, and a collection Qdrant would not describe appears only in `problems`; nothing is carried over from the previous record), `actions` (what this run did), `last_action` (the latest of any run), `problems` (what it saw and could not fix, one sentence each) and `schema`. `null` when there is no record that can be trusted, which is the normal state before the timer is first enabled. Its age, a recent Qdrant crash and Qdrant's memory can make `status` `degraded`, see below. |
+| `maintenance` | object or null | The maintenance job's last record, as written ([OPERATIONS.md](OPERATIONS.md#the-maintenance-job)): `ran_at` (UTC), `qdrant` (the unit: `found`, `active`, `restarts` after a failure, `invocation_id`, `started_at`, `last_crash_at`, `anon_bytes` and `memory_max_bytes` of its cgroup; `found` is `true` when the unit exists, `false` when it is not installed and `null` when it could not be read), `collections` (each mirror collection as the job saw it: its status, counts and `held`, the reason the job is not touching it, or `null`; the list is empty when Qdrant did not answer, and a collection Qdrant would not describe appears only in `problems`; nothing is carried over from the previous record), `actions` (what this run did), `last_action` (the latest of any run), `problems` (what it saw and could not fix, one sentence each), `counts` (the exact point count of each served collection, keyword and semantic, taken rarely, about every 12 hours and after each start of Qdrant, and carried forward between runs: each entry is `collection`, `exact` (what Qdrant counted), `expected` (the number the collection's state promised when it was counted), `at` (UTC) and `invocation_id` (Qdrant's then, or `null`); empty when nothing has been counted) and `schema` (3). `null` when there is no record that can be trusted, which is the normal state before the timer is first enabled. Its age, a recent Qdrant crash and Qdrant's memory can make `status` `degraded`, see below. |
 
 **`status` values.**
 
@@ -301,7 +307,7 @@ The numbers in the `semantic` and `maintenance` blocks are an illustration of th
 | `ok` | Serving a snapshot, Qdrant answering, nothing wrong | Work |
 | `building` | Nothing served yet and a first build is running (`phase` is downloading, parsing or indexing) | `503 not_ready` |
 | `empty` | Nothing served and no build running (a fresh install) | `503 not_ready` |
-| `degraded` | Something is wrong; the old snapshot usually keeps serving. Causes: Qdrant did not answer; the served snapshot is more than **40 days old** (the monthly build is failing); the last build `failed`; the index was cut by a different chunker than this code's; the collection has no usable index state; the article store behind it cannot be opened; one of the six causes the maintenance record adds, below; one of the five causes about the code update and a running build, further below; or the semantic index left more than 2 days behind the snapshot served | Usually work, possibly stale |
+| `degraded` | Something is wrong; the old snapshot usually keeps serving. Causes: Qdrant did not answer; the served snapshot is more than **40 days old** (the monthly build is failing); the last build `failed`; the index was cut by a different chunker than this code's; the collection has no usable index state; the article store behind it cannot be opened; one of the six causes the maintenance record adds, below; one of the five causes about the code update and a running build, further below; the semantic index left more than 2 days behind the snapshot served; or a served collection holding another number of points than its state says | Usually work, possibly stale |
 
 The causes of `degraded` are in `reasons`, and in the service log (once when each starts, once when it clears).
 `status` is the one field to watch ([D12](DECISIONS.md#d12)): see "What to alert on".
@@ -340,6 +346,31 @@ not finish.
 | Cause | Threshold | `reasons` sentence |
 |---|---|---|
 | The semantic index is behind | The semantic index is complete, its `applied_snapshot` is older than the snapshot served, `build.phase` is `serving` and `build.updated_at` is more than **2 days** ago. A box with no semantic index, or none that is complete, is never degraded by it; an `updated_at` that cannot be read raises nothing. | `the semantic index is of snapshot <A>, behind the served <T> for <n> days; see wiki-mirror status and docs/OPERATIONS.md (the monthly catch-up)` |
+
+**A seventh cause: a count that differs from its state ([D18](DECISIONS.md#d18)).** The maintenance job counts the keyword
+collection and the semantic one exactly (every 12 hours, after each start of Qdrant, and when a state's promise
+changes), and records each count beside the number the collection's state promised (`maintenance.counts`). Health
+compares and never counts. It turns a serving mirror `degraded`, does not override `building` or `empty`, is silent while
+a build runs or a catch-up or a repair is pending (the state promises no count then; the eighth cause below is the one
+that says a repair is stuck), and ignores a count whose promise is no longer the state's (the job counts again within
+one run). It clears within one maintenance run of the repair finishing.
+
+| Cause | Threshold | `reasons` sentence |
+|---|---|---|
+| The semantic collection holds another number of points than its state says | `maintenance.counts` has an entry for it whose `exact` differs from `expected`, and `expected` is still what the state says. | `the semantic index holds <n> points but its state says <m>; run wiki-mirror embed-now --repair (docs/OPERATIONS.md)` |
+| The keyword collection does | The same, for the keyword collection served. It has no repair: the next monthly build replaces it. | `the keyword index holds <n> points but its state says <m>; it was damaged since it was built (docs/OPERATIONS.md)` |
+
+**An eighth cause: a repair that nothing is carrying on.** While a repair is pending the state promises no count, so the
+seventh cause cannot see the collection, and a repair that was refused (the trip, a Qdrant older than 1.12.5) or killed
+would leave `status` at `ok` for good. Health cannot ask whether a run holds the build lock (the API user does not open
+it, and an embed run, unlike a build, writes no build state), so it reads when the semantic state was last written: a
+running repair writes it after every window, within minutes. Like the others it turns a serving mirror `degraded`, does
+not override `building` or `empty`, and clears when the repair finishes. A state file dated after the health clock's
+time is no evidence and raises nothing.
+
+| Cause | Threshold | `reasons` sentence |
+|---|---|---|
+| A repair was started and has stopped | The semantic state has `repair_phase` set and was last written more than **2 hours** ago. | `a repair of the semantic index was started and has written nothing for <n> hours, and its point count is not checked until it finishes; run wiki-mirror embed-now --repair (docs/OPERATIONS.md)` |
 
 The other `reasons` sentences are `Qdrant could not be asked`, `serving has a problem: <summary>`, `the alias moved
 and serving has not caught up with it yet`, `the last build failed`, `the snapshot served is N days old, past the

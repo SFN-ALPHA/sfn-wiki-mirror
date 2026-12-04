@@ -20,6 +20,8 @@ Paths are inside the container unless a step says **Proxmox host**. `#` is a roo
 there because the shell `pct enter <ctid>` gives has no `/usr/local/bin` on its PATH). `wiki-mirror status` is the first
 thing to run.
 
+For why a stage is slow, which hardware speeds it up and what to tune first, see [PERFORMANCE.md](PERFORMANCE.md).
+
 ## The box
 
 The reference deployment, with the example addresses above:
@@ -297,7 +299,7 @@ mount and writability and the resolver (inside `LAN_CIDR`), plus the deploy key 
 creates the users and directories; builds CPython 3.13 from python.org source (checksum-verified); clones to
 `/opt/wiki-mirror`; installs the package into a venv with every dependency at the exact version in
 `deploy/constraints.txt`, from wheels only (nothing compiles on the box, nothing newer arrives by
-accident); installs Qdrant 1.12.4 (checksum-verified); writes `mirror.yaml`, `qdrant.yaml`, a generated
+accident); installs Qdrant 1.12.6 (checksum-verified; it leaves another version it finds in place, [Changing Qdrant's version](#changing-qdrants-version)); writes `mirror.yaml`, `qdrant.yaml`, a generated
 `WIKI_MIRROR_API_KEY` and an empty `clients.json`; installs and enables the Qdrant unit, the API and the monthly
 build timer, and installs the nightly update timer, enabling it only with `--auto-update`; renders the firewall from
 the template and the site file and applies it; installs `/usr/local/bin/wiki-mirror` and `/usr/sbin/wiki-mirror`; and proves
@@ -365,7 +367,7 @@ $ curl -s -o /dev/null -w '%{http_code}\n' http://<mirror-host>:8300/v1/wiki/hea
 |---|---|
 | `wiki-mirror status` | Services, the mirror's health and, when it is `degraded`, each reason as a red line; the semantic index, the search modes a search can use now and, when `semantic` and `hybrid` are off, why; the maintenance job's last run, Qdrant's restarts and memory, and any collection the job holds; the build unit, the three timers, the checkout's commit, the firewall counters. Exits non-zero if the API does not answer. |
 | `wiki-mirror build-now` | Starts the build unit in the background and returns. Resets the retry limit. Refuses if a build is running. |
-| `wiki-mirror embed-now [--dry-run\|--full]` | Brings the semantic index up to the served snapshot ([below](#the-semantic-index-w2-the-first-embedding-run)), in the background, and returns: the first run, or one that was interrupted, resumes a full embedding; after that it is a catch-up of hours ([the monthly catch-up](#the-monthly-catch-up)), which also starts by itself after each successful build, so `embed-now` is for the first run and for resuming. Always writes the unit's argument file (`EMBED_ARGS=` or `EMBED_ARGS=--full`). Resets the retry limit. Refuses if a run or a build is going. `--dry-run` plans the catch-up in the foreground and prints its counts, writing nothing; run it first. `--full` embeds every passage into a new collection (days), on purpose only. |
+| `wiki-mirror embed-now [--dry-run\|--full\|--repair [--dry-run]]` | Brings the semantic index up to the served snapshot ([below](#the-semantic-index-w2-the-first-embedding-run)), in the background, and returns: the first run, or one that was interrupted, resumes a full embedding; after that it is a catch-up of hours ([the monthly catch-up](#the-monthly-catch-up)), which also starts by itself after each successful build, so `embed-now` is for the first run and for resuming. Always writes the unit's argument file (`EMBED_ARGS=`, `EMBED_ARGS=--full` or `EMBED_ARGS=--repair`). Resets the retry limit. Refuses if a run or a build is going. `--dry-run` plans the catch-up in the foreground and prints its counts, writing nothing; run it first. `--full` embeds every passage into a new collection (days), on purpose only. `--repair` checks every point of the semantic collection against the article store of the snapshot it reflects and fixes the ones that disagree, in place and in hours, for a collection whose point count no longer matches its state ([A point count that differs from its state](#a-point-count-that-differs-from-its-state)); `--repair --dry-run` does the same read in the foreground, writes nothing and says what is wrong. `--repair` cannot be combined with `--full`. |
 | `wiki-mirror logs [api\|build\|embed\|maintain\|qdrant]` | Follows a unit's journal (default `api`). For an idle build, embed or maintenance unit it prints the last 100 lines instead. |
 | `wiki-mirror update [--accept-format-change]` | The update ([below](#the-nightly-update)). |
 | `wiki-mirror search "<query>" [limit] [--mode lexical\|semantic\|hybrid]` | A real query through the real API, default 5 results, in the keyword mode unless you ask for another. An unknown mode is refused before anything is sent. Put `--` before a query that starts with dashes. A `semantic` or `hybrid` search the service cannot serve prints its reason and exits 1 ([when a search says `semantic_unavailable`](#when-a-search-says-semantic_unavailable)); it never falls back to keywords. |
@@ -762,7 +764,13 @@ show the reason, and it changes nothing (a dry run prints it on your terminal). 
 |---|---|
 | `<n> of the <m> articles of snapshot <A> were changed in text, renamed, added or removed by snapshot <T>, more than the 40% ...` | The safety valve. More than 40% of the articles changed: look for a parser or store change since the old snapshot before anything else. If the change is real and you want it, `wiki-mirror embed-now --full` builds a new collection on purpose (three days). There is no override flag. |
 | `<n> of the <m> passages written so far by the catch-up of <name> needed an embedding (<p>%), more than the 60% that edits explain` | The embed trip: once 180,000 passages have been written, more than 60% of them needed an embedding (a month measures 20%), so the text is being cut or parsed differently than the old collection's was, though few hashes changed. The collection stays at the old snapshot and a rerun refuses at once. Find the cause, or `--full`. |
-| `<name> holds <n> points but its state says <m>` | The base count does not match: the collection was changed or damaged after its run completed. A catch-up on top would carry the damage. `embed-now --full`. |
+| `<name> holds <n> points but its state says <m>` | The base count does not match: the collection was changed or damaged after its run completed (Qdrant 1.12.4 gave deleted points back on a restart, 2026-12-04). A catch-up on top would carry the damage. Run `wiki-mirror embed-now --repair --dry-run` to see what is wrong, then `wiki-mirror embed-now --repair` to fix it in hours ([below](#a-point-count-that-differs-from-its-state)); `embed-now --full` (three days) only if the repair refuses. |
+| `a repair of <name> is pending (it was started and not finished) ...` | A repair was stopped or failed part way, and the collection is not what its state says until it finishes. A catch-up refuses to build on it. Run `wiki-mirror embed-now --repair`: it resumes. |
+| `a catch-up of <name> to snapshot <T> is pending ...` (from `--repair`) | The reverse: a repair sweeps the one snapshot the collection reflects, and a pending catch-up has made it two. Finish the catch-up first: `wiki-mirror embed-now`. |
+| `the article store of snapshot <A> has <n> articles, but <name> was completed over <m> ...` (from `--repair`) | The store on the box is not the one the vectors were made from (a truncated or other month's store): sweeping it would delete every page it lacks. Nothing was written. Restore the right store, or `--full`. |
+| `the repair of <name> has embedded <n> and deleted <m> points, more than the 500000 that damage explains ...` (from `--repair`) | The repair's trip: damage of a few thousand points is expected, so this many means the store is not the one the vectors reflect. What was written stays; a rerun refuses at once. Find the cause, or `--full`. |
+| `a repair would write into a Qdrant that cannot keep it: Qdrant is '<v>', older than 1.12.5 ...` (or `a catch-up would ...`, or `... reports the version '<v>', which is not major.minor.patch`) | Qdrant 1.12.4 loses a delete or a write applied while a segment is optimized, so a repair or a catch-up written into it is exposed to the damage it repairs ([D18](DECISIONS.md#d18): upgrade before repairing). Nothing was written. Upgrade Qdrant ([Changing Qdrant's version](#changing-qdrants-version)), then run again; the catch-up that starts after a monthly build refuses the same way until then, and health says the semantic index is behind after two days. A `--dry-run` only warns and goes ahead. |
+| `<name> holds <n> points after the repair swept every page twice, where the store of snapshot <A> gives <m>`, or `... held <m> points when the repair had swept it and <n> after waiting for them to reach the disk, twice` | The repair's endgame did not settle: a write did not take even on a second sweep, or Qdrant lost writes while the repair waited. The repair stays pending (a run resumes it). Look at `wiki-mirror logs qdrant` and the disk, then `embed-now --repair` again. |
 | `the article store of snapshot <A>, which the semantic collection reflects, cannot be opened` | The store of the applied snapshot was deleted or is incomplete. It is required to tell what changed. Restore it (from a backup, if you made one: the reference box keeps a hard link of the October store for this) or `embed-now --full`. |
 | `<name> reflects snapshot <A>, later than the <T> the keyword index serves` | The keyword index was rolled back past the semantic one. Wait for it to be rebuilt, or `embed-now --full` to build from the older one. |
 | a message about the model, dimensions, chunker or text form differing | The configuration differs from the collection's. Put the settings back, or `embed-now --full` to build with the new ones (a new collection, three days, and about 85 GB more disk). |
@@ -853,9 +861,153 @@ wiki-mirror-qdrant`. **Keyword search is down while Qdrant loads** (minutes; do 
 maintenance job resumes a `grey` collection afterwards, within 15 minutes. Check with `wiki-mirror status`. Also set the
 memory cap once if the box ran D15's unit ([above](#the-qdrant-memory-cap)).
 
+<a id="changing-qdrants-version"></a>
+**Changing Qdrant's version.** `install.sh` pins the version (1.12.6 since 2026-12-04, [D18](DECISIONS.md#d18)) but
+`install_qdrant` never replaces another version it finds (it warns), so a box already running one is moved by hand.
+The steps below are for a patch upgrade inside one minor version, as 1.12.4 to 1.12.6 was: the same storage format and
+the same `qdrant-client`, rehearsed without loss on 2026-12-03. **Keyword search is down while Qdrant loads**, and the
+API needs nothing from you: it waits for Qdrant.
+
+1. Confirm nothing is writing: `systemctl is-active wiki-mirror-build wiki-mirror-embed` says `inactive` for both
+   (`failed` after an old failure is fine; `activating` or `active` is not).
+2. Confirm every collection is green and idle: `curl -s localhost:6333/collections/<name>` for each, with `status`
+   `green` and `optimizer_status` `ok`. A collection that is still optimizing is better left to finish.
+3. Download `qdrant-x86_64-unknown-linux-gnu.tar.gz` from
+   `https://github.com/qdrant/qdrant/releases/download/v<version>/`, and check its `sha256sum` against `QDRANT_SHA256` in
+   `deploy/install.sh` (the pin of that version). Do not install a file whose hash differs.
+4. Keep the old binary and install the new: `cp -p /usr/local/bin/qdrant /usr/local/bin/qdrant-<old version>`, then
+   unpack the tarball and put its `qdrant` at `/usr/local/bin/qdrant` with the owner and mode of the old one.
+5. `systemctl restart wiki-mirror-qdrant`, then wait for `curl -sf localhost:6333/readyz`. On the reference box
+   (2026-12-04, three collections of about 42 million points each) that took about 70 s.
+6. Check `qdrant --version`, that every collection is `green` again, and the exact counts against the states (the
+   maintenance job does the counts within 15 minutes, and health says `degraded` if one differs, [below](#a-point-count-that-differs-from-its-state)).
+   To go back, put `qdrant-<old version>` back and restart.
+
+A move to another minor version is a different, staged procedure (one minor at a time, and 1.16.x converts the
+storage, which is a one-way step) that is not written down here yet; [D16](DECISIONS.md#d16) records the rehearsal.
+
 **Disk.** The catch-up checks the free-disk floor plus 25 GB of room before it writes anything (the optimizer vacuums
 the segments it rewrote, about 22% of the points a month before D16 and D17's in-place updates, one at a time). The collection grows temporarily and
 settles as the vacuum finishes; watch `wiki-mirror status`.
+
+### A point count that differs from its state
+
+**What happened (2026-12-04).** After the November to December catch-up, Qdrant 1.12.4 was restarted gracefully, and
+the semantic collection came back with 41,852,517 points where its state said 41,848,746: 3,771 more. Points the
+catch-up had deleted were alive again, and 2,367 points that the catch-up had rewritten were gone, their older
+copies back in their place. Nothing said so until the next catch-up would have refused at its base count
+([above](#the-monthly-catch-up), `holds <n> points but its state says <m>`); the way out then was a full run of three
+days.
+
+**The cause is a Qdrant 1.12.4 bug, fixed in 1.12.5** (its release notes list the two fixes, pull requests #5573 and
+#5585). A point deleted, written over, moved from or given a new payload while its segment is being optimized is
+recorded in the new segment under the segment's own version, so the deletion mark is never flushed to disk; and the
+write-ahead log is truncated, so a later restart does not replay it (the process does not flush at shutdown either).
+At load, a deduplication that compared versions wrongly could then remove the *newest* copy of a point. The
+segments at risk are the ones an optimization built while writes were still going, and that no write has touched
+since; they stay at risk at every restart until they are rewritten. The points that come back have their old vector
+and, most likely, **no payload at all** (the payload row is deleted durably, the mark is not), but their entry in the
+`page_id` payload index. This reading comes from Qdrant's source, not from a reproduction.
+
+**After a Qdrant restart (the rule while a box is on 1.12.4).** After any run that wrote to the semantic collection (a
+catch-up, a repair), the next restart of Qdrant can lose marks, **the upgrade's own restart included**, because the
+process that stops is still 1.12.4: run `wiki-mirror embed-now --repair --dry-run` after a restart that follows a write
+run, and `--repair` if it finds anything (health checks the count anyway, below). The risk does not fade with time: a
+segment built under writes stays at risk at every restart until something rewrites it. Qdrant 1.12.6
+([D18](DECISIONS.md#d18); [Changing Qdrant's version](#changing-qdrants-version)) removes the cause; a collection
+damaged beforehand is not healed by it, only by the repair. Upgrade before repairing: a repair on 1.12.4 writes while
+the optimizer runs and would be exposed to the same bug at its next restart. D18 judges the 2026-12-04 box's own
+upgrade restart safe, since the segments the vacuum built after the writes stopped carry no lost marks; the dry run
+afterwards is how that is confirmed.
+
+**How it shows.**
+
+* **Health `degraded`** with `the semantic index holds <n> points but its state says <m>; run wiki-mirror embed-now
+  --repair`, or `the keyword index holds <n> points but its state says <m>; it was damaged since it was built`. The
+  [maintenance job](#what-each-run-does) counts the two served collections exactly (seconds: about 7 s for the
+  semantic one) after every start of Qdrant and otherwise every 12 hours, never while a build or an embedding run holds
+  the build lock, and records each count with the number the collection's state promised at that moment (`counts` in
+  `state/maintenance.json`). Health compares and never counts. It ignores a count whose promise is no longer the
+  state's (a catch-up or a repair finished since) and says nothing about the count while a catch-up or a repair is
+  pending. So after a restart the reason appears within 15 minutes, and clears within 15 minutes of the repair
+  finishing. A count that could not be taken is a [problem sentence](#the-problem-sentences).
+* **Health `degraded`** with `a repair of the semantic index was started and has written nothing for <n> hours ...`:
+  the one case the count check cannot see, a repair that was refused or killed and left pending (the state then
+  promises no count). A running repair writes its state after every window, so two hours without a write means no run
+  is carrying it on: run `wiki-mirror embed-now --repair` to resume it.
+* **The next catch-up refuses** with the base-count message ([refusals](#the-monthly-catch-up)).
+
+**The repair.** `embed --repair` brings the semantic collection back to exactly the points the article store of the
+snapshot it reflects (`applied_snapshot`) gives, in place:
+
+1. It reads every point of the collection **by point id**, in order, with no filter, and takes a point's page from its
+   id (`page_id * 10000 + chunk`), never from its payload: a filter on the payload would find some of the points that
+   came back and miss others. It sweeps the store's pages in page-id order alongside, a block of 512 pages and the
+   points of their id range at a time, four blocks at once. Points of a page the store has no article for, whether
+   between two store pages or above the last, are deleted; so is every id of a page that is not one of its passages.
+2. A point is **kept only if its vector is provably made from the passage's text**: by its `embed_hash`, or, for a
+   legacy point without one, by the rule of [D16](DECISIONS.md#d16) (so a clean legacy collection gets no write at all).
+   Any other point on a passage id, one with an empty or foreign payload included, is overwritten: embedded again, or
+   moved from a point of the same page that is provably right. A stale payload on a right vector is rewritten alone.
+   Nothing else is written, and a page's upserts go before its deletes.
+3. It is **checkpointed** after every window of pages, and every write is idempotent: a stop, a failure or a reboot
+   resumes at the next `embed-now --repair`, at most a window back. While it is pending a catch-up refuses (the
+   collection is not what its state says), and `--repair` refuses while a catch-up is pending.
+4. It ends on **the exact count**: after the sweep the count must equal the passages of the whole store, then it waits
+   60 s for the writes to reach the disk and counts again, as a catch-up does. A wrong count sweeps once more from the
+   first page; a second wrong count refuses and stays pending. Then it records the new count in the state, and the
+   catch-up's base check passes again.
+
+It refuses, writing nothing, when the store on the box has a different number of articles (more than 1%) than the run
+that completed the collection recorded, and it stops when it has embedded or deleted more than 500,000 points: both
+mean the store is not the one the vectors were made from, and a repair from it would delete every page it lacks. The
+way out of those is `--full`.
+
+**Cost on the box (an estimate, not measured on the whole collection).** The repair reads every article of the store
+and every point once, so it takes hours even when nothing is wrong, and the writes are only the damaged points
+(thousands, seconds). Qdrant's share is the unfiltered scroll of about 49 million points (the 41.9 million, and up to
+1,000 more per block of 512 pages, which a block's last request reads past its range) at about 15,000 points a second,
+the rate the catch-up's verify read a filtered payload at (918,564 pages in 5 minutes, 2026-11-29): **about an hour**.
+The other share is chunking and hashing 7.27 million articles in Python, about a millisecond each, held to one core by
+the interpreter lock: **about two hours**. The two overlap, so expect **two to three hours** for a dry run and for a
+repair of a collection with few errors, and the dry run's own duration tells you the repair's. Memory is a few hundred
+MB. It holds the build lock, as every embedding run does, so the nightly update defers meanwhile, and it needs the
+embedding server only for the points it must embed (a dry run needs no key). **A `--repair --dry-run` holds the lock for
+those hours too**: the maintenance job defers its counts until it ends, and a build or an automatic start that fires
+meanwhile exits 1 ("a build is already running"); the wrapper refuses to start it while the embedding unit or a build is
+going, but nothing stops a timer from firing during it, so run it away from the monthly build. A repair that is
+refused (the trip, a count that will not settle, a Qdrant that is too old) exits 2 and stays pending, and the unit keeps
+`EMBED_ARGS=--repair` in `/run/wiki-mirror/embed.args` (a successful run removes it): running `embed-now --repair` again
+resumes it, which is the right thing until it passes. Until it does, health says nothing of the count and, after two
+hours without a write, says the repair has stopped ([API.md](API.md#get-v1wikihealth)).
+
+**Procedure.**
+
+```bash
+# wiki-mirror embed-now --repair --dry-run     # foreground, as wikimirror-sync; hours; writes nothing
+# wiki-mirror embed-now --repair               # in the background; follow it with: wiki-mirror logs embed
+# wiki-mirror embed-now --repair --dry-run     # afterwards: nothing left to fix
+```
+
+The dry run prints one line of counts: `repair, dry run, nothing written: <n> pages swept, <n> disagree with the
+store; would write embedded=<n> moved=<n> kept=<n> deleted=<n>; <N> points held now, <M> expected`, where `<N>` is the
+exact count in Qdrant now and `<M>` is what the store says it should be, and a finished repair prints `repair done in
+<s> s: ...; <N> points held now (<M> expected)` with `N` equal to `M`. The log carries a line a minute while it sweeps
+(pages done, pages that needed work, the counters, the rate and the time left) and never a title or text. After the
+repair, `wiki-mirror status` and health say `ok` within one maintenance run (15 minutes), and the next catch-up passes
+its base check. Semantic and hybrid search are not unpaired while it runs, and a deleted or old text is never served
+at any time: a hit whose page the store lacks, or whose `text_hash` is not the stored article's, is dropped (logged by
+page id), and so is a resurrected point whose payload is empty or lacks `page_id`, `chunk` or `text_hash`
+(`search.py`, `_hit_of`), with one warning per query that counts them (`passages dropped from the <mode> results for
+want of a readable payload: <n>`). The query answers from the rest, in any mode, the keyword one included. (Before
+2026-12-04's fix such a point ranked in a query's top passages failed it with `500 internal`.) What the damage does
+cost is passages missing from semantic results, and that warning for as long as such points stay in the collection: the
+repair deletes or overwrites them. The keyword index is unaffected.
+
+**The keyword index** has no repair: it is only ever built whole. A keyword collection that holds another number than its
+state says was damaged after its build; the next monthly build replaces it, and to replace it sooner use the recovery
+of the failure-modes table (delete the served collection, then `wiki-mirror build-now`; keyword search is down until
+the rebuild ends).
 
 ### What is not built yet
 
@@ -1004,7 +1156,15 @@ and records the fact when Qdrant is down. It is safe on every box and takes seco
    `ef_construct` and `on_disk`, the binary copy's `always_ram`, the optimizer thread count and the segment size cap
    must equal the constants `SEMANTIC_HNSW`, `SEMANTIC_QUANTIZATION`, `SEMANTIC_OPTIMIZATION_THREADS` and
    `SEMANTIC_MAX_SEGMENT_KB` in `src/wiki_mirror/embed.py`. Only the parts that differ are sent, in one update.
-6. Writes the record, `state/maintenance.json`, which `/v1/wiki/health` and `wiki-mirror status` show
+6. **Counts** the keyword and the semantic collection the aliases point at, exactly, when that is due: more than 12
+   hours since the last count, Qdrant started since it (its systemd invocation changed), the collection's state
+   promising another number (a catch-up, a repair or a build finished), or no count yet. Each count is recorded
+   beside the number the state promised at that moment (`counts` in the record), and health compares the two
+   ([A point count that differs from its state](#a-point-count-that-differs-from-its-state)). It counts only while
+   the build lock is free and no catch-up or repair is pending, and throws a count away if the lock was taken or the
+   promise changed while it was being made; a count it cannot take is a problem sentence and is tried again next run.
+   An exact count of 41.8 million points takes seconds, so a due count adds under a minute to a run.
+7. Writes the record, `state/maintenance.json`, which `/v1/wiki/health` and `wiki-mirror status` show
    ([API.md](API.md#get-v1wikihealth)).
 
 It never starts or retries an embedding run, a build or an update (marking a killed build `failed` changes only
@@ -1128,6 +1288,7 @@ A run with problems still exits 0 and writes its record. Each problem is one lin
 | `<name>: optimizer failed: <text>` (or `status is red, and Qdrant gave no optimizer error`) | Qdrant's optimizer stopped with an error. The job does not touch a red collection's settings. Read the text and `wiki-mirror logs qdrant` (a full disk and an out-of-memory kill are the usual causes); fix the cause, then a restart of Qdrant, and the job resumes it. |
 | `<name>: settings not changed yet: <why>; they differ from the code's: <changes>` | A settings change is waiting (previous section); `<why>` says for what: the embedding run is not finished, the collection is red, the build lock is held, free disk is under the floor (or, for a rebuild, under the floor plus the 25 GB of room: `it needs 25 GB of room for itself above the floor of 20 GB (min_free_disk_gb), 45 GB in all`), `Qdrant holds <N>% of its memory cap and a rebuild would risk an out-of-memory kill`, the restart count cannot be read (`<unreadable>, so a crash loop cannot be ruled out`), `Qdrant has restarted itself after a failure <N> times since it was last started by hand, and a rebuild may be what kills it; it is tried again after a person has looked and started Qdrant by hand`, or `it waits for green (it is <status>): any collection update stops the optimizations in flight, which would throw away the segment being rebuilt`. Nothing to do unless it persists with a run that has finished: then the reason is the one to fix. |
 | `<name>: could not resume: <ErrorType>` / `<name>: could not apply settings: <ErrorType>` | Qdrant refused the update or did not answer it. The update is repeated 15 minutes later; if it keeps failing, `wiki-mirror logs qdrant`. |
+| `<name>: could not count its points exactly (<ErrorType>)` | The exact count of a served collection failed (Qdrant busy or down). The previous count, if any, stays in the record and the count is tried again next run. Without a current count health cannot say whether the collection holds what its state promises ([A point count that differs from its state](#a-point-count-that-differs-from-its-state)). |
 
 ### Exit codes
 
@@ -1384,7 +1545,11 @@ answer.** A box that is down cannot push anything, so the pull catches it too.
 - the semantic index is complete but of an older snapshot than the one served, and the served one has been in place
   for more than 2 days (`SEMANTIC_BEHIND_DAYS`; [D15](DECISIONS.md#d15)): the catch-up that starts after each build
   did not run or did not finish. The reason names both snapshots and the days, and a box with no semantic index is
-  never degraded by it.
+  never degraded by it;
+- a served collection, keyword or semantic, holds another number of points than its state says, as the maintenance
+  job counted it: the reason gives both numbers, and for the semantic one says to run `wiki-mirror embed-now --repair`
+  ([A point count that differs from its state](#a-point-count-that-differs-from-its-state)). Qdrant 1.12.4 can give
+  deleted points back on a restart; the cause clears within one maintenance run of the repair finishing.
 
 `status` is `building` only for a first build, before anything is served: a monthly build on a serving box leaves
 it `ok`. The `degraded` causes about the update and a stalled build do not override `building` or `empty`.
@@ -1422,6 +1587,9 @@ is not a fault. If you want to know when it pauses or fails, add a second check 
 | Qdrant restarts repeatedly, `wiki-mirror logs qdrant` shows it killed; health says "Qdrant was restarted after a failure at ..." or "Qdrant holds N% of its memory cap" | Memory: the cap in the unit (`MemoryMax`) reached, or the container's 32 GB. Only anonymous (pinned) memory counts toward a kill, not page cache. On 2026-10-23 the cap was 20G and the semantic index was held in RAM (about 22.7 GB at rest), which could not fit ([D8](DECISIONS.md#d8)) | `wiki-mirror status` (Maintenance: Qdrant's memory against its cap and the last restart); `systemctl show wiki-mirror-qdrant -p NRestarts`. Check the semantic collection is on the layout the code names: the job reports a difference as a problem and puts it back (see [The maintenance job](#the-maintenance-job)); a graph or binary copy in RAM again is the first suspect. For the keyword collection, check it still has `max_optimization_threads: 1` and `max_segment_size: 400000` (`curl -s localhost:6333/collections/wikipedia_lexical`); lower `storage.performance.max_search_threads` in `qdrant.yaml`; do not run a build and heavy search together. Qdrant recovers from its WAL after a kill and the build resumes. A restart can leave a collection paused: next row. |
 | Semantic index reads "paused - the maintenance job resumes it within 15 minutes" (collection status `grey`), usually after Qdrant restarted | Qdrant 1.12 does not restart pending optimizations after a restart until some update arrives, so the graph build stops where it was | Nothing, unless the job holds the collection (next row): it resumes it within 15 minutes and records the action. To do it now, `systemctl start wiki-mirror-maintain`. If it is still paused after a resume ("<name> is still paused after a resume at ..."), see [the problem sentences](#the-problem-sentences). If the job is not running, enable its timer ([Enabling it](#enabling-it)). |
 | Health `degraded` with `<name> is held by the maintenance job: <held>`; `wiki-mirror status` shows `<name> is held: <reason>` | The crash-loop guard stopped the job resuming a paused collection ([The crash-loop guard](#the-crash-loop-guard)). Most often systemd has restarted Qdrant after a failure 2 or more times since it was last started by hand (`systemctl show wiki-mirror-qdrant -p NRestarts`), so the work may be what killed it. A box whose unit already shows 2 or more holds its paused collections until someone acts | Fix the cause first (`wiki-mirror logs qdrant`: the memory cap, the disk). Then resume by hand with the command at the end of the `held` text: `runuser -u wikimirror-sync -- curl -X PATCH http://127.0.0.1:6333/collections/<name> -H 'Content-Type: application/json' -d '{"optimizers_config":{}}'`, or start Qdrant by hand, which resets the count and gives the job its allowance again. A hold for memory, disk or an unreadable count lifts by itself once that clears. |
+| Health `degraded` with `the semantic index holds <n> points but its state says <m>; run wiki-mirror embed-now --repair` | The semantic collection's exact count (taken by the maintenance job) differs from its state's. Usually a Qdrant 1.12.4 restart that gave deleted points back (2026-12-04), which a catch-up on top of would carry forward and then refuse. A deleted or old text is never served: a hit whose page the store lacks, or whose `text_hash` is not the stored article's, is dropped and logged by page id, and so is a resurrected point with an empty or partial payload (one warning per query counts them, `search.py` `_hit_of`; the search answers from the rest). Those points cost semantic results their passages until the repair; the keyword index is not affected | `wiki-mirror embed-now --repair --dry-run` (foreground, hours, writes nothing), then `wiki-mirror embed-now --repair` ([A point count that differs from its state](#a-point-count-that-differs-from-its-state)). |
+| Health `degraded` with `the keyword index holds <n> points but its state says <m>; it was damaged since it was built` | The keyword collection's exact count differs from its build's. It has no repair | The next monthly build replaces it; to replace it sooner, delete the served `wikipedia_lexical_<born>` collection and `wiki-mirror build-now`, as in the chunker row above (keyword search is down until it ends). |
+| Health `degraded` with `a repair of the semantic index was started and has written nothing for <n> hours` | A repair was refused (the trip, a Qdrant older than 1.12.5, a count that would not settle) or killed and left pending. While it is pending the state promises no count, so health cannot check the collection; two hours without a write means no run is carrying it on | `wiki-mirror logs embed` names why it stopped; fix that, then `wiki-mirror embed-now --repair` resumes it. |
 | Health `degraded` with "the maintenance job could not read Qdrant's unit, so crashes and memory are not watched" | `systemctl` is missing, slow or failing, or its reply had no `LoadState` | `systemctl show wiki-mirror-qdrant -p LoadState`; `wiki-mirror logs maintain` names the reason. Clears on the next run that can read the unit. |
 | Health `degraded` with "Qdrant's unit is not installed, so the maintenance job does not watch crashes and memory" | `wiki-mirror-qdrant.service` is missing | Run `/opt/wiki-mirror/deploy/install.sh`. |
 | Health `degraded` with "the maintenance job last ran at ..., N minutes ago; its timer or the job has stopped", or `wiki-mirror status` warns that the timer is not enabled | The record is more than 60 minutes old: the timer is off, or every run is failing (exit 1: the record cannot be written) | `systemctl list-timers wiki-mirror-maintain`; `systemctl enable --now wiki-mirror-maintain.timer` if it is off; `wiki-mirror logs maintain` for a failing run (a full or unwritable `/var/lib/wiki-mirror/state`). The warning clears on the next successful run. |

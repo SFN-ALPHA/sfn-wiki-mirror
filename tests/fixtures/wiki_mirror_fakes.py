@@ -40,7 +40,7 @@ from types import SimpleNamespace
 
 import httpx
 from pydantic import SecretStr
-from qdrant_client import QdrantClient
+from qdrant_client import QdrantClient, models
 
 from wiki_mirror.config import MirrorConfig
 from wiki_mirror.embed import collection_name as embed_collection_name
@@ -235,9 +235,33 @@ class FakeStateStore:
             self.phases.append(state.phase)
 
 
-def memory_client() -> QdrantClient:
-    """A Qdrant client in local in-memory mode."""
-    return QdrantClient(":memory:")
+class _MemoryClient(QdrantClient):
+    """A local in-memory client that reports a server version, as a real server does.
+
+    Local mode answers `info()` with the client library's own version (1.12.2), which is below
+    the release the catch-up and the repair insist on (`catchup._QDRANT_FIXED_VERSION`), so a
+    test that runs either on the bare client would be refused for the library's age, not for
+    anything it set out to test.
+    """
+
+    def __init__(self, version: str) -> None:
+        """Open an in-memory store that says it is Qdrant `version`."""
+        super().__init__(":memory:")
+        self._reported_version = version
+
+    def info(self) -> models.VersionInfo:
+        """The version and title a server's root answers with."""
+        return models.VersionInfo(
+            title="qdrant - vector search engine", version=self._reported_version
+        )
+
+
+def memory_client(version: str = "1.12.6") -> QdrantClient:
+    """A Qdrant client in local in-memory mode that reports itself as server `version`.
+
+    The default is the release D18 chooses (1.12.6), so the engines' version guard passes.
+    """
+    return _MemoryClient(version)
 
 
 def index_articles(

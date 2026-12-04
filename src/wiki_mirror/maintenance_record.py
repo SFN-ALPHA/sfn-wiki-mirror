@@ -20,6 +20,13 @@ Non-obvious constraints:
   error) is kept, cut to length, because it is the one clue to what broke.
 * **The schema number moves with any change a reader must know about.** A reader that finds
   another number treats the file as absent rather than misreading it.
+* **`counts` are exact point counts, taken rarely, and carry what they are compared with.** Counting
+  a 41-million-point collection exactly takes seconds (about 7 s for the semantic one, 2026-12-04),
+  so the job takes the counts at most every `maintain._COUNT_EVERY_HOURS` and after a restart of
+  Qdrant, never while a build or an embedding run holds the lock, and health reads them here
+  instead of asking Qdrant. Each count records the number the collection's state promised when it
+  was taken (`CountReport.expected`), so a reader can tell a count that is still about the state
+  from one that a later catch-up or repair has made stale.
 
 See docs/OPERATIONS.md ("The maintenance job") and docs/DESIGN.md section 12.5.
 """
@@ -40,6 +47,7 @@ __all__ = [
     "MAX_TEXT_CHARS",
     "SCHEMA",
     "CollectionReport",
+    "CountReport",
     "MaintenanceAction",
     "MaintenanceRecord",
     "QdrantUnitReport",
@@ -53,8 +61,9 @@ __all__ = [
 MAINTENANCE_RECORD_NAME: Final = "maintenance.json"
 
 #: The format's version; see the module docstring. 2: `QdrantUnitReport.found` may be None (could
-#: not be read), and `CollectionReport` carries `held` (the crash-loop guard).
-SCHEMA: Final = 2
+#: not be read), and `CollectionReport` carries `held` (the crash-loop guard). 3: the record
+#: carries `counts`.
+SCHEMA: Final = 3
 
 #: What the job can do to a collection. `resumed`: the collection was `grey` (optimizations pending
 #: but not started, as after a Qdrant restart) and was sent an empty optimizers update, which
@@ -126,6 +135,25 @@ class CollectionReport:
 
 
 @dataclass(frozen=True, slots=True)
+class CountReport:
+    """The exact point count of one served collection, and what its state promised then."""
+
+    collection: str
+    #: The number of points Qdrant counted (an exact count, not the collection info's estimate).
+    exact: int
+    #: The number the collection's state recorded when the count was taken: the semantic state's
+    #: `passages` after a complete run, or the index state's. The two differ when the collection
+    #: was changed or damaged since (docs/OPERATIONS.md, "A point count that differs from its
+    #: state").
+    expected: int
+    #: When the count was taken, UTC.
+    at: str
+    #: Qdrant's invocation id then (it changes on every start), so that the next run counts again
+    #: after a restart; None when the unit could not be read.
+    invocation_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class MaintenanceAction:
     """One thing the job did to a collection."""
 
@@ -154,6 +182,9 @@ class MaintenanceRecord:
     last_action: MaintenanceAction | None = None
     #: What the job saw and could not fix, one short sentence each.
     problems: tuple[str, ...] = ()
+    #: The exact counts of the served collections, carried forward between runs until they are
+    #: due again (module docstring).
+    counts: tuple[CountReport, ...] = ()
     schema: int = field(default=SCHEMA)
 
 
@@ -247,6 +278,7 @@ def _parse(raw: object) -> MaintenanceRecord:
         actions=actions,
         last_action=None if last is None else _action(last),
         problems=tuple(_text(item) for item in _list(data["problems"])),
+        counts=tuple(_count_report(item) for item in _list(data["counts"])),
     )
 
 
@@ -265,6 +297,18 @@ def _collection(raw: object) -> CollectionReport:
         indexed_vectors=_optional_int(data["indexed_vectors"]),
         segments=_optional_int(data["segments"]),
         held=_optional_text(data["held"]),
+    )
+
+
+def _count_report(raw: object) -> CountReport:
+    """One count entry, validated."""
+    data = _mapping(raw)
+    return CountReport(
+        collection=_text(data["collection"]),
+        exact=_int(data["exact"]),
+        expected=_int(data["expected"]),
+        at=_text(data["at"]),
+        invocation_id=_optional_text(data["invocation_id"]),
     )
 
 
@@ -313,6 +357,16 @@ def _bounded(record: MaintenanceRecord) -> MaintenanceRecord:
         actions=tuple(cut_action(item) for item in record.actions[:MAX_ITEMS]),
         last_action=None if record.last_action is None else cut_action(record.last_action),
         problems=tuple(item[:MAX_TEXT_CHARS] for item in record.problems[:MAX_ITEMS]),
+        counts=tuple(
+            CountReport(
+                collection=item.collection[:MAX_TEXT_CHARS],
+                exact=item.exact,
+                expected=item.expected,
+                at=item.at,
+                invocation_id=item.invocation_id,
+            )
+            for item in record.counts[:MAX_ITEMS]
+        ),
     )
 
 

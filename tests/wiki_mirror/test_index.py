@@ -531,6 +531,56 @@ def test_indexed_chunker_without_a_usable_record_is_none_not_a_mismatch(
     assert index.indexed_chunker(tmp_path / "data", "wikipedia_lexical_20261001") is None
 
 
+def test_run_index_records_the_passages_it_wrote_and_the_state_promises_that_number(
+    tmp_path: Path,
+) -> None:
+    written = _run(tmp_path, memory_client(), FakeSource(_articles()), FakeStateStore())
+    assert index.recorded_passages(tmp_path / "data", "wikipedia_lexical_20261001") == written
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        None,
+        "{not json",
+        "[]",
+        '{"born": "20261001"}',
+        '{"complete": false, "passages": 5}',
+        '{"complete": "yes", "passages": 5}',
+        '{"complete": true, "passages": -1}',
+        '{"complete": true, "passages": true}',
+        '{"complete": true, "passages": "5"}',
+        '{"complete": true, "passages": 5.5}',
+    ],
+    ids=[
+        "no-file",
+        "garbage",
+        "not-an-object",
+        "no-passages",
+        "unfinished",
+        "complete-not-a-bool",
+        "negative",
+        "a-bool",
+        "a-string",
+        "a-float",
+    ],
+)
+def test_recorded_passages_without_a_usable_promise_is_none(
+    tmp_path: Path, contents: str | None
+) -> None:
+    if contents is not None:
+        path = _state_file(tmp_path)
+        path.parent.mkdir(parents=True)
+        path.write_text(contents, encoding="utf-8")
+    assert index.recorded_passages(tmp_path / "data", "wikipedia_lexical_20261001") is None
+
+
+def test_recorded_passages_of_a_name_this_module_does_not_create_is_none(tmp_path: Path) -> None:
+    _run(tmp_path, memory_client(), FakeSource(_articles()), FakeStateStore())
+    assert index.recorded_passages(tmp_path / "data", "wikipedia_semantic_20261001") is None
+    assert index.recorded_passages(tmp_path / "data", "other") is None
+
+
 def test_run_index_encodes_with_the_chunk_config_it_fingerprints(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

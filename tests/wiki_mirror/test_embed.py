@@ -28,6 +28,7 @@ import os
 import re
 import stat
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -1221,6 +1222,139 @@ def test_state_catchup_fields_round_trip(tmp_path: Path) -> None:
     )
     embed._write_state(path, state)
     assert embed._read_state(path, "20261001") == state
+
+
+def test_state_file_without_repair_fields_reads_with_defaults(tmp_path: Path) -> None:
+    path = _state_file(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(_legacy_state_json()), encoding="utf-8")
+    state = embed._read_state(path, "20261001")
+    assert state is not None
+    assert (state.repair_phase, state.repair_last_page_id, state.repair_expected) == ("", -1, 0)
+    assert (state.repair_pages, state.repair_fixed) == (0, 0)
+    assert (state.repair_embedded, state.repair_moved) == (0, 0)
+    assert (state.repair_kept, state.repair_deleted) == (0, 0)
+
+
+def test_state_repair_fields_round_trip(tmp_path: Path) -> None:
+    path = _state_file(tmp_path)
+    state = embed._EmbedState(
+        born="20261001",
+        last_page_id=8,
+        articles=8,
+        passages=16,
+        over_stride=0,
+        empty=0,
+        complete=True,
+        chunker=index.chunker_fingerprint(),
+        model="bge-m3",
+        dimensions=DIMS,
+        text_form=TEXT_FORM,
+        applied_snapshot="20261001",
+        repair_phase="sweep",
+        repair_last_page_id=4_321,
+        repair_expected=9_999,
+        repair_pages=4_000,
+        repair_fixed=12,
+        repair_embedded=5,
+        repair_moved=2,
+        repair_kept=7,
+        repair_deleted=3,
+    )
+    embed._write_state(path, state)
+    assert embed._read_state(path, "20261001") == state
+
+
+def _promise_state(**changes: Any) -> embed._EmbedState:
+    """A complete state that promises 16 points, with `changes`."""
+    state = embed._EmbedState(
+        born="20261001",
+        last_page_id=8,
+        articles=8,
+        passages=16,
+        over_stride=0,
+        empty=0,
+        complete=True,
+        chunker=index.chunker_fingerprint(),
+        model="bge-m3",
+        dimensions=DIMS,
+        text_form=TEXT_FORM,
+        applied_snapshot="20261001",
+    )
+    return replace(state, **changes)
+
+
+def test_semantic_recorded_passages_of_a_complete_state_is_the_count_it_recorded(
+    tmp_path: Path,
+) -> None:
+    embed._write_state(_state_file(tmp_path), _promise_state())
+    assert embed.semantic_recorded_passages(tmp_path / "data", _COLLECTION) == 16
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"complete": False},
+        {"catchup_target": "20261201", "catchup_phase": "apply"},
+        {"repair_phase": "sweep"},
+    ],
+    ids=["unfinished-run", "catch-up-pending", "repair-pending"],
+)
+def test_semantic_recorded_passages_of_a_collection_a_run_is_changing_is_none(
+    tmp_path: Path, changes: dict[str, Any]
+) -> None:
+    embed._write_state(_state_file(tmp_path), _promise_state(**changes))
+    assert embed.semantic_recorded_passages(tmp_path / "data", _COLLECTION) is None
+
+
+def test_semantic_recorded_passages_without_a_state_or_for_another_name_is_none(
+    tmp_path: Path,
+) -> None:
+    assert embed.semantic_recorded_passages(tmp_path / "data", _COLLECTION) is None
+    embed._write_state(_state_file(tmp_path), _promise_state())
+    assert embed.semantic_recorded_passages(tmp_path / "data", "wikipedia_lexical_20261001") is None
+    assert embed.semantic_recorded_passages(tmp_path / "data", "other") is None
+
+
+def test_semantic_repair_stamp_of_a_pending_repair_is_when_its_state_was_written(
+    tmp_path: Path,
+) -> None:
+    path = _state_file(tmp_path)
+    embed._write_state(path, _promise_state(repair_phase="sweep"))
+    os.utime(path, (1_700_000_000, 1_700_000_000))
+    assert embed.semantic_repair_stamp(tmp_path / "data", _COLLECTION) == 1_700_000_000
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{}, {"catchup_target": "20261201", "catchup_phase": "apply"}],
+    ids=["complete", "catch-up-pending"],
+)
+def test_semantic_repair_stamp_with_no_repair_pending_is_none(
+    tmp_path: Path, changes: dict[str, Any]
+) -> None:
+    embed._write_state(_state_file(tmp_path), _promise_state(**changes))
+    assert embed.semantic_repair_stamp(tmp_path / "data", _COLLECTION) is None
+
+
+def test_semantic_repair_stamp_without_a_state_or_for_another_name_is_none(
+    tmp_path: Path,
+) -> None:
+    assert embed.semantic_repair_stamp(tmp_path / "data", _COLLECTION) is None
+    embed._write_state(_state_file(tmp_path), _promise_state(repair_phase="sweep"))
+    assert embed.semantic_repair_stamp(tmp_path / "data", "wikipedia_lexical_20261001") is None
+    assert embed.semantic_repair_stamp(tmp_path / "data", "other") is None
+
+
+def test_semantic_recorded_passages_quiet_with_an_unreadable_state_logs_nothing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = _state_file(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json", encoding="utf-8")
+    with caplog.at_level(logging.DEBUG):
+        assert embed.semantic_recorded_passages(tmp_path / "data", _COLLECTION, quiet=True) is None
+    assert caplog.records == []
 
 
 def test_write_state_fsyncs_the_file_before_the_rename_and_the_directory_after(

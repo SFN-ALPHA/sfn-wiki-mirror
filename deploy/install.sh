@@ -142,14 +142,22 @@ SHARED_GROUP=wikimirror
 PYTHON_VERSION="3.13.16"
 PYTHON_SHA256="f4b1bfb3c79b5bb11b8d228a12504163b4c0dab4d679828d8f5f26b6cb6ab35d"
 
-# Qdrant v1.12.4 (published 2024-11-18). The release
+# Qdrant v1.12.6 (published 2025-01-08). The release
 # assets carry no publisher checksum, so this sha256 is of
 # `qdrant-x86_64-unknown-linux-gnu.tar.gz` downloaded from
-# https://github.com/qdrant/qdrant/releases/download/v1.12.4/ over TLS on 2026-10-16 (the
-# gnu build). It pins the artifact against a later swap of
+# https://github.com/qdrant/qdrant/releases/download/v1.12.6/ over TLS, twice, on 2026-12-04
+# (the gnu build; both downloads hashed the same). It pins the artifact against a later swap of
 # the release asset; it does not prove the original was untampered.
-QDRANT_VERSION="1.12.4"
-QDRANT_SHA256="8b65c40a2b3ded3881813dda48be34050c558c20b0deaa02e7a51d7888ca1913"
+# Not 1.12.4 (the pin until 2026-12-04, sha256 8b65c40a...ca1913): 1.12.4 loses the deletes made
+# to a segment while it is being optimized (they are never flushed, so a restart brings the
+# points back) and its de-duplication at load can drop the newest copy of a point; 1.12.5 fixed
+# both (qdrant PRs #5573 and #5585) with four other consistency fixes (#5527-#5531, #5543,
+# #5553, #5557). It cost the box 3,771 resurrected points on 2026-12-04 (docs/DECISIONS.md D18).
+# Same minor version: the same storage format and the same client (qdrant-client 1.12.x). The
+# installer does not replace another version it finds (install_qdrant); an existing box is moved
+# by hand (docs/OPERATIONS.md, "Changing Qdrant's version").
+QDRANT_VERSION="1.12.6"
+QDRANT_SHA256="38f12b8f605c860e57a0e281d4336ef2066dae1ed7ccf3131ea0f2d408e2cdcd"
 
 # Interpreter: empty means "find or build one" (resolve_python). PYTHON=python3.13 forces one.
 PYTHON="${PYTHON:-}"

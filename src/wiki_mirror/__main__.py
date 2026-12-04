@@ -25,7 +25,12 @@ Non-obvious constraints:
   failed twice, or `--dry-run` where a full run would start): a restart would only refuse
   again, and a person must decide (the message names the way out, usually `embed --full`).
   `embed --full`, `embed --dry-run` and `embed --catch-up-only` exclude one another (argparse,
-  exit 2). `embed --catch-up-only` is the exception to "`embed` without `embedding_url` is exit
+  exit 2). `embed --repair` (`catchup.run_repair`: bring a collection whose point count no longer
+  matches its state back to what its snapshot's store says) excludes `--full` and
+  `--catch-up-only`, and takes `--dry-run`, which then counts what is wrong and writes nothing; a
+  repair that refuses (a catch-up pending, a store that is not the collection's) exits 2 like any
+  embed refusal, and one that finds the build lock taken exits 1 with nothing touched.
+  `embed --catch-up-only` is the exception to "`embed` without `embedding_url` is exit
   2": a box without an embedding server has no semantic index to catch up, which is a success
   that starts nothing (exit 0), and a refusal still exits 2. Any other embed
   failure exits 1 and systemd restarts it from its checkpoint. `maintain` exits 0 whenever it
@@ -95,7 +100,7 @@ from wiki_mirror.build import (
     run_parse,
     write_build_state,
 )
-from wiki_mirror.catchup import CatchUpReport, choose_mode, run_catch_up
+from wiki_mirror.catchup import CatchUpReport, RepairReport, choose_mode, run_catch_up, run_repair
 from wiki_mirror.config import (
     DEFAULT_CONFIG_PATH,
     MirrorConfig,
@@ -207,12 +212,27 @@ def main(
                     "start nothing and exit 0 (never a full run, never without a semantic index)"
                 ),
             )
+            # Outside the group, because it takes `--dry-run` (count, write nothing); the two
+            # modes it excludes are refused below.
+            command.add_argument(
+                "--repair",
+                action="store_true",
+                help=(
+                    "bring the semantic collection back to exactly the points its snapshot's "
+                    "article store gives (extra, stale and missing ones), after its point count "
+                    "no longer matched its state; with --dry-run, only count what is wrong"
+                ),
+            )
     key =commands.add_parser("key", help="manage the API keys of the other agents (as root)")
     key_commands = key.add_subparsers(dest="key_command", required=True)
     key_commands.add_parser("add", help="issue a key for a new agent").add_argument("name")
     key_commands.add_parser("list", help="the agents that have a key (names only)")
     key_commands.add_parser("revoke", help="withdraw an agent's key").add_argument("name")
     args = parser.parse_args(argv)
+    if args.command == "embed" and args.repair and (args.full or args.catch_up_only):
+        # Exit 2 like the group's own conflicts: a repair is neither a new collection nor the
+        # automatic start's catch-up.
+        parser.error("embed: --repair cannot be combined with --full or --catch-up-only")
 
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
@@ -245,7 +265,12 @@ def main(
         "build": _build,
         # The flags exist on the `embed` parser only, so they are read when that stage runs.
         "embed": lambda cfg: _embed(
-            cfg, out, full=args.full, dry_run=args.dry_run, catch_up_only=args.catch_up_only
+            cfg,
+            out,
+            full=args.full,
+            dry_run=args.dry_run,
+            catch_up_only=args.catch_up_only,
+            repair=args.repair,
         ),
     }
     before: BuildState | None = None
@@ -400,6 +425,7 @@ def _embed(
     full: bool = False,
     dry_run: bool = False,
     catch_up_only: bool = False,
+    repair: bool = False,
 ) -> int:
     """Bring the semantic collection up to the snapshot the live lexical collection serves.
 
@@ -424,24 +450,33 @@ def _embed(
     The embedding key is read from the process environment here (`EMBEDDING_API_KEY`), not from
     the settings. A dry run builds no embedding client and so needs no key.
 
+    `repair` is none of these: it sweeps the one snapshot the semantic collection reflects and
+    does not look at the lexical collection at all (`_repair`).
+
     Args:
         config: Service settings.
         out: Where the summary line is printed.
         full: The operator asked for a full run (`embed --full`).
-        dry_run: Plan the catch-up and print its counts; write nothing (`embed --dry-run`).
+        dry_run: Plan the catch-up and print its counts; write nothing (`embed --dry-run`). With
+            `repair`, count what the repair would write and write nothing.
         catch_up_only: Run a catch-up or nothing (`embed --catch-up-only`); excludes the two
             above (the command line enforces it).
+        repair: Bring the collection back to exactly what its snapshot's article store says it
+            holds (`embed --repair`); excludes `full` and `catch_up_only` (the command line
+            enforces it) and takes `dry_run`.
 
     Returns:
         The number of passages in the collection afterwards; 0 when there was nothing to do.
 
     Raises:
         EmbedRefused: The run cannot go ahead and a person must decide (exit 2): a refusal of
-            `choose_mode` or `run_catch_up`, or `dry_run` where a full run would start (a dry run
-            of a full run would be a run).
+            `choose_mode`, `run_catch_up` or `run_repair`, or `dry_run` where a full run would
+            start (a dry run of a full run would be a run).
         EmbedError: `embedding_url` is unset (not with `catch_up_only`), there is no lexical
             collection to embed from, or the embedding run itself failed (see `embed.run_embed`).
     """
+    if repair:
+        return _repair(config, out, dry_run=dry_run)
     if catch_up_only and config.embedding_url is None:
         logger.info("embed: no embedding_url is set, so there is no semantic index to catch up")
         return 0
@@ -509,6 +544,66 @@ def _catch_up_summary(report: CatchUpReport) -> str:
         f"{head} done in {report.seconds:.0f} s: pages listed {listed}; embedded={report.embedded} "
         f"moved={report.moved} kept={report.kept} deleted={report.deleted}; "
         f"{report.passages} points held now"
+    )
+
+
+def _repair(config: MirrorConfig, out: TextIO, *, dry_run: bool) -> int:
+    """Bring the semantic collection back to what its snapshot's store says (`embed --repair`).
+
+    Runs `catchup.run_repair` and prints one line of counts on `out` when it ends, so a
+    foreground `--dry-run` shows its result; no title or text is ever printed. It needs neither
+    the lexical collection nor the served snapshot: the repair sweeps the store of the semantic
+    state's own `applied_snapshot`, and the build lock `main` holds keeps it from running beside
+    a build, a catch-up or another repair. A dry run builds no embedding client and needs no key.
+
+    Args:
+        config: Service settings.
+        out: Where the summary line is printed.
+        dry_run: Count what the repair would write and write nothing.
+
+    Returns:
+        The number of points in the collection afterwards (before it, on a dry run).
+
+    Raises:
+        EmbedRefused: The collection cannot be repaired and a person must decide (exit 2); see
+            `catchup.run_repair`.
+        EmbedError: The embedding run failed; run again to resume.
+    """
+    client = QdrantClient(url=config.qdrant_url, timeout=_INDEX_QDRANT_TIMEOUT_SECONDS)
+    try:
+        report = asyncio.run(_repair_async(config, client, dry_run=dry_run))
+    finally:
+        client.close()
+    out.write(_repair_summary(report) + "\n")
+    return report.passages
+
+
+async def _repair_async(
+    config: MirrorConfig, client: QdrantClient, *, dry_run: bool
+) -> RepairReport:
+    """Run the repair; a dry run gets no embedding client, so it needs no key."""
+    if dry_run:
+        return await run_repair(config, client, None, dry_run=True)
+    async with EmbeddingClient.from_config(config, os.environ) as embedder:
+        return await run_repair(config, client, embedder)
+
+
+def _repair_summary(report: RepairReport) -> str:
+    """One line for the operator: what a repair did, or on a dry run would do. Counts only."""
+    counts = (
+        f"embedded={report.embedded} moved={report.moved} kept={report.kept} "
+        f"deleted={report.deleted}"
+    )
+    held = f"{report.passages} points held"
+    if report.dry_run:
+        return (
+            f"repair, dry run, nothing written: {report.pages} pages swept, {report.fixed} "
+            f"disagree with the store; would write {counts}; {held} now, "
+            f"{report.expected} expected"
+        )
+    return (
+        f"repair done in {report.seconds:.0f} s: {report.pages} pages swept, {report.fixed} "
+        f"needed work; {counts}; {held} now ({report.expected} expected)"
     )
 
 

@@ -4,11 +4,12 @@
 snapshot A (its state's `applied_snapshot`), to the snapshot T the keyword index serves, and
 embeds only text that is really new; `choose_mode` says whether a run should be that, a full run
 (`embed.run_embed`) or nothing. The `embed` command (`__main__`) calls both, with the article
-store of T (`embed.open_source_store`). At the core is `reconcile`, a pure function: given one
-page's article in the new store, the same page in the store the vectors reflect, and the points
-the collection holds for the page, it says which points to keep, move, embed and delete. The
-engine around it does the I/O in four phases, each resumable from the state file
-(`state/index_semantic_<born>.json`, the `catchup_*` fields of `embed._EmbedState`):
+store of T (`embed.open_source_store`); `run_repair` is the same engine for a collection whose
+point count no longer matches its state (last section). At the core is `reconcile`, a pure
+function: given one page's article in the new store, the same page in the store the vectors
+reflect, and the points the collection holds for the page, it says which points to keep, move,
+embed and delete. The engine around it does the I/O in four phases, each resumable from the state
+file (`state/index_semantic_<born>.json`, the `catchup_*` fields of `embed._EmbedState`):
 
 1. **Plan.** Two sequential streams, the signatures of A's store and T's store, are merged in
    page-id order into a change list (`state/catchup_<born>_<A>_<T>.list`, one line per page that
@@ -150,6 +151,72 @@ Non-obvious constraints of `reconcile`:
   skipped, and chunks past `records.PASSAGE_STRIDE` are dropped), so deletes are the held ids
   that are not new ids, never a count.
 
+The repair (`run_repair`, `embed --repair`) is the same engine pointed at one store instead of
+two, for a collection whose point count no longer matches its state. Qdrant 1.12.4 changed the
+semantic collection across a graceful restart on 2026-12-04: one segment lost 6,138 deletion
+marks (deleted points came back) and, at load, 2,367 points of the newest segment were marked
+deleted, so the exact count was 3,771 above the 41,848,746 the catch-up had verified, and the
+next month's catch-up would refuse at its base count (`_checked_base`), leaving a full run
+(three days) as the only way out. Non-obvious constraints of the repair:
+
+* **It assumes nothing about where the damage is, or what the damaged points say.** The cause
+  (Qdrant 1.12.4: a delete applied while a segment is being optimized is never flushed, and a
+  later restart gives the point back, with its old vector and, because the payload row is deleted
+  durably, an empty payload, yet its entry in the `page_id` payload index) can hit any page ever
+  written to. So the sweep visits every page of the store of `applied_snapshot`, in page-id
+  order, and every point of the collection once (`_sweep_entries`, `_prepare_sweep_block`): a
+  block is `_SWEEP_PAGES` consecutive store pages and every point whose id lies from just after
+  the previous store page's passages to its own last one, an unfiltered scroll in id order
+  (`_scroll_ids`). It is not a filter on `page_id`, which is a payload read that finds some of the
+  damaged points and misses others, and the page of a point is its id's, never its payload's. The
+  points of a page the store has no article for ("orphans": a removed page that came back) are
+  in some block's range, and are deleted with the pages' extra ids; the ones above the store's
+  last page are the tail (`_scan_tail`, deleted by `_delete_tail` once the trip has passed
+  them). Nothing is skipped, and a block's last request reads at most `_SCROLL_POINTS` points
+  past the range.
+* **A point it cannot read is a point of unknown text.** An empty payload, one without the fields a
+  full run writes, or one that names another page than the id does (`_held_points`, `lenient`):
+  `HeldPoint.text_hash` is None, and `reconcile` neither keeps it nor takes a vector from it. On
+  an id that is no passage of the page it is deleted, on one that is it is overwritten (embedded
+  again, or moved from a point of the same page that is provably right), and the catch-up, which
+  has no such points to read, still refuses on one.
+* **`reconcile` with `old` and `target` the same article.** The collection is to hold exactly
+  what the store it reflects says, so a point is kept only if its vector is provably made from
+  the passage's text (`_made_from`, so legacy points, which carry no `embed_hash`, are kept under
+  the D16 rules while their `text_hash` is the article's), and any other point on a new id is
+  overwritten: embedded again, or moved from a point of the same page that is provably made from
+  the text. A stale copy that came back (an old payload, maybe an old vector) is exactly such a
+  point, and is never a source. A held id that is not a new id is deleted.
+* **Checkpointed like the apply, with a count from text.** The state gains `repair_*` fields:
+  the phase (`sweep`), the checkpoint, and the expected count, the sum of
+  `PageOps.passages` over the pages done, which is a function of the store alone and so the same
+  on a repeat. A window writes upserts, payload updates and deletes, then moves the checkpoint,
+  and every write is idempotent, so a kill anywhere repeats at most a window. A pending repair
+  blocks a catch-up (`_resolve`): the collection is neither the one the state describes nor
+  done.
+* **It ends on the exact count.** After the sweep the exact count must equal the expected one;
+  then, as the catch-up does (`_SETTLE_SECONDS`), the repair waits for the writes to reach the
+  disk and counts again before it records the new `passages`. A count that is wrong sweeps once
+  more, from the first page, and a second wrong count refuses. Beyond the count the sweep is not
+  read back; `embed --repair --dry-run` after a repair is that check, and reports no page.
+* **Its cost is the interpreter, not Qdrant.** The read half is the catch-up's verify (918,564
+  pages in about 5 minutes on 2026-12-04, about 15,000 points a second for a filtered payload
+  read), and the unfiltered scroll by id reads the 41.9M points plus the overshoot (about 49M),
+  so about an hour of Qdrant's time, spread over the builders; chunking and hashing every article
+  in Python is about a millisecond a page (the 1.04 ms of `_BUILDERS`' probe, for a 34 KB
+  article), about two hours for the store, paced by the interpreter lock whatever the number of
+  threads. Estimates, not a measurement of the whole store: the dry run's own duration is that.
+  The writes are the damaged points only.
+* **A runaway repair stops, and a wrong store is not swept.** A store whose article count is not
+  the state's (`_REPAIR_STORE_TOLERANCE`) is refused before anything is read, and more than
+  `_REPAIR_TRIP_POINTS` embeddings or deletions means the store is not the one the vectors were
+  made from or is a truncated one, which is a full run, not a repair (`_check_repair_trip`),
+  checked for the tail before the first point of it is deleted.
+* **It will not write into a Qdrant that loses deletes.** Before anything is written, a run on a
+  server older than 1.12.5 refuses (`_require_fixed_qdrant`, docs/DECISIONS.md D18: upgrade
+  before repairing), and so does a catch-up: they would be written into the same hole. A dry run
+  only warns.
+
 See docs/DESIGN.md section 12.6 and docs/ROADMAP.md, "The semantic catch-up".
 """
 
@@ -164,6 +231,7 @@ import logging
 import math
 import os
 import random
+import re
 import shutil
 import time
 from collections import deque
@@ -210,7 +278,13 @@ from wiki_mirror.embed import (
     semantic_state_file,
 )
 from wiki_mirror.index import _UPSERT_ATTEMPTS, _UPSERT_RETRY_SECONDS, chunker_fingerprint
-from wiki_mirror.records import Article, ArticleSource, passage_point_id
+from wiki_mirror.records import (
+    PASSAGE_STRIDE,
+    Article,
+    ArticleSource,
+    passage_point_id,
+    split_point_id,
+)
 from wiki_mirror.store import ArticleSignature, ArticleStore, StoreError
 from wiki_mirror.text.sanitize import Chunk
 
@@ -220,9 +294,11 @@ __all__ = [
     "KeepGroup",
     "Mode",
     "PageOps",
+    "RepairReport",
     "choose_mode",
     "reconcile",
     "run_catch_up",
+    "run_repair",
 ]
 
 logger = logging.getLogger("wiki_mirror.catchup")
@@ -354,6 +430,43 @@ _VALVE_KINDS: Final = ("added", "removed", "changed", "renamed")
 #: The phases a pending catch-up's state can be in (`embed._EmbedState.catchup_phase`).
 _PHASES: Final = ("apply", "verify")
 
+#: The phase of a pending repair (`embed._EmbedState.repair_phase`): the one sweep over every page.
+_SWEEP: Final = "sweep"
+
+#: Store pages in a block of the repair's sweep: the unit a builder prepares, whose range of
+#: point ids one scroll reads (`_prepare_sweep_block`). The catch-up's verify read 918,564 listed
+#: pages in about 5 minutes on 2026-12-04 in blocks of `_WINDOW_PAGES` (1,024). A block of 512 is
+#: about 2,950 points (5.76 a page over the store, 41.85M over 7.27M pages) and four requests of
+#: `_SCROLL_POINTS`, of which the last reads about 500 points too many: some 17% over the whole
+#: sweep, which a larger block would shrink and a smaller one grow. The pages prepared ahead,
+#: `(2 * builders + 1) * 512` (4,608), hold payloads and few operations, since most pages need
+#: none.
+_SWEEP_PAGES: Final = 512
+
+#: Points a repair may embed, and points it may delete, before it refuses (`_check_repair_trip`),
+#: each counted over the whole repair. The damage this was built for was 8,505 points (6,138
+#: deletion marks lost and 2,367 points marked deleted, 2026-12-04); 500,000 is sixty times that
+#: and about 1% of the collection, some 40 minutes of the embedding cluster at the rate of the
+#: 2026-12-03 catch-up (1.64M passages embedded in about 2 hours). More embeds mean the store is
+#: not the one the vectors were made from (every passage then needs a vector), and more deletes
+#: that it is a truncated one (every page it lacks is deleted), which is the full run's job. The
+#: catch-up's safety valve guards the same two (`_VALVE_FRACTION`). No override.
+_REPAIR_TRIP_POINTS: Final = 500_000
+
+#: How far the applied store's article count may be from the one the state recorded when its
+#: run completed, as a share of it, before a repair refuses to start: the state's `articles` is
+#: the store's count (`_finish`; the full run's own, within the rounding of a step back,
+#: `embed._verified_checkpoint`), so a store that differs by more is not the one the vectors
+#: reflect, and sweeping it would delete every page it lacks.
+_REPAIR_STORE_TOLERANCE: Final = 0.01
+
+#: The first Qdrant release that keeps a delete or a write applied while a segment is being
+#: optimized (PRs 5573 and 5585, release 1.12.5; docs/DECISIONS.md D18 chooses 1.12.6, the first
+#: hop of the upgrade path). Before it, such a mark carried the segment's own version and was never
+#: flushed, so a restart gave the point back with its old vector and an empty payload: a repair or
+#: a catch-up run on 1.12.4 writes into the same hole it is meant to close. Compared as a tuple.
+_QDRANT_FIXED_VERSION: Final = (1, 12, 5)
+
 #: The prefix and suffix of a change list's file name, `catchup_<born>_<A>_<T>.list`.
 _LIST_PREFIX: Final = "catchup_"
 _LIST_SUFFIX: Final = ".list"
@@ -375,8 +488,11 @@ class HeldPoint:
     point_id: int
     #: The payload's `chunk`: the passage number the point was written for.
     chunk: int
-    #: The payload's `text_hash`: the article text version the passage was cut from.
-    text_hash: int
+    #: The payload's `text_hash`: the article text version the passage was cut from. None for a
+    #: point whose payload could not be read at all (empty, or not what a full run writes: the
+    #: repair meets such points, `_held_points`): what its vector was made from is then unknown,
+    #: so it is never kept and never a source (`_made_from`).
+    text_hash: int | None
     #: The payload's `embed_hash` (`embed.embed_hash`), or None for a point written before the
     #: field existed, whose embedded text is then inferred (module docstring).
     embed_hash: int | None
@@ -425,6 +541,15 @@ class PageOps:
     #: `|passages(target)| - |passages(old)|`, from the two articles' text alone: how much the
     #: collection's point count changes for this page once the page is fully applied.
     delta: int
+    #: `|passages(target)|`: how many points the page holds once applied, 0 for a removed page. A
+    #: repair's expected count is the sum of these over the store. Not an operation, so not part of
+    #: what two `PageOps` are compared by.
+    passages: int = field(default=0, compare=False)
+
+    @property
+    def needs_work(self) -> bool:
+        """Whether the page needs any write: a payload update, an upsert or a delete."""
+        return bool(self.keep_updates or self.moves or self.embeds or self.deletes)
 
 
 def reconcile(
@@ -473,7 +598,8 @@ def reconcile(
         page_id: The page. Every held point is for this page (a scroll filtered on `page_id`).
         target: The page in the store the collection is being brought to; None if it was removed.
         old: The page in the store of the collection's `applied_snapshot`; None if it did not exist
-            there (added since).
+            there (added since). The very object given as `target` for a repair, whose collection
+            is to hold what the store it reflects says: the page is then cut once.
         held: The points the collection holds for the page now, in any order, from a payload-only
             scroll. Not modified.
 
@@ -490,7 +616,13 @@ def reconcile(
             raise ValueError(msg)
 
     new_passages = embeddable_passages(target)[0] if target is not None else []
-    old_passages = embeddable_passages(old)[0] if old is not None else []
+    if old is None:
+        old_passages: list[tuple[Chunk, str]] = []
+    elif old is target:
+        # A repair: the same article is both, and cutting it is the work of the whole sweep.
+        old_passages = new_passages
+    else:
+        old_passages = embeddable_passages(old)[0]
     delta = len(new_passages) - len(old_passages)
 
     held_by_id = {point.point_id: point for point in held}
@@ -535,7 +667,7 @@ def reconcile(
 
     deletes = tuple(sorted(point_id for point_id in held_by_id if point_id not in new_ids))
     keep_updates = tuple(KeepGroup(dict(key), tuple(ids)) for key, ids in keeps.items())
-    return PageOps(keep_updates, tuple(moves), tuple(embeds), deletes, delta)
+    return PageOps(keep_updates, tuple(moves), tuple(embeds), deletes, delta, len(new_passages))
 
 
 def _made_from(
@@ -695,12 +827,42 @@ def _resolve(config: MirrorConfig, client: QdrantClient, tag: str) -> _Resolved:
     """The collection the alias points at and its state, if a catch-up to `tag` may use them.
 
     The rows 4 to 6 of `choose_mode`, shared with `run_catch_up` so a catch-up started without
-    `choose_mode` is held to the same conditions.
+    `choose_mode` is held to the same conditions. A pending repair is a row of its own, between
+    5 and 6: the collection is not what its state describes until the repair finishes.
 
     Raises:
         EmbedRefused: There is no alias, the collection is not one this stage created, its state
-            is unreadable or not complete, its settings differ from the configuration's, or it
-            reflects a snapshot later than `tag`.
+            is unreadable or not complete, its settings differ from the configuration's, a repair
+            of it is pending, or it reflects a snapshot later than `tag`.
+    """
+    resolved = _resolve_collection(config, client)
+    state = resolved.state
+    if state.repair_phase:
+        msg = (
+            f"a repair of {resolved.name} is pending (it was started and not finished), and the "
+            "collection is not what its state says until it is; run `embed --repair` to finish it"
+        )
+        raise EmbedRefused(msg)
+    # Snapshot tags are `YYYYMMDD`, which compare as dates do.
+    if state.applied_snapshot > tag:
+        msg = (
+            f"{resolved.name} reflects snapshot {state.applied_snapshot}, later than the {tag} "
+            "the keyword index serves (it was rolled back); run `embed --full` to rebuild from it"
+        )
+        raise EmbedRefused(msg)
+    return resolved
+
+
+def _resolve_collection(config: MirrorConfig, client: QdrantClient) -> _Resolved:
+    """The collection the alias points at and its state, if anything may be done to them.
+
+    The rows 4 and 5 of `choose_mode`, which a repair needs as much as a catch-up: the collection
+    is one this stage created, its run is complete, and its vectors were made with the settings
+    the configuration has now.
+
+    Raises:
+        EmbedRefused: There is no alias, the collection is not one this stage created, its state
+            is unreadable or not complete, or its settings differ from the configuration's.
     """
     name = _alias_target(client)
     if name is None:
@@ -738,13 +900,6 @@ def _resolve(config: MirrorConfig, client: QdrantClient, tag: str) -> _Resolved:
     except EmbedError as exc:
         msg = f"{exc}; `embed --full` builds a new collection with the current settings"
         raise EmbedRefused(msg) from exc
-    # Snapshot tags are `YYYYMMDD`, which compare as dates do.
-    if state.applied_snapshot > tag:
-        msg = (
-            f"{name} reflects snapshot {state.applied_snapshot}, later than the {tag} the "
-            "keyword index serves (it was rolled back); run `embed --full` to rebuild from it"
-        )
-        raise EmbedRefused(msg)
     return _Resolved(name, state.born, state, state_path)
 
 
@@ -853,6 +1008,10 @@ class _Entry(NamedTuple):
     target_hash: int | None
     target_revision: int | None
     target_disambiguation: bool | None
+    #: The repair's sweep only (`_sweep_entries`): the page id of the store page before this one,
+    #: or the checkpoint it resumed after, so that the block this page opens reads every point
+    #: from just after it, those of pages the store does not have included. -1 in a change list.
+    after: int = -1
 
 
 @dataclass(frozen=True)
@@ -1176,18 +1335,59 @@ def _checked_base(client: QdrantClient, name: str, state: _EmbedState) -> int:
 
     Raises:
         EmbedRefused: It does not: the index was damaged after its run completed (a lost write,
-            a point deleted by hand), and a catch-up built on it would carry the damage forward
-            (docs/DESIGN.md section 12.7, "the audit fails"). The message names both numbers.
+            a point deleted by hand, deleted points that came back when Qdrant restarted), and
+            a catch-up built on it would carry the damage forward (docs/DESIGN.md section 12.7,
+            "the audit fails"). The message names both numbers and the way out: the repair
+            (`run_repair`) brings the collection back to what its state says in hours, a full run
+            in days.
     """
     count = _exact_count(client, name)
     if count != state.passages:
         msg = (
             f"{name} holds {count} points but its state says {state.passages}; the collection "
             "was changed or damaged since its run completed, so it cannot be brought forward. "
-            "Run `embed --full`"
+            "Run `embed --repair --dry-run` to see what is wrong, then `embed --repair` to "
+            "fix it, or `embed --full`"
         )
         raise EmbedRefused(msg)
     return count
+
+
+def _require_fixed_qdrant(client: QdrantClient, what: str, *, dry_run: bool) -> None:
+    """Refuse to write to a Qdrant older than `_QDRANT_FIXED_VERSION`, whose deletes can be lost.
+
+    Reads the server's version (`client.info()`). A write run on 1.12.4 is the case D18 forbids:
+    its deletes and updates applied during an optimization are not flushed, so the damage the run
+    repairs is made again at the next restart ("upgrade before repairing", docs/DECISIONS.md
+    D18). A version this cannot read is refused too: the guard exists for a server nobody has
+    vouched for. A dry run writes nothing, so it goes ahead and only warns, since its report is
+    the way to see the damage before the upgrade.
+
+    Args:
+        client: A Qdrant client.
+        what: The run, for the message: "repair" or "catch-up".
+        dry_run: The run writes nothing; warn instead of refusing.
+
+    Raises:
+        EmbedRefused: The version is below `_QDRANT_FIXED_VERSION`, or is not `major.minor.patch`.
+    """
+    version = str(_retried(client.info, "version").version)
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+    fixed = ".".join(str(part) for part in _QDRANT_FIXED_VERSION)
+    if match is not None and tuple(int(part) for part in match.groups()) >= _QDRANT_FIXED_VERSION:
+        return
+    reason = (
+        f"Qdrant is {version!r}, older than {fixed}, which loses deletes and updates applied "
+        "while a segment is optimized (docs/DECISIONS.md D18)"
+        if match is not None
+        else f"Qdrant reports the version {version!r}, which is not major.minor.patch, so it "
+        f"cannot be told to be {fixed} or newer (docs/DECISIONS.md D18)"
+    )
+    if dry_run:
+        logger.warning("%s: %s; this dry run writes nothing, a real run would refuse", what, reason)
+        return
+    msg = f"a {what} would write into a Qdrant that cannot keep it: {reason}. Upgrade Qdrant first"
+    raise EmbedRefused(msg)
 
 
 async def _plan_and_write(
@@ -1374,34 +1574,134 @@ def _scroll_pages(
             return found
 
 
-def _held_points(page_id: int, points: Sequence[tuple[int, dict[str, Any]]]) -> list[HeldPoint]:
-    """The points a full scroll returned for a page, as `reconcile` takes them.
+def _scroll_ids(
+    client: QdrantClient,
+    name: str,
+    first_page: int,
+    last_page: int | None,
+    fields: bool | list[str],
+) -> dict[int, list[tuple[int, dict[str, Any]]]]:
+    """The points the collection holds for the pages `first_page` to `last_page`, found by id.
+
+    The repair's read (`_prepare_sweep_block`): an unfiltered scroll in point-id order, which is
+    what Qdrant returns without an `order_by`, from the first id of `first_page` and stopped at the
+    first id past the last of `last_page` (the request that crosses it reads up to
+    `_SCROLL_POINTS` points more than the range holds, about 17% over the whole sweep). A point's
+    page is its id's (`records.split_point_id`), never its payload's, and nothing is asked of the
+    payload index: Qdrant 1.12.4 gave deleted points back on a restart with an empty payload but
+    with their entry in that index (2026-12-04), so a filter on `page_id` finds some of the
+    damaged points and not others, where an id range finds every one. No vectors.
+
+    Args:
+        client: A Qdrant client.
+        name: The collection.
+        first_page: The lowest page id read.
+        last_page: The highest page id read, or None for no upper bound (the sweep's tail).
+        fields: The payload keys to read, or True for the whole payload, or False for none. A
+            payload may come back empty whatever is asked (a point that lost it).
+
+    Returns:
+        `page_id -> [(point id, payload)]`, ascending by id; a page with no points is absent.
 
     Raises:
-        EmbedRefused: A payload lacks a field the full run always writes: the collection is not
-            what this catch-up was built for.
+        EmbedRefused: A point id is not a whole number, or the points do not come back in
+            ascending id order: the page of a point could not be known, or the stop would be
+            wrong. Neither is a collection this stage made.
     """
-    try:
-        return [
-            HeldPoint(
-                point_id=point_id,
-                chunk=int(payload["chunk"]),
-                text_hash=int(payload["text_hash"]),
-                embed_hash=(
-                    int(payload["embed_hash"]) if payload.get("embed_hash") is not None else None
-                ),
-                revision_id=int(payload["revision_id"]),
-                section=str(payload["section"]),
-                disambiguation=bool(payload["disambiguation"]),
-            )
-            for point_id, payload in points
-        ]
-    except (KeyError, TypeError, ValueError) as exc:
-        msg = (
-            f"a point of page {page_id} has a payload this catch-up cannot read; "
-            "run `embed --full`"
+    first_id = passage_point_id(first_page, 0)
+    last_id = None if last_page is None else passage_point_id(last_page, PASSAGE_STRIDE - 1)
+    found: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+    offset: models.ExtendedPointId | None = first_id
+    previous = first_id - 1
+    while True:
+        points, offset = _retried(
+            partial(
+                client.scroll,
+                collection_name=name,
+                limit=_SCROLL_POINTS,
+                offset=offset,
+                with_payload=fields,
+                with_vectors=False,
+            ),
+            "scroll",
         )
-        raise EmbedRefused(msg) from exc
+        for record in points:
+            try:
+                point_id = int(record.id)
+            except (TypeError, ValueError) as exc:
+                msg = "a point of the semantic collection has an id that is not a number"
+                raise EmbedRefused(msg) from exc
+            if point_id <= previous:
+                msg = "the semantic collection's points did not come back in id order"
+                raise EmbedRefused(msg)
+            previous = point_id
+            if last_id is not None and point_id > last_id:
+                return found
+            page_id, _ = split_point_id(point_id)
+            found.setdefault(page_id, []).append((point_id, dict(record.payload or {})))
+        if offset is None:
+            return found
+
+
+def _held_points(
+    page_id: int, points: Sequence[tuple[int, dict[str, Any]]], *, lenient: bool = False
+) -> list[HeldPoint]:
+    """The points a full scroll returned for a page, as `reconcile` takes them.
+
+    Args:
+        page_id: The page.
+        points: `(point id, payload)` of every point held for it.
+        lenient: A point whose payload cannot be read becomes a point of unknown text
+            (`HeldPoint.text_hash` None) instead of a refusal: the repair is for exactly the points
+            that came back with an empty payload, or with one that is not this page's, and
+            `reconcile` deletes such a point where its id is not a passage and overwrites it where
+            it is.
+
+    Raises:
+        EmbedRefused: Not `lenient`, and a payload lacks a field the full run always writes: the
+            collection is not what this catch-up was built for.
+    """
+    held: list[HeldPoint] = []
+    for point_id, payload in points:
+        try:
+            # Where the page is the id's and not the payload's (the repair), a payload that says
+            # another page is not this point's own, and is as unreadable as an empty one.
+            if lenient and int(payload["page_id"]) != page_id:
+                raise ValueError(page_id)
+            held.append(
+                HeldPoint(
+                    point_id=point_id,
+                    chunk=int(payload["chunk"]),
+                    text_hash=int(payload["text_hash"]),
+                    embed_hash=(
+                        int(payload["embed_hash"])
+                        if payload.get("embed_hash") is not None
+                        else None
+                    ),
+                    revision_id=int(payload["revision_id"]),
+                    section=str(payload["section"]),
+                    disambiguation=bool(payload["disambiguation"]),
+                )
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            if not lenient:
+                msg = (
+                    f"a point of page {page_id} has a payload this catch-up cannot read; "
+                    "run `embed --full`"
+                )
+                raise EmbedRefused(msg) from exc
+            held.append(
+                HeldPoint(
+                    point_id=point_id,
+                    chunk=split_point_id(point_id)[1],
+                    text_hash=None,
+                    embed_hash=None,
+                    revision_id=0,
+                    section="",
+                    disambiguation=False,
+                )
+            )
+    return held
 
 
 # -- windows --------------------------------------------------------------------------------------
@@ -1538,15 +1838,19 @@ def _written(state: _EmbedState) -> int:
 
 @dataclass
 class _Context:
-    """What the phases of one catch-up run share: the handles, the list and the live state."""
+    """What the windows of one run share, a catch-up's or a repair's: the handles and the state.
+
+    The pipeline that builds and writes windows (`_ReadAhead`, `_Commits`, `_commit`) needs only
+    this; what is particular to the kind of run is in its subclass: how a block of pages is
+    prepared and where the checkpoint goes.
+    """
 
     config: MirrorConfig
     client: QdrantClient
     name: str
     state_path: Path
-    list_path: Path
-    header: _ListHeader
     target_store: ArticleStore
+    #: The store the collection reflects. The same object as `target_store` in a repair.
     old_store: ArticleStore
     embedder: Embedder
     semaphore: asyncio.Semaphore
@@ -1559,6 +1863,30 @@ class _Context:
     #: Busy seconds per stage since the last progress line; see `_StageTimes`.
     times: _StageTimes = field(default_factory=_StageTimes)
 
+    def prepare(self, entries: Sequence[_Entry]) -> list[_Prepared]:
+        """Prepare a block of consecutive pages, in a builder thread (`_ReadAhead`)."""
+        raise NotImplementedError
+
+    def advance(self, window: _Window) -> None:
+        """Move the run's checkpoint and counters past a window that is fully written."""
+        raise NotImplementedError
+
+
+@dataclass(kw_only=True)
+class _CatchUpContext(_Context):
+    """The context of a catch-up: the change list its pages come from, and its header."""
+
+    list_path: Path
+    header: _ListHeader
+
+    def prepare(self, entries: Sequence[_Entry]) -> list[_Prepared]:
+        """The listed pages' operations (`_prepare_block`)."""
+        return _prepare_block(self, entries)
+
+    def advance(self, window: _Window) -> None:
+        """The catch-up's checkpoint (`_advance`)."""
+        _advance(self, window)
+
 
 @dataclass
 class _Window:
@@ -1569,6 +1897,10 @@ class _Window:
     pages: int = 0
     #: The sum of the pages' `PageOps.delta`.
     delta: int = 0
+    #: The sum of the pages' `PageOps.passages` (a repair's expected count), and how many of the
+    #: pages needed any write (`PageOps.needs_work`).
+    passages: int = 0
+    touched: int = 0
     #: The kept points of every page of the window, grouped by the keys they need written: pages
     #: whose updates are equal (a flag flip that leaves the revision alone, say) share an entry,
     #: though most pages' own `text_hash` and `revision_id` make their entry their own.
@@ -1600,6 +1932,8 @@ class _Window:
         self.last_page_id = entry.page_id
         self.pages += 1
         self.delta += ops.delta
+        self.passages += ops.passages
+        self.touched += ops.needs_work
         for group in ops.keep_updates:
             self.keep_groups.setdefault(_group_key(group.payload), []).extend(group.point_ids)
         self.move_specs.extend(ops.moves)
@@ -1640,11 +1974,17 @@ class _Prepared(NamedTuple):
 
 
 def _reconcile_entry(
-    ctx: _Context, entry: _Entry, held: Sequence[tuple[int, dict[str, Any]]]
+    ctx: _Context,
+    entry: _Entry,
+    held: Sequence[tuple[int, dict[str, Any]]],
+    *,
+    lenient: bool = False,
 ) -> PageOps:
     """The operations for one listed page: both articles from the stores, the held points given.
 
-    A removed page is not looked up in the target store, nor an added one in the old store.
+    A removed page is not looked up in the target store, nor an added one in the old store. In a
+    repair the two stores are one, and the page is read once and given as both, and the held
+    points are read `lenient`ly (`_held_points`).
 
     Raises:
         EmbedRefused: The target store's page is not the one the list was planned from (its
@@ -1658,8 +1998,15 @@ def _reconcile_entry(
             "changed after the plan. Run `embed --full`"
         )
         raise EmbedRefused(msg)
-    old = None if entry.kind == "added" else ctx.old_store.get(entry.page_id)
-    return reconcile(entry.page_id, target, old, _held_points(entry.page_id, held))
+    if entry.kind == "added":
+        old = None
+    elif ctx.old_store is ctx.target_store:
+        old = target
+    else:
+        old = ctx.old_store.get(entry.page_id)
+    return reconcile(
+        entry.page_id, target, old, _held_points(entry.page_id, held, lenient=lenient)
+    )
 
 
 def _prepare_block(ctx: _Context, entries: Sequence[_Entry]) -> list[_Prepared]:
@@ -1747,8 +2094,10 @@ class _ReadAhead:
     """Pages prepared by several threads ahead of the window being built, handed out in order.
 
     The list is cut into blocks of `scroll_pages` consecutive pages on the event loop thread, and
-    up to `builders` threads prepare blocks at once (`_prepare_block`: the scroll, the stores,
-    `reconcile`). `next_window` takes the prepared pages in list order, the front block first
+    up to `builders` threads prepare blocks at once (`_Context.prepare`: for a catch-up
+    `_prepare_block`, the scroll, the stores, `reconcile`; for a repair `_prepare_sweep_block`,
+    the same with a range scroll). `next_window` takes the prepared pages in list order, the front
+    block first
     whichever finished first, packs them into a window and reads the vectors of its moves. It
     is the only place that decides where a window ends, and it does so exactly as one thread
     building one window at a time did, which is what makes this safe to run in parallel:
@@ -1824,9 +2173,7 @@ class _ReadAhead:
             if len(block) < self._ctx.tuning.scroll_pages:
                 self._exhausted = True
             if block:
-                self._blocks.append(
-                    loop.run_in_executor(self._pool, _prepare_block, self._ctx, block)
-                )
+                self._blocks.append(loop.run_in_executor(self._pool, self._ctx.prepare, block))
 
     async def _refill(self) -> bool:
         """Wait for the front block and queue its pages for packing; False when none is left.
@@ -2125,10 +2472,10 @@ async def _commit(ctx: _Context, window: _Window, *, advance: bool) -> None:
         )
     ctx.times.write += ctx.tuning.clock() - writing
     if advance:
-        _advance(ctx, window)
+        ctx.advance(window)
 
 
-def _advance(ctx: _Context, window: _Window) -> None:
+def _advance(ctx: _CatchUpContext, window: _Window) -> None:
     """Move the checkpoint past a window that is fully written, and log progress.
 
     The checkpoint is the window's last page id, the expected point count grows by the window's
@@ -2160,7 +2507,7 @@ def _advance(ctx: _Context, window: _Window) -> None:
 # -- apply, verify, finish ------------------------------------------------------------------------
 
 
-async def _apply(ctx: _Context) -> None:
+async def _apply(ctx: _CatchUpContext) -> None:
     """Apply the listed pages past the checkpoint, then move the state on to the verify phase.
 
     Raises:
@@ -2332,7 +2679,7 @@ async def _repair(ctx: _Context, entries: Sequence[_Entry], what: str) -> None:
     await _run_windows(ctx, iter(entries), advance=False)
 
 
-def _refuse_residue(ctx: _Context, entries: Sequence[_Entry], what: str) -> EmbedRefused:
+def _refuse_residue(ctx: _CatchUpContext, entries: Sequence[_Entry], what: str) -> EmbedRefused:
     """The refusal for pages that still disagree after a repair; counts and page ids only."""
     shown = ", ".join(str(entry.page_id) for entry in entries[:5])
     more = ", ..." if len(entries) > 5 else ""
@@ -2344,7 +2691,7 @@ def _refuse_residue(ctx: _Context, entries: Sequence[_Entry], what: str) -> Embe
     return EmbedRefused(msg)
 
 
-async def _audit(ctx: _Context) -> None:
+async def _audit(ctx: _CatchUpContext) -> None:
     """Check the audit sample, reconcile what disagrees and check it again.
 
     Raises:
@@ -2360,7 +2707,7 @@ async def _audit(ctx: _Context) -> None:
         raise _refuse_residue(ctx, remaining, "audited")
 
 
-async def _verify(ctx: _Context) -> int:
+async def _verify(ctx: _CatchUpContext) -> int:
     """Check the collection against the target; repair what disagrees; return the exact count.
 
     Every listed page's points are read (payload only) and judged by `_residue`; a block with
@@ -2403,7 +2750,7 @@ async def _verify(ctx: _Context) -> int:
     return await asyncio.to_thread(_exact_count, ctx.client, ctx.name)
 
 
-async def _run_pending(ctx: _Context) -> int:
+async def _run_pending(ctx: _CatchUpContext) -> int:
     """Apply (unless it is done), verify, settle and recount, fixing a wrong count once each way.
 
     A lost upsert of a brand-new point id leaves every page's payloads right and the count short,
@@ -2491,7 +2838,7 @@ def _sweep_lists(directory: Path, born: str) -> None:
         stale.unlink(missing_ok=True)
 
 
-def _finish(ctx: _Context, count: int) -> None:
+def _finish(ctx: _CatchUpContext, count: int) -> None:
     """Record the catch-up as complete: the new snapshot, the exact count, no catch-up pending.
 
     Writes the state with every catch-up field back to its default, then deletes the change lists
@@ -2589,9 +2936,9 @@ async def run_catch_up(
         ValueError: `embedder` is None and `dry_run` is False, or `builders` or `scroll_pages`
             is below 1.
         EmbedRefused: The collection cannot be brought forward and a person must decide (the
-            conditions of `choose_mode`, the valve, the base count, the embed trip, a missing
-            change list, a verify that fails twice). The state is intact and applied_snapshot is
-            unchanged.
+            conditions of `choose_mode`, a Qdrant older than `_QDRANT_FIXED_VERSION` on a run that
+            writes, the valve, the base count, the embed trip, a missing change list, a verify
+            that fails twice). The state is intact and applied_snapshot is unchanged.
         EmbedError: The embedding server failed for good, or a vector did not match its text.
             The state is intact: run again to resume.
         BuildError: The disk is below the floor and the room the rewritten segments need.
@@ -2625,6 +2972,7 @@ async def run_catch_up(
             seconds=clock() - began,
             dry_run=dry_run,
         )
+    _require_fixed_qdrant(client, "catch-up", dry_run=dry_run)
     tuning = _Tuning(
         window_pages,
         window_vectors,
@@ -2703,7 +3051,7 @@ async def _catch_up(
             tuning.clock() - began,
             dry_run=True,
         )
-    ctx = _Context(
+    ctx = _CatchUpContext(
         config=config,
         client=client,
         name=resolved.name,
@@ -2722,3 +3070,680 @@ async def _catch_up(
     return _report(
         ctx.state, tag, applied, header.counts, count, tuning.clock() - began, dry_run=False
     )
+
+
+# -- the repair -----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RepairReport:
+    """What a repair did, or on a dry run would do: counts only, nothing about any page."""
+
+    #: Pages swept: the store's, and those with points the store has no article for.
+    pages: int
+    #: Pages whose points needed at least one write.
+    fixed: int
+    #: Vectors embedded, vectors moved to another point id, points kept under their id with a
+    #: new payload, and points deleted (extra ids of a page, and the points of pages the store
+    #: has no article for). Cumulative over every run of this repair, as the state holds.
+    embedded: int
+    moved: int
+    kept: int
+    deleted: int
+    #: The exact number of points in the collection: at the end of the run, or before it on a
+    #: dry run.
+    passages: int
+    #: The number of points the store says the collection holds: the passages of every page.
+    expected: int
+    #: Seconds this run took, by the injected clock.
+    seconds: float
+    #: Nothing was written.
+    dry_run: bool
+
+
+class _NoEmbedder:
+    """The embedder of a dry run: it is never asked, and refuses loudly if it is."""
+
+    async def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        """Refuse: a dry run embeds nothing."""
+        msg = f"a dry run was asked to embed {len(texts)} texts"
+        raise EmbedError(msg)
+
+
+class _SweepProgress:
+    """Writes a progress line at most every `interval` seconds: counts, rates and stage times.
+
+    Never text. The stage times (`_StageTimes`) are busy seconds since the previous line, and are
+    reset when a line is written.
+    """
+
+    def __init__(
+        self,
+        clock: Callable[[], float],
+        interval: float,
+        total: int,
+        state: _EmbedState,
+        times: _StageTimes,
+    ) -> None:
+        """Start measuring from now, and zero the stage times.
+
+        Args:
+            clock: Monotonic seconds.
+            interval: Seconds between lines.
+            total: The store's pages.
+            state: The state when the pass began (a resume counts from its pages done).
+            times: The run's stage times, shared with the pipeline that fills them.
+        """
+        self._clock = clock
+        self._interval = interval
+        self._total = total
+        self._done0 = state.repair_pages
+        self._times = times
+        times.reset()
+        self._began = self._last_time = clock()
+
+    def report(self, name: str, state: _EmbedState) -> None:
+        """Log a line if the interval has passed: pages done, counts, rate, times, time left."""
+        now = self._clock()
+        if now - self._last_time < self._interval:
+            return
+        done = state.repair_pages
+        pages_per_second = (done - self._done0) / max(now - self._began, 1e-9)
+        left = (
+            _duration((self._total - done) / pages_per_second)
+            if pages_per_second > 0
+            else "unknown"
+        )
+        logger.info(
+            "repair %s: %d of %d pages (%.1f%%), %d needed work; %d embedded, %d moved, %d kept, "
+            "%d deleted; %.0f pages/s; about %s left; busy: build %.0f s, embed wait %.0f s, "
+            "write %.0f s",
+            name,
+            done,
+            self._total,
+            100 * done / max(self._total, 1),
+            state.repair_fixed,
+            state.repair_embedded,
+            state.repair_moved,
+            state.repair_kept,
+            state.repair_deleted,
+            pages_per_second,
+            left,
+            self._times.build,
+            self._times.embed_wait,
+            self._times.write,
+        )
+        self._times.reset()
+        self._last_time = now
+
+
+@dataclass
+class _SweepContext(_Context):
+    """The context of a repair: the store is both stores, and there is no change list."""
+
+    sweep_progress: _SweepProgress | None = None
+
+    def prepare(self, entries: Sequence[_Entry]) -> list[_Prepared]:
+        """The block's operations, orphan points included (`_prepare_sweep_block`)."""
+        return _prepare_sweep_block(self, entries)
+
+    def advance(self, window: _Window) -> None:
+        """The repair's checkpoint (`_advance_sweep`)."""
+        _advance_sweep(self, window)
+
+
+def _sweep_entries(store: ArticleStore, after: int) -> Generator[_Entry]:
+    """The store's pages after page id `after`, in page-id order, as the sweep's entries.
+
+    The signature scan the catch-up's plan reads two of (`ArticleStore.iter_signatures`:
+    sequential reads on a few threads, a few minutes for the whole store). Every entry is a
+    `recheck` of the page as the store has it, and names the store page before it
+    (`_Entry.after`), so that the block it opens reads the ids in between too. The caller closes
+    the generator, which closes the scan.
+
+    Args:
+        store: The store of the snapshot the collection reflects.
+        after: The checkpoint: the pages at or below it are done. -1 for the whole store.
+    """
+    previous = after
+    with contextlib.closing(store.iter_signatures(after)) as signatures:
+        for signature in signatures:
+            yield _Entry(
+                signature.page_id,
+                "recheck",
+                signature.text_hash,
+                signature.revision_id,
+                signature.is_disambiguation,
+                previous,
+            )
+            previous = signature.page_id
+
+
+def _prepare_sweep_block(ctx: _Context, entries: Sequence[_Entry]) -> list[_Prepared]:
+    """Prepare a block of the sweep: the points from just after the previous page, reconciled.
+
+    Runs in a builder thread, as `_prepare_block` does, and is as safe there (its docstring). One
+    scroll by point id (`_scroll_ids`) reads every held point from the page after the one before
+    the block to the block's last page, whatever its payload says, so a point whose page is in no
+    store page of the block's range is found: it is of a page the store has no article for, and
+    is deleted with the page's every point (an "orphan", `PageOps` with deletes only). The pages
+    come back in page-id order, orphans among them, which is what the window's checkpoint needs.
+    A point with an empty or foreign payload is read as a point of unknown text
+    (`_held_points`, `lenient`): deleted where its id is no passage of the page, overwritten where
+    it is.
+
+    Args:
+        ctx: The run's handles; both its stores are the store of the applied snapshot.
+        entries: Consecutive store pages, ascending, at most `scroll_pages` of them.
+
+    Returns:
+        One `_Prepared` per store page and per orphan page, in ascending page order.
+
+    Raises:
+        EmbedRefused: A page is not as the store's signature scan recorded it, or a point's id
+            cannot be read.
+        ResponseHandlingException: Qdrant failed in transport on every try.
+    """
+    held = _scroll_ids(ctx.client, ctx.name, entries[0].after + 1, entries[-1].page_id, True)
+    by_page = {entry.page_id: entry for entry in entries}
+    prepared: list[_Prepared] = []
+    for page_id in sorted(by_page.keys() | held.keys()):
+        entry = by_page.get(page_id)
+        if entry is not None:
+            prepared.append(
+                _Prepared(entry, _reconcile_entry(ctx, entry, held.get(page_id, ()), lenient=True))
+            )
+            continue
+        orphan = _Entry(page_id, "removed", None, None, None)
+        doomed = tuple(sorted(point_id for point_id, _ in held[page_id]))
+        prepared.append(_Prepared(orphan, PageOps((), (), (), doomed, 0)))
+    return prepared
+
+
+def _after_window(state: _EmbedState, window: _Window) -> _EmbedState:
+    """The state with a window's checkpoint, expected count and counters added to it.
+
+    The expected count grows by the window's `passages` (from text, so the same on every
+    repeat), and the counters by what the window wrote.
+    """
+    return replace(
+        state,
+        repair_last_page_id=window.last_page_id,
+        repair_expected=state.repair_expected + window.passages,
+        repair_pages=state.repair_pages + window.pages,
+        repair_fixed=state.repair_fixed + window.touched,
+        repair_embedded=state.repair_embedded + len(window.embed_ids),
+        repair_moved=state.repair_moved + len(window.moves),
+        repair_kept=state.repair_kept + window.kept,
+        repair_deleted=state.repair_deleted + len(window.deletes),
+    )
+
+
+def _advance_sweep(ctx: _SweepContext, window: _Window) -> None:
+    """Move the sweep's checkpoint past a window that is fully written, and log progress.
+
+    As `_advance` does for the apply: the state is written after the writes returned, never
+    before, and the trip is checked against the counters just persisted.
+
+    Raises:
+        EmbedRefused: The trip (`_check_repair_trip`).
+    """
+    ctx.state = _after_window(ctx.state, window)
+    _write_state(ctx.state_path, ctx.state)
+    if ctx.sweep_progress is not None:
+        ctx.sweep_progress.report(ctx.name, ctx.state)
+    _check_repair_trip(ctx.name, ctx.state)
+
+
+def _check_repair_trip(name: str, state: _EmbedState, *, deleting: int = 0) -> None:
+    """Refuse a repair that embeds or deletes far more than damage explains.
+
+    Reads the persisted counters, so it holds across restarts, as `_check_trip` does.
+
+    Args:
+        name: The collection, for the message.
+        state: The state, whose `repair_embedded` and `repair_deleted` are checked.
+        deleting: Points about to be deleted that the state does not count yet: the tail
+            (`_sweep`), which is checked before any of it is deleted, so a store that lacks
+            every page above its first (a truncated one) cannot take the collection's pages
+            with it before the trip speaks.
+
+    Raises:
+        EmbedRefused: `repair_embedded` or `repair_deleted` plus `deleting` passed
+            `_REPAIR_TRIP_POINTS`. Counts only. What was written stays: the pages done are right,
+            and the rest are where they were.
+    """
+    if max(state.repair_embedded, state.repair_deleted + deleting) > _REPAIR_TRIP_POINTS:
+        done = f"embedded {state.repair_embedded} and deleted {state.repair_deleted} points"
+        if deleting:
+            done += f", and is about to delete {deleting} more above the store's last page"
+        msg = (
+            f"the repair of {name} has {done}, more than the {_REPAIR_TRIP_POINTS} that damage "
+            f"explains; the article store of snapshot {state.applied_snapshot} is probably not "
+            "the one the vectors reflect, or is incomplete. Run `embed --full`"
+        )
+        raise EmbedRefused(msg)
+
+
+def _scan_tail(client: QdrantClient, name: str, after: int) -> tuple[int, list[int]]:
+    """The points of pages above the store's last page, found and not touched.
+
+    The sweep's blocks end at the store's last page; whatever lies above it is the tail. A
+    scroll by id of everything above `after` (`_scroll_ids`; empty on a healthy collection, and
+    short: it reads from the first id above the last page to the end).
+
+    Args:
+        client: A Qdrant client.
+        name: The collection.
+        after: The sweep's checkpoint once every store page is done: the store's last page id.
+
+    Returns:
+        `(pages, point_ids)`: the number of distinct page ids, and the ids in ascending order.
+    """
+    found = _scroll_ids(client, name, after + 1, None, False)
+    return len(found), sorted(point_id for points in found.values() for point_id, _ in points)
+
+
+def _delete_tail(client: QdrantClient, name: str, point_ids: Sequence[int]) -> None:
+    """Delete the tail's points, `_DELETE_POINTS` to a request, each acknowledged.
+
+    Idempotent, so a repeat after a crash finds nothing left to delete.
+    """
+    for first in range(0, len(point_ids), _DELETE_POINTS):
+        doomed: list[models.ExtendedPointId] = list(point_ids[first : first + _DELETE_POINTS])
+        _retried(
+            partial(
+                client.delete,
+                collection_name=name,
+                points_selector=models.PointIdsList(points=doomed),
+                wait=True,
+            ),
+            "delete",
+        )
+
+
+async def _sweep(ctx: _SweepContext) -> None:
+    """Sweep the store's pages past the checkpoint, then the points above its last page.
+
+    Raises:
+        EmbedRefused: The trip, or the store is not the one the signatures were read from.
+        EmbedError: The embedding server failed for good; run again to resume.
+    """
+    after = ctx.state.repair_last_page_id
+    total = ctx.target_store.count()
+    ctx.sweep_progress = _SweepProgress(
+        ctx.tuning.clock, ctx.tuning.progress_seconds, total, ctx.state, ctx.times
+    )
+    logger.info(
+        "repair %s: sweeping the %d pages of snapshot %s after page id %d",
+        ctx.name,
+        total,
+        ctx.state.applied_snapshot,
+        after,
+    )
+    with contextlib.closing(_sweep_entries(ctx.target_store, after)) as entries:
+        await _run_windows(ctx, entries, advance=True)
+    pages, point_ids = await asyncio.to_thread(
+        _scan_tail, ctx.client, ctx.name, ctx.state.repair_last_page_id
+    )
+    if point_ids:
+        # Scan, check the trip, and only then delete: counted after the delete, a store that
+        # lacked most of its pages would already have lost the collection's by the time it spoke.
+        # A refusal changes nothing, and a rerun finds the same tail and refuses again.
+        _check_repair_trip(ctx.name, ctx.state, deleting=len(point_ids))
+        await asyncio.to_thread(_delete_tail, ctx.client, ctx.name, point_ids)
+        ctx.state = replace(
+            ctx.state,
+            repair_pages=ctx.state.repair_pages + pages,
+            repair_fixed=ctx.state.repair_fixed + pages,
+            repair_deleted=ctx.state.repair_deleted + len(point_ids),
+        )
+        _write_state(ctx.state_path, ctx.state)
+
+
+def _restart_sweep(ctx: _SweepContext) -> None:
+    """Send the sweep back to the first page, with nothing counted done: the state, written.
+
+    Only `repair_pages` goes back to zero: it is the progress of the pass in hand (pages done of
+    the store's total, so the second pass's percentage and rate are its own). `repair_fixed` stays
+    with `repair_embedded`, `repair_moved`, `repair_kept` and `repair_deleted`, which the state
+    documents as cumulative over every pass and which the trip budgets (`_check_repair_trip`): a
+    page the second pass writes again, because its first write did not take, is counted twice,
+    which says the work done and not the pages distinct.
+    """
+    ctx.state = replace(ctx.state, repair_last_page_id=-1, repair_expected=0, repair_pages=0)
+    _write_state(ctx.state_path, ctx.state)
+
+
+async def _run_repair_pending(ctx: _SweepContext) -> int:
+    """Sweep, count, settle and count again, sweeping once more for each way the count is wrong.
+
+    The catch-up's endgame (`_run_pending`) for a repair. The expected count is the passages of
+    every page of the store, so a count that differs after a sweep is a write that did not take
+    (a lost upsert of a brand-new id, which a sweep reads nothing to find) and the remedy is the
+    sweep again, from the first page, which is idempotent and writes only what is still wrong.
+    Once is enough to cure a lost write and not enough to loop on a defect, so a second wrong
+    count refuses. As for the catch-up, a count that is right is not yet safe to record: it was
+    read from what Qdrant acknowledged, which a power cut can still take back
+    (`_SETTLE_SECONDS`), so the run waits that long and counts again, and a count that moved
+    sweeps again, once.
+
+    Returns:
+        The exact point count, equal to the expected one, after the settling wait.
+
+    Raises:
+        EmbedRefused: The count is still wrong after the second sweep or after the second
+            settling wait, or the trip fired.
+    """
+    reswept = resettled = False
+    while True:
+        await _sweep(ctx)
+        count = await asyncio.to_thread(_exact_count, ctx.client, ctx.name)
+        expected = ctx.state.repair_expected
+        if count == expected:
+            logger.info(
+                "repair %s: swept; waiting %.0f s for what was written to reach the disk",
+                ctx.name,
+                _SETTLE_SECONDS,
+            )
+            await ctx.tuning.sleep(_SETTLE_SECONDS)
+            count = await asyncio.to_thread(_exact_count, ctx.client, ctx.name)
+            if count == expected:
+                return count
+            if resettled:
+                msg = (
+                    f"{ctx.name} held {expected} points when the repair had swept it and {count} "
+                    "after waiting for them to reach the disk, twice. Run `embed --repair "
+                    "--dry-run` to see what is wrong, or `embed --full`"
+                )
+                raise EmbedRefused(msg)
+            resettled = True
+            logger.warning(
+                "repair %s: %d points after the wait where %d were counted before it; "
+                "sweeping again",
+                ctx.name,
+                count,
+                expected,
+            )
+        else:
+            if reswept:
+                msg = (
+                    f"{ctx.name} holds {count} points after the repair swept every page twice, "
+                    f"where the store of snapshot {ctx.state.applied_snapshot} gives "
+                    f"{expected}. Run `embed --repair --dry-run` to see what is wrong, or "
+                    "`embed --full`"
+                )
+                raise EmbedRefused(msg)
+            reswept = True
+            logger.warning(
+                "repair %s: %d points where %d are expected after a sweep; sweeping again",
+                ctx.name,
+                count,
+                expected,
+            )
+        _restart_sweep(ctx)
+
+
+def _finish_repair(ctx: _SweepContext, count: int) -> None:
+    """Record the repair as done: the exact count, and no repair pending.
+
+    Writes the state with every repair field back to its default, so that the catch-up's base
+    check (`_checked_base`) passes again. `ctx.state` is left as it was, so the caller can still
+    report the counters.
+
+    Args:
+        ctx: The run.
+        count: The exact point count, equal to the expected one.
+    """
+    state = ctx.state
+    done = replace(
+        state,
+        passages=count,
+        articles=ctx.target_store.count(),
+        repair_phase="",
+        repair_last_page_id=-1,
+        repair_expected=0,
+        repair_pages=0,
+        repair_fixed=0,
+        repair_embedded=0,
+        repair_moved=0,
+        repair_kept=0,
+        repair_deleted=0,
+    )
+    _write_state(ctx.state_path, done)
+    logger.info(
+        "repair %s complete: %d points as the store of snapshot %s says (%d pages needed work: "
+        "%d embedded, %d moved, %d kept, %d deleted)",
+        ctx.name,
+        count,
+        state.applied_snapshot,
+        state.repair_fixed,
+        state.repair_embedded,
+        state.repair_moved,
+        state.repair_kept,
+        state.repair_deleted,
+    )
+
+
+def _repair_report(
+    state: _EmbedState, passages: int, seconds: float, *, dry_run: bool
+) -> RepairReport:
+    """A report of a repair, or of a dry run's survey, with the counters the state holds."""
+    return RepairReport(
+        pages=state.repair_pages,
+        fixed=state.repair_fixed,
+        embedded=state.repair_embedded,
+        moved=state.repair_moved,
+        kept=state.repair_kept,
+        deleted=state.repair_deleted,
+        passages=passages,
+        expected=state.repair_expected,
+        seconds=seconds,
+        dry_run=dry_run,
+    )
+
+
+async def _survey(ctx: _SweepContext, began: float) -> RepairReport:
+    """The dry run: sweep every page as a repair would, read-only, and say what it would write.
+
+    The same windows a repair builds, with no commit: the pages are prepared by the same builder
+    threads, `reconcile`d, and packed, and the counters of what each window holds are added up
+    in a state that is never written. A move's source vector is read (a read), nothing is
+    embedded and nothing is written, not even the state. Always from the first page: a dry run
+    reports the whole collection, whatever a pending repair has done.
+
+    Returns:
+        The report: pages swept, pages that disagree, what would be written, the exact count now
+        and the count the store gives.
+    """
+    held = await asyncio.to_thread(_exact_count, ctx.client, ctx.name)
+    total = ctx.target_store.count()
+    tally = replace(
+        ctx.state,
+        repair_last_page_id=-1,
+        repair_expected=0,
+        repair_pages=0,
+        repair_fixed=0,
+        repair_embedded=0,
+        repair_moved=0,
+        repair_kept=0,
+        repair_deleted=0,
+    )
+    progress = _SweepProgress(
+        ctx.tuning.clock, ctx.tuning.progress_seconds, total, tally, ctx.times
+    )
+    logger.info(
+        "repair %s: a dry run over the %d pages of snapshot %s",
+        ctx.name,
+        total,
+        tally.applied_snapshot,
+    )
+    with contextlib.closing(_sweep_entries(ctx.target_store, -1)) as entries:
+        read_ahead = _ReadAhead(ctx, entries)
+        try:
+            while True:
+                waiting = ctx.tuning.clock()
+                window = await read_ahead.next_window()
+                ctx.times.build += ctx.tuning.clock() - waiting
+                if window is None:
+                    break
+                tally = _after_window(tally, window)
+                progress.report(ctx.name, tally)
+        finally:
+            read_ahead.stop()
+            await read_ahead.join()
+    pages, point_ids = await asyncio.to_thread(
+        _scan_tail, ctx.client, ctx.name, tally.repair_last_page_id
+    )
+    tally = replace(
+        tally,
+        repair_pages=tally.repair_pages + pages,
+        repair_fixed=tally.repair_fixed + pages,
+        repair_deleted=tally.repair_deleted + len(point_ids),
+    )
+    return _repair_report(tally, held, ctx.tuning.clock() - began, dry_run=True)
+
+
+def _check_store(name: str, store: ArticleStore, state: _EmbedState) -> None:
+    """Refuse a store that is not the collection's, as far as its size says.
+
+    The sweep deletes every point of a page the store lacks, so a truncated store, or another
+    month's, would take pages with it. The state recorded the store's article count when its run
+    completed (`_finish`), which a store of that snapshot has still.
+
+    Raises:
+        EmbedRefused: The store is empty, or its article count is further than
+            `_REPAIR_STORE_TOLERANCE` from the state's.
+    """
+    articles = store.count()
+    if articles == 0:
+        msg = f"the article store of snapshot {state.applied_snapshot} is empty; nothing to sweep"
+        raise EmbedRefused(msg)
+    allowed = _REPAIR_STORE_TOLERANCE * state.articles
+    if state.articles and abs(articles - state.articles) > allowed:
+        msg = (
+            f"the article store of snapshot {state.applied_snapshot} has {articles} articles, but "
+            f"{name} was completed over {state.articles}; it is not the store its vectors "
+            "reflect, and a repair from it would delete the pages it lacks. Run `embed --full`"
+        )
+        raise EmbedRefused(msg)
+
+
+async def run_repair(
+    config: MirrorConfig,
+    client: QdrantClient,
+    embedder: Embedder | None,
+    *,
+    dry_run: bool = False,
+    clock: Callable[[], float] = time.monotonic,
+    window_pages: int = _WINDOW_PAGES,
+    window_vectors: int = _WINDOW_VECTORS,
+    windows_queued: int = _WINDOWS_QUEUED,
+    builders: int = _BUILDERS,
+    scroll_pages: int = _SWEEP_PAGES,
+    progress_seconds: float = _PROGRESS_SECONDS,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> RepairReport:
+    """Bring the semantic collection back to exactly what the store of its snapshot says it holds.
+
+    Sweeps every page of the store of the collection's `applied_snapshot` and every point of the
+    collection (module docstring, "the repair"): extra ids and the points of pages the store
+    lacks are deleted, a stale copy is overwritten, a point whose vector is provably right is
+    kept, and nothing else is written. Ends on the exact count the store gives and records it, so
+    that a catch-up's base check passes again. Checkpointed and resumable: a pending repair
+    resumes from its checkpoint. The caller holds the build lock.
+
+    With `dry_run` the same sweep reads and writes nothing, and the report says how many pages
+    disagree and how many points are extra: run it first.
+
+    Args:
+        config: Service settings (`data_dir`, `embedding_*`).
+        client: A Qdrant client for the loopback server.
+        embedder: Provides one vector per text; closed by the caller. May be None only on a dry
+            run.
+        dry_run: Sweep, log the counts and return, writing nothing (not even the state).
+        clock: Monotonic seconds, for progress lines and the report.
+        window_pages: Most pages in one window (the commit unit, `_WINDOW_PAGES`).
+        window_vectors: Vectors (texts to embed plus moves) at which a window closes.
+        windows_queued: Windows that may be in progress at once.
+        builders: Threads that prepare blocks at once (`_BUILDERS`).
+        scroll_pages: Store pages in a block (`_SWEEP_PAGES`).
+        progress_seconds: Seconds between progress lines.
+        sleep: Awaited for `_SETTLE_SECONDS` once, between a count that is right and recording
+            the repair as done. Tests pass a recorder; nothing else waits.
+
+    Returns:
+        What was (or on a dry run would be) done: counts only.
+
+    Raises:
+        ValueError: `embedder` is None and `dry_run` is False, or `builders` or `scroll_pages` is
+            below 1.
+        EmbedRefused: The collection cannot be repaired and a person must decide (no complete
+            semantic collection, other settings than the configuration's, a catch-up pending, a
+            Qdrant older than `_QDRANT_FIXED_VERSION` on a run that writes, no store of the applied
+            snapshot or one that is not the collection's, the trip, a count that is wrong after
+            the second sweep). The state is intact and a repair in progress resumes at the next
+            run.
+        EmbedError: The embedding server failed for good, or a vector did not match its text.
+            The state is intact: run again to resume.
+        Exception: Whatever Qdrant or the store raise. The state is intact: run again to resume.
+    """
+    if embedder is None and not dry_run:
+        msg = "a repair that writes needs an embedder; only a dry run may go without one"
+        raise ValueError(msg)
+    if builders < 1 or scroll_pages < 1:
+        msg = f"builders and scroll_pages must be positive, not {builders} and {scroll_pages}"
+        raise ValueError(msg)
+    began = clock()
+    resolved = _resolve_collection(config, client)
+    state = resolved.state
+    if state.catchup_target:
+        msg = (
+            f"a catch-up of {resolved.name} to snapshot {state.catchup_target} is pending, and the "
+            "collection holds both months until it finishes; run `embed` to finish it first (a "
+            "repair sweeps the one snapshot the state reflects), or `embed --full`"
+        )
+        raise EmbedRefused(msg)
+    _require_fixed_qdrant(client, "repair", dry_run=dry_run)
+    store = _open_old_store(config, state.applied_snapshot)
+    try:
+        _check_store(resolved.name, store, state)
+        ctx = _SweepContext(
+            config=config,
+            client=client,
+            name=resolved.name,
+            state_path=resolved.state_path,
+            target_store=store,
+            old_store=store,
+            embedder=embedder or _NoEmbedder(),
+            semaphore=asyncio.Semaphore(config.embedding_concurrency),
+            tuning=_Tuning(
+                window_pages,
+                window_vectors,
+                windows_queued,
+                builders,
+                scroll_pages,
+                clock,
+                progress_seconds,
+                sleep,
+            ),
+            state=state,
+        )
+        if dry_run:
+            return await _survey(ctx, began)
+        if state.repair_phase == _SWEEP:
+            # A repair that tripped refuses again at once, before it builds a window.
+            _check_repair_trip(ctx.name, state)
+            logger.info(
+                "repair %s: resuming the sweep after page id %d",
+                ctx.name,
+                state.repair_last_page_id,
+            )
+        else:
+            ctx.state = replace(state, repair_phase=_SWEEP)
+            _write_state(ctx.state_path, ctx.state)
+        count = await _run_repair_pending(ctx)
+        _finish_repair(ctx, count)
+        return _repair_report(ctx.state, count, clock() - began, dry_run=False)
+    finally:
+        store.close()
