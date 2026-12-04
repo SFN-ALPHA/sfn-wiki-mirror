@@ -1,26 +1,53 @@
 # The semantic index (W2): bring the wikipedia_semantic collection up to the served snapshot.
 #
-# Started by hand with `wiki-mirror embed-now`, once a build has finished and the embedding
-# server is set up (docs/OPERATIONS.md, "The semantic index"). Never started by the installer and
-# no timer: the first run is about three days of the embedding server's time, a monthly catch-up
-# some hours, and the operator decides when it may have them.
+# Started automatically when a build succeeds (wiki-mirror-build.service has
+# OnSuccess=wiki-mirror-embed.service; a failed build starts nothing), and by hand with
+# `wiki-mirror embed-now` (docs/OPERATIONS.md, "The semantic index"). Never started by the
+# installer and no timer: the first run is about three days of the embedding server's time, so
+# only a person starts that; a monthly catch-up is some hours, and runs by itself.
 # `python -m wiki_mirror embed` decides by itself what is needed (catchup.choose_mode, D14): a
 # catch-up of the existing collection in place (every month after the first, embedding only what
 # changed), a full embedding (the first run, the resume of an unfinished one, or `--full`), or
 # nothing. It is checkpointed (after every window), so a stop, a reboot or a failure resumes from
 # the last checkpoint on the next start. The lexical index keeps serving throughout; semantic and
 # hybrid search answer 503 with a plain reason while a catch-up is pending, because the collection
-# then holds both months.
+# then holds both months. After a catch-up the program waits until Qdrant has indexed the
+# rewritten segments (the collection is `green` again, about two hours; at most six), and only
+# then exits, so the memory borrowed below is kept for as long as it is needed.
 #
-# **The one optional argument, `$EMBED_ARGS`.** `wiki-mirror embed-now --full` writes
-# `EMBED_ARGS=--full` to /run/wiki-mirror/embed.args (root-owned) before it starts the unit, and a
-# plain `embed-now` removes the file; systemd reads it as root, before it drops to the user, so
-# the unit's sandbox does not matter. `$EMBED_ARGS` in ExecStart is unquoted on purpose: empty
-# (no file, or no line in it) means no argument, and systemd splits the value into words. So a
-# retry after a failure (Restart=on-failure) keeps `--full`; a run that succeeds removes the file
-# (ExecStopPost), so a later bare start is a plain run; after a reboot /run is empty and the
-# program resumes an unfinished full collection by itself. `--dry-run` is never given here:
-# `wiki-mirror embed-now --dry-run` runs it in the foreground.
+# **The one argument, `$EMBED_ARGS`, and what an automatic start may run.** The default, set
+# below, is `--catch-up-only`: do a catch-up if one is due, and otherwise start nothing and exit 0
+# (no semantic index yet, an unfinished first run, nothing to do, no embedding_url). So the start
+# after a build can never begin a days-long full run, and on a box without a semantic index it is
+# a no-op. `wiki-mirror embed-now` always writes /run/wiki-mirror/embed.args (root-owned) before
+# it starts the unit: `EMBED_ARGS=` for a plain run (a catch-up, a full first run or the resume of
+# an unfinished one) and `EMBED_ARGS=--full` for `--full`. systemd reads the file as root, before
+# it drops to the user, so the unit's sandbox does not matter, and a variable from an
+# EnvironmentFile= wins over the same one from Environment= (systemd.exec), so the file overrides
+# the default whichever line comes first. `$EMBED_ARGS` in ExecStart is unquoted on purpose:
+# empty means no argument, and systemd splits the value into words. A retry after a failure
+# (Restart=on-failure) keeps the file's argument; a run that succeeds removes the file
+# (ExecStopPost), so the next start is a catch-up only again. A reboot empties /run and nothing
+# restarts this unit afterwards (it is not enabled), so an unfinished manual run is resumed by the
+# next `embed-now`; the build unit clears a stale file when a build starts (its header). `--dry-run`
+# is never given here: `wiki-mirror embed-now --dry-run` runs it in the foreground.
+#
+# **Qdrant's memory cap is borrowed for the run.** After a catch-up Qdrant's anonymous memory
+# stays near 16 GB until its optimizer has indexed the rewritten segments (1 h 53 min on
+# 2026-11-29), and under the 24G cap every search, keyword search included, timed out. So
+# ExecStartPre raises wiki-mirror-qdrant.service's MemoryMax to QDRANT_MEMORY_MAX_DURING_EMBED
+# and ExecStopPost puts it back to QDRANT_MEMORY_MAX, on every stop (success, failure or refusal).
+# The two values are set once, by Environment= below, and systemd expands `${...}` in Exec lines
+# from them. It is safe because the extra 4G is borrowed from the build unit's 5G cap: a build and
+# an embedding run share the build lock and never run together, so the box's budget (the Qdrant
+# unit's header) still adds up; this unit's own 2G is headroom, its real use being a few windows
+# of vectors. The change is a runtime property (`set-property --runtime`), never written to disk,
+# so a reboot, which also ends any run, restores the unit file's value. QDRANT_MEMORY_MAX must
+# equal MemoryMax= in wiki-mirror-qdrant.service, and the difference may not exceed the build
+# unit's MemoryMax= (tests/deploy/test_deploy.py checks both). Both commands start with `+`: as
+# root and outside the sandbox, because changing a unit's properties is for root, not for this
+# unit's user. A failing command fails the start (or the stop) loudly rather than running a
+# catch-up under a cap that will time every search out.
 #
 # Runs as `wikimirror-sync`, the identity that may reach the embedding server (nftables: the
 # server named in site.env). It reads the lexical collection's article store and writes only
@@ -38,9 +65,10 @@
 # first run plus five retries within a day (StartLimitBurst / StartLimitIntervalSec). After that
 # the unit stays failed rather than hammering a server that is down all night;
 # `wiki-mirror embed-now` clears a spent limit and starts again. Exit 2 is never retried: a
-# configuration error (no embedding_url) or a refusal the program wants a person to decide (the
-# catch-up's safety valve, a store gone, a verify that failed twice; the log and
-# `wiki-mirror embed-now --dry-run` say which).
+# configuration error (no embedding_url, for a start by hand) or a refusal the program wants a
+# person to decide (the catch-up's safety valve, a store gone, a verify that failed twice; the log
+# and `wiki-mirror embed-now --dry-run` say which). An automatic start that is refused fails
+# loudly like that, and does not retry.
 #
 # It holds the build lock for as long as it runs, so the monthly build waits (and exits 1) until
 # it is done: one build-like job at a time.
@@ -75,16 +103,28 @@ User=wikimirror-sync
 Group=wikimirror
 WorkingDirectory=/var/lib/wiki-mirror
 EnvironmentFile=-/etc/wiki-mirror/embedding.env
-# `embed-now --full`'s one argument; absent means none (see the header).
+# What a start with no argument file runs: a catch-up or nothing (see the header). The same
+# two values, and only here, drive the cap borrowed from the build below.
+Environment=EMBED_ARGS=--catch-up-only
+Environment=QDRANT_MEMORY_MAX=24G QDRANT_MEMORY_MAX_DURING_EMBED=28G
+# `embed-now`'s argument, always written by it (`EMBED_ARGS=` or `EMBED_ARGS=--full`); it
+# overrides the default above. Absent means the default.
 EnvironmentFile=-/run/wiki-mirror/embed.args
+# `+`: as root and outside the sandbox. systemd expands `${VAR}` of the unit's own environment
+# in Exec lines (the header).
+ExecStartPre=+/usr/bin/systemctl set-property --runtime wiki-mirror-qdrant.service MemoryMax=${QDRANT_MEMORY_MAX_DURING_EMBED}
 ExecStart=/opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror embed $EMBED_ARGS
-# Forget `--full` once a run has succeeded, so a later bare `systemctl start` is a plain run (and
-# not another three days). `+`: as root and outside the sandbox (/run is read-only to the unit,
-# and the file is root's). `$$` is systemd's escape for a literal `$`: systemd expands `$VAR` in
-# Exec lines itself, from the unit's own environment, where SERVICE_RESULT is not, so the shell
-# must be handed the name. A failure keeps the file (the retry runs with --full again), and so
-# does a refusal (exit 2): the next plain `embed-now` removes it.
+# Forget the argument file once a run has succeeded, so the next start (the one after the next
+# build) is a catch-up only again, not another three days. `+`: as root and outside the sandbox
+# (/run is read-only to the unit, and the file is root's). `$$` is systemd's escape for a literal
+# `$`: systemd expands `$VAR` in Exec lines itself, from the unit's own environment, where
+# SERVICE_RESULT is not, so the shell must be handed the name. A failure keeps the file (the retry
+# runs with the same argument again), and so does a refusal (exit 2): the next `embed-now`
+# rewrites it, and the next build's start clears it (its header).
 ExecStopPost=+/bin/sh -c 'if [ "$$SERVICE_RESULT" = success ]; then rm -f /run/wiki-mirror/embed.args; fi'
+# Put Qdrant's cap back on every stop, whatever the result. Last, so that no earlier command's
+# failure can skip it.
+ExecStopPost=+/usr/bin/systemctl set-property --runtime wiki-mirror-qdrant.service MemoryMax=${QDRANT_MEMORY_MAX}
 # Group-readable output (the API user is in group wikimirror), nothing for anyone else.
 UMask=0027
 

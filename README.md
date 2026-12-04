@@ -156,14 +156,14 @@ The installer clones this repository over anonymous HTTPS. From then on:
 |---|---|
 | `wiki-mirror status` | Health, the snapshot served, builds, the semantic index, timers and the firewall's counters |
 | `wiki-mirror build-now` | Starts a monthly build now instead of waiting for the 2nd |
-| `wiki-mirror embed-now` | The first full embedding run, and after each monthly build the catch-up of the semantic index (a few hours); `--dry-run` prints what it would change |
+| `wiki-mirror embed-now` | The first full embedding run, and the catch-up of the semantic index (a few hours; it also starts by itself after each monthly build); `--dry-run` prints what it would change |
 | `wiki-mirror key add <name>` | Issues a client key |
 | `wiki-mirror update` | Pulls the latest `main`, with a format guard and a rollback if the new version starts unhealthy |
 | `wiki-mirror logs api\|build\|embed\|maintain\|qdrant` | Follows a service's log |
 
 The nightly self-update is opt-in (`install.sh --auto-update`), because it runs whatever lands on `main` as root.
-The catch-up of the semantic index is started by hand after each monthly build; until it runs, `semantic` and
-`hybrid` answer `503 semantic_unavailable` and keyword search carries on. Install, the first embedding run, the
+The catch-up of the semantic index starts by itself after each successful monthly build; until it has run and
+Qdrant has indexed the result, `semantic` and `hybrid` answer `503 semantic_unavailable` and keyword search carries on. Install, the first embedding run, the
 monthly catch-up, memory and disk guidance, failure recovery and uninstalling:
 [docs/OPERATIONS.md](docs/OPERATIONS.md).
 

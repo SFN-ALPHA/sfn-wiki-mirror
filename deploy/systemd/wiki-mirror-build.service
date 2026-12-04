@@ -27,6 +27,17 @@
 # night. The failure is also on /v1/wiki/health: the build records `failed` and why. Exit 2 (a
 # configuration error) is never retried; `wiki-mirror build-now` clears a spent limit and starts again.
 #
+# **A successful build starts the semantic catch-up.** OnSuccess=wiki-mirror-embed.service (systemd
+# 249 and later; the box has 252) starts it when this unit finishes with success, never after a
+# failure: a build that failed, or was stopped, starts nothing. The embed unit's automatic start
+# runs `embed --catch-up-only`: a catch-up if the semantic index exists and is behind, otherwise
+# nothing, so a build can never start a days-long full embedding run by itself (that, and the
+# first run, stay `wiki-mirror embed-now`). See that unit's header for the memory it borrows from
+# this one's cap while it runs. The build lock keeps the two apart.
+# ExecStartPre removes the embed unit's argument file (`wiki-mirror embed-now` writes it in /run):
+# a manual `--full` run that failed leaves it behind, and the start after this build must not
+# inherit it. As root (`+`), because /run is read-only to this unit; `-f`, so no file is no error.
+#
 # **Qdrant is Wants=, never Requires=.** With Requires=, every Qdrant stop or restart stops this
 # unit with it (SIGTERM) and starts it again at once, and that start bypasses RestartSec: on
 # 2026-11-02 six Qdrant out-of-memory kills in nine minutes spent the whole StartLimitBurst, systemd
@@ -54,6 +65,7 @@ After=network-online.target wiki-mirror-qdrant.service
 Wants=network-online.target
 Wants=wiki-mirror-qdrant.service
 AssertPathIsMountPoint=/mnt/wikipedia
+OnSuccess=wiki-mirror-embed.service
 # The retry budget: six starts (the first and five retries) inside a day, then the unit stays
 # failed (Result=start-limit-hit) until `wiki-mirror build-now`, which resets it. With RestartSec=1h
 # that is the first run and retries at +1h .. +5h.
@@ -65,6 +77,7 @@ Type=oneshot
 User=wikimirror-sync
 Group=wikimirror
 WorkingDirectory=/var/lib/wiki-mirror
+ExecStartPre=+/bin/rm -f /run/wiki-mirror/embed.args
 ExecStart=/opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror build
 # Group-readable output (the API user is in group wikimirror), nothing for anyone else.
 UMask=0027

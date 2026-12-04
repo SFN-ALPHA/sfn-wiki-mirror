@@ -445,17 +445,24 @@ cmd_build_now() {
 # collection, which is what every month needs; a full embedding only for the first run, to resume
 # an unfinished one, or when asked with --full.
 #
-#   embed-now            start the unit. Like build-now: it resets a spent start limit, and
-#                        starting while the unit waits out RestartSec simply cuts the wait short.
-#   embed-now --full     the same with `--full`, handed to the unit through $EMBED_ARGS_FILE, a
-#                        root-owned file in /run, so the unit's own file stays one line. A plain
-#                        embed-now removes the file first. Restart=on-failure therefore keeps
-#                        --full across a retry; after a reboot /run is empty, and the program
-#                        resumes an unfinished full collection by itself (choose_mode: a
-#                        `wikipedia_semantic_<tag>` with an incomplete state is resumed as a
-#                        full run). The unit removes the file when a run succeeds
-#                        (ExecStopPost), so a later bare `systemctl start` is a plain run; a
-#                        refused run (exit 2) keeps it, and the next plain embed-now clears it.
+#   embed-now            start the unit as a plain run: a catch-up, the first full run, or the
+#                        resume of an unfinished one (what the unit does by itself after a
+#                        build is only a catch-up, `--catch-up-only`). Like build-now: it
+#                        resets a spent start limit, and starting while the unit waits out
+#                        RestartSec simply cuts the wait short.
+#   embed-now --full     the same with `--full`. Either way the argument is handed to the unit
+#                        through $EMBED_ARGS_FILE, a root-owned file in /run, so the unit's own
+#                        file stays one line: `EMBED_ARGS=` (empty) for a plain run and
+#                        `EMBED_ARGS=--full` for a full one. It is always written, because the
+#                        unit's default without the file is `--catch-up-only`, and the file
+#                        overrides it. Restart=on-failure therefore keeps the argument across a
+#                        retry; after a reboot /run is empty and nothing restarts the unit (it
+#                        is not enabled), so an unfinished run is resumed by the next
+#                        embed-now (choose_mode: a `wikipedia_semantic_<tag>` with an
+#                        incomplete state is resumed as a full run). The unit removes the file
+#                        when a run succeeds (ExecStopPost), so a later start, automatic or by
+#                        `systemctl start`, is a catch-up only again; a refused run (exit 2)
+#                        keeps it, and the next embed-now rewrites it.
 #   embed-now --dry-run  plan the catch-up in the foreground and print its counts; nothing is
 #                        written or embedded. It runs as the unit's user, on the unit's clean
 #                        environment, and needs no embedding key (a dry run builds no embedding
@@ -493,11 +500,14 @@ cmd_embed_now() {
             "$VENV/bin/python" -I -m wiki_mirror --config "$CONF_DIR/mirror.yaml" embed --dry-run ) || status=$?
         exit "$status"
     fi
+    # Always written, for a plain run too: the unit's own default is `--catch-up-only` (what the
+    # automatic start after a build runs), and the file overrides it. An empty value is the plain
+    # run, which may also start a full first run or resume an unfinished one.
+    mkdir -p -m 0755 "$(dirname "$EMBED_ARGS_FILE")"
     if [[ "$mode" == full ]]; then
-        mkdir -p -m 0755 "$(dirname "$EMBED_ARGS_FILE")"
         ( umask 022 && printf 'EMBED_ARGS=--full\n' > "$EMBED_ARGS_FILE" )
     else
-        rm -f "$EMBED_ARGS_FILE"
+        ( umask 022 && printf 'EMBED_ARGS=\n' > "$EMBED_ARGS_FILE" )
     fi
     systemctl reset-failed "$EMBED_UNIT" 2>/dev/null || true
     # --no-block: the run takes hours, a full one days, and the shell should come back.

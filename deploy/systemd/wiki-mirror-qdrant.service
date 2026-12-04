@@ -56,7 +56,10 @@
 # difference and pays in cache. The anonymous peak during a monthly build, when two keyword
 # indexes exist side by side, is an estimate (12 GB) and still to be measured. A cap set at runtime
 # with `systemctl set-property --runtime` lasts until reboot; this value applies after the next
-# install.sh run or reboot.
+# install.sh run or reboot. The embedding unit does exactly that, on purpose, for the length of
+# each run: it raises this cap by 4G (borrowed from the build's 5G, which cannot run then) while a
+# catch-up's rewritten segments are indexed, and puts 24G back when it stops; its header has the
+# values, which must equal this line (tests/deploy/test_deploy.py).
 #
 # The maintenance job (wiki-mirror-maintain.timer) resumes a collection left paused by a restart,
 # unless its crash-loop guard holds it, and wiki-mirror status and /v1/wiki/health show Qdrant's

@@ -43,8 +43,10 @@ Non-obvious constraints:
   memory is above `QDRANT_MEMORY_WARN_FRACTION` of its cap. It also names the five that the
   nightly update and a hung build add (docs/DECISIONS.md D12): the last update was held, failed
   or rolled back, updates have been deferred for more than `UPDATE_DEFERRED_DAYS`, and a running
-  build has stamped its state no more recently than `BUILD_STALLED_HOURS` ago. A reason never
-  carries a key, a query or article text, nor any free text read from a file.
+  build has stamped its state no more recently than `BUILD_STALLED_HOURS` ago. A sixth is the
+  semantic index being left behind: complete, but of an older snapshot than the one served for
+  more than `SEMANTIC_BEHIND_DAYS` (the unattended catch-up did not run or did not finish). A
+  reason never carries a key, a query or article text, nor any free text read from a file.
 * **`status` is the one field a monitor watches** (D12): anything but `ok` means a person should
   look, and a box that does not answer is the same alarm. These extra causes only turn a serving
   mirror (`ok` or `degraded`) `degraded`; `building` and `empty` say more than they would.
@@ -52,8 +54,10 @@ Non-obvious constraints:
   collection the `wikipedia_semantic` alias points at, asked live from Qdrant (status, optimizer,
   counts, whether its embedding run completed); `maintenance` is the record the maintenance job
   leaves (`maintenance_record`). Both are `null` when there is none, and neither changes the
-  status by itself: nothing depends on the semantic collection unless a search asks for it.
-  (The maintenance record's *age*, a recent crash and memory pressure do, as above.)
+  status by itself: nothing depends on the semantic collection unless a search asks for it, so an
+  unpaired one (still indexing, or a month behind for a day) is not a fault. (The maintenance
+  record's *age*, a recent crash, memory pressure and a semantic index more than
+  `SEMANTIC_BEHIND_DAYS` behind the snapshot served do, as above.)
 * **Search has three modes, one result shape** (`search`): `lexical` (the default), `semantic` and
   `hybrid`. A `semantic` or `hybrid` request that cannot be served is `503 semantic_unavailable`
   with a plain reason (no semantic index for the snapshot served, or the embedding server did not
@@ -99,7 +103,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from wiki_mirror.build import read_build_state
 from wiki_mirror.config import MirrorConfig
 from wiki_mirror.embed import ALIAS as SEMANTIC_ALIAS
-from wiki_mirror.embed import semantic_index_complete
+from wiki_mirror.embed import semantic_index_complete, semantic_index_info
 from wiki_mirror.keys import ClientKeys
 from wiki_mirror.maintenance_record import (
     MAX_TEXT_CHARS,
@@ -158,6 +162,13 @@ UPDATE_DEFERRED_DAYS: Final = 4
 #: still soon enough for a monitor to catch a hung build within the day.
 BUILD_STALLED_HOURS: Final = 12
 
+#: Days a served snapshot may go with the semantic index still on an older one before health is
+#: `degraded`. The catch-up starts by itself after the build swaps in and takes about 2 to 6 hours
+#: plus about 2 more of indexing (measured 2026-11-29), so 2 days covers a retry day. Past that the
+#: same rule catches a refused catch-up, a dead embedding server and a run cut off by a reboot,
+#: none of which anyone is watching.
+SEMANTIC_BEHIND_DAYS: Final = 2
+
 #: The time format of the maintenance record (`maintenance_record`): UTC, second resolution.
 _RECORD_TIME_FORMAT: Final = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -195,8 +206,10 @@ class ServiceHealth:
       (`collection`, `status`, `optimizer_status`, `points`, `indexed_vectors`, `segments`, and
       `complete`, whether its embedding run finished, and `searchable_reason`, the plain reason
       `semantic` and `hybrid` searches cannot be served now, or null when they can), or null
-      when there is no such alias or Qdrant could not be asked. It never changes `status`: an
-      unpaired semantic index is not a fault, because nothing depends on it by default.
+      when there is no such alias or Qdrant could not be asked. By itself it does not change
+      `status`: an unpaired semantic index is not a fault, because nothing depends on it by
+      default. Only a complete one of an older snapshot than the one served for more than
+      `SEMANTIC_BEHIND_DAYS` makes `status` `degraded`; a box with no semantic index never is.
     * `maintenance`: the maintenance job's last record (`maintenance_record`), or null when there
       is no trustworthy one (the normal state before the timer is first enabled). Its age, a
       recent Qdrant crash and Qdrant's memory against its cap can make `status` `degraded`.
@@ -283,6 +296,7 @@ class ServiceHealth:
             status, reasons = self._status(build, collection, serving, problem, counted, stale)
         record = read_maintenance_record(self._config.data_dir)
         update = read_update_record(self._config.data_dir)
+        semantic = self._semantic(counted, searchable_reason)
         # These causes only turn a serving mirror `degraded`; while a build runs or nothing is
         # built yet, `building` and `empty` say more than a stale timer would. They are still
         # tracked in that case so their log lines stay paired.
@@ -290,6 +304,7 @@ class ServiceHealth:
             *self._maintenance_reasons(record),
             *self._update_reasons(update),
             *self._build_stalled_reasons(build),
+            *self._semantic_behind_reasons(semantic, applied, build),
         ]
         if status in ("ok", "degraded") and extra:
             status, reasons = "degraded", [*reasons, *extra]
@@ -307,7 +322,7 @@ class ServiceHealth:
             # nothing else will say so, hence `_update_reasons`; reading it can never fail health
             # (update_record).
             "update": update,
-            "semantic": self._semantic(counted, searchable_reason),
+            "semantic": semantic,
             "maintenance": None if record is None else record_as_dict(record),
             "search_modes": modes,
         }
@@ -533,6 +548,49 @@ class ServiceHealth:
                     hours = int(silent.total_seconds() // 3600)
                     stalled = f"the build has made no progress for {hours} hours"
         return self._track_all({"build_stalled": stalled})
+
+    def _semantic_behind_reasons(
+        self, semantic: Mapping[str, Any] | None, applied: str | None, build: Mapping[str, Any]
+    ) -> list[str]:
+        """The `degraded` cause of a semantic index left behind the served snapshot, as a sentence.
+
+        Only a complete semantic index can be behind, and only an older `applied_snapshot` than
+        the one served counts; a box with no semantic index, or none that is complete, is never
+        degraded by this rule. "Served since" is the build state's `updated_at` after the build's
+        last write (phase `serving`), which is when the lexical alias moved to the snapshot. A
+        build state in any other phase, or with no readable time, raises nothing: a watchdog on a
+        clock needs a clock.
+
+        Args:
+            semantic: The `semantic` block of the report, or None.
+            applied: The applied snapshot tag being served, or None when nothing is.
+            build: The build state as `_build` returns it.
+        """
+        behind: str | None = None
+        updated = build.get("updated_at")
+        since = _record_time(updated if isinstance(updated, str) else None)
+        if (
+            semantic is not None
+            and semantic["complete"]
+            and applied is not None
+            and since is not None
+            and build.get("phase") == "serving"
+        ):
+            info = semantic_index_info(self._config.data_dir, semantic["collection"], quiet=True)
+            waited = self._clock() - since
+            if (
+                info is not None
+                and info.complete
+                and info.applied_snapshot
+                and info.applied_snapshot < applied
+                and waited > timedelta(days=SEMANTIC_BEHIND_DAYS)
+            ):
+                behind = (
+                    f"the semantic index is of snapshot {info.applied_snapshot}, behind the "
+                    f"served {applied} for {waited.days} days; see wiki-mirror status and "
+                    "docs/OPERATIONS.md (the monthly catch-up)"
+                )
+        return self._track_all({"semantic_behind": behind})
 
     def _track_all(self, causes: Mapping[str, str | None]) -> list[str]:
         """Track each cause (`_track`) under the lock and return the reasons now in force."""

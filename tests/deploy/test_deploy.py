@@ -151,16 +151,82 @@ def test_a_successful_embed_run_removes_the_full_flag_as_root_with_an_escaped_re
     # `$` systemd would expand SERVICE_RESULT itself (empty: it is not in the unit's environment)
     # and the flag would never be removed. It is removed on success only, so a retry after a
     # failure keeps `--full`.
-    assert service["ExecStopPost"] == [
+    remover = (
         "+/bin/sh -c 'if [ \"$$SERVICE_RESULT\" = success ]; then "
         "rm -f /run/wiki-mirror/embed.args; fi'"
-    ]
+    )
+    assert remover in service["ExecStopPost"]
     # The file it removes is the one the wrapper writes and the unit reads.
     wrapper = (DEPLOY / "wiki-mirror").read_text(encoding="utf-8")
     default = re.search(r'EMBED_ARGS_FILE="\$\{EMBED_ARGS_FILE:-([^}]+)\}"', wrapper)
     assert default is not None
-    assert f"rm -f {default.group(1)};" in service["ExecStopPost"][0]
+    assert f"rm -f {default.group(1)};" in remover
     assert f"-{default.group(1)}" in service["EnvironmentFile"]
+
+
+# -- the automatic catch-up after a build -----------------------------------------------------
+
+
+def _gigabytes(size: str) -> int:
+    """A systemd size such as `24G` in whole gigabytes (the units name nothing else)."""
+    assert size.endswith("G"), size
+    return int(size[:-1])
+
+
+def _embed_environment() -> dict[str, str]:
+    """The `Environment=` variables of the embed unit, name to value."""
+    values = [word for line in _unit(EMBED_UNIT)["Service"]["Environment"] for word in line.split()]
+    return dict(value.split("=", 1) for value in values)
+
+
+def test_a_successful_build_starts_the_embed_unit_and_a_failed_one_does_not() -> None:
+    # OnSuccess= fires only when the build ends with success; OnFailure= is deliberately absent.
+    unit = _unit("wiki-mirror-build.service")["Unit"]
+    assert unit["OnSuccess"] == [EMBED_UNIT]
+    assert "OnFailure" not in unit
+
+
+def test_the_embed_unit_defaults_to_a_catch_up_only_start_that_embed_nows_file_overrides() -> None:
+    lines = (UNITS / EMBED_UNIT).read_text(encoding="utf-8").splitlines()
+    default = lines.index("Environment=EMBED_ARGS=--catch-up-only")
+    override = lines.index("EnvironmentFile=-/run/wiki-mirror/embed.args")
+    # The default comes first, as the file that overrides it comes last (an EnvironmentFile wins
+    # over Environment= in systemd regardless; the order keeps the unit reading as it behaves).
+    assert default < override
+    assert _embed_environment()["EMBED_ARGS"] == "--catch-up-only"
+
+
+def test_the_embed_unit_borrows_qdrants_cap_for_the_run_and_restores_it_on_every_stop() -> None:
+    service = _unit(EMBED_UNIT)["Service"]
+    # `set-property --runtime`: lost at a reboot, never written to the unit; `+`: as root.
+    prefix = "+/usr/bin/systemctl set-property --runtime wiki-mirror-qdrant.service "
+    assert service["ExecStartPre"] == [prefix + "MemoryMax=${QDRANT_MEMORY_MAX_DURING_EMBED}"]
+    assert prefix + "MemoryMax=${QDRANT_MEMORY_MAX}" in service["ExecStopPost"]
+    # ExecStopPost runs on success, failure and refusal alike; the restore is the last one, so
+    # a failing earlier command cannot skip it.
+    assert service["ExecStopPost"][-1] == prefix + "MemoryMax=${QDRANT_MEMORY_MAX}"
+
+
+def test_the_embed_units_normal_cap_equals_the_qdrant_units_own() -> None:
+    normal = _embed_environment()["QDRANT_MEMORY_MAX"]
+    assert [normal] == _unit("wiki-mirror-qdrant.service")["Service"]["MemoryMax"]
+
+
+def test_the_cap_the_embed_unit_borrows_fits_in_the_build_units_cap() -> None:
+    # A build and an embedding run share the build lock, so what the build's cap reserves is free
+    # while the embedding run holds Qdrant at the raised cap.
+    environment = _embed_environment()
+    borrowed = _gigabytes(environment["QDRANT_MEMORY_MAX_DURING_EMBED"]) - _gigabytes(
+        environment["QDRANT_MEMORY_MAX"]
+    )
+    build_cap = _gigabytes(_unit("wiki-mirror-build.service")["Service"]["MemoryMax"][0])
+    assert 0 < borrowed <= build_cap
+
+
+def test_a_build_start_clears_the_embed_argument_file_a_failed_manual_run_left() -> None:
+    # Else a failed `embed-now --full` would hand `--full` to the automatic start after the build.
+    service = _unit("wiki-mirror-build.service")["Service"]
+    assert service["ExecStartPre"] == ["+/bin/rm -f /run/wiki-mirror/embed.args"]
 
 
 def test_a_failed_embed_run_is_retried_every_15_minutes_a_bounded_number_of_starts() -> None:

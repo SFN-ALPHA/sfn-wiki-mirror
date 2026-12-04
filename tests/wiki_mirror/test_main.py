@@ -15,7 +15,11 @@ the run raises. A stage records its failure while it still holds the build lock,
 maintenance job, which marks an in-progress state with no lock holder as interrupted, cannot
 replace the stage's own reason with its generic one.
 `embed` decides between a catch-up, a full run and nothing (`catchup.choose_mode`; its flags
-`--full` and `--dry-run`, which exclude each other): the stages are recorders in the wiring tests,
+`--full`, `--dry-run` and `--catch-up-only`, which exclude one another; the last is what the
+automatic start after a build runs: a catch-up or nothing, exit 0 with no embedding_url or where a
+full run would start, a refusal still 2, and after a catch-up that ran the wait for the collection
+to turn green, which is a recorder here and qualified in test_catchup.py): the stages are
+recorders in the wiring tests,
 and the real engine runs over two real stores and an in-memory Qdrant in the last group. Failure
 paths named there: every `EmbedRefused` is exit 2 and leaves the build state alone (through
 `choose_mode` and through the engine; and for real: over the safety valve, the store of the
@@ -31,6 +35,7 @@ import contextlib
 import functools
 import io
 import json
+import logging
 import sqlite3
 import stat
 from collections.abc import Callable, Collection
@@ -702,8 +707,14 @@ def _maintain_against(monkeypatch: pytest.MonkeyPatch, qdrant: FakeQdrant) -> No
 
 
 def _maintain(tmp_path: Path) -> tuple[int, str, str]:
-    """Run `maintain` with the test's settings."""
-    return _run(["--config", str(_settings(tmp_path)), "maintain"])
+    """Run `maintain` with the test's settings.
+
+    The free-disk floor is 0: these tests are about what `maintain` does, and with the default
+    20 GB floor the outcome would follow the free space of the machine running them (a 32 GB
+    tmpfs holding 18 GB free held the collection and failed them). The floor has its own tests in
+    `tests/wiki_mirror/test_maintain.py`.
+    """
+    return _run(["--config", str(_settings(tmp_path, "min_free_disk_gb: 0\n")), "maintain"])
 
 
 def test_maintain_resumes_a_paused_collection_writes_the_record_and_exits_0(
@@ -1005,6 +1016,8 @@ class _EmbedWorld:
         self.choose_args: dict[str, Any] = {}
         self.embedder_seen: list[Any] = []
         self.dry_run_seen: list[bool] = []
+        #: The clients `wait_for_green` was called with.
+        self.waited_on: list[object] = []
         self.report = CatchUpReport(
             mode="catch_up",
             target="20261201",
@@ -1024,9 +1037,16 @@ class _EmbedWorld:
         monkeypatch.setattr(cli, "choose_mode", self._choose)
         monkeypatch.setattr(cli, "run_embed", self._run_embed)
         monkeypatch.setattr(cli, "run_catch_up", self._run_catch_up)
+        monkeypatch.setattr(cli, "wait_for_green", self._wait_for_green)
 
     def close(self) -> None:
         """The Qdrant client's close."""
+
+    def _wait_for_green(self, client: object) -> bool:
+        """Stands in for the wait after a catch-up, which would otherwise poll for real."""
+        self.calls.append("wait_for_green")
+        self.waited_on.append(client)
+        return True
 
     def _choose(self, config: object, client: object, store: object, *, full: bool) -> str:
         self.choose_args = {"full": full}
@@ -1073,7 +1093,9 @@ def test_embed_catch_up_runs_the_engine_with_an_embedder_and_prints_counts_only(
     out = io.StringIO()
     config = make_config(tmp_path, embedding_url="http://100.64.0.9:8080")
     assert cli._embed(config, out) == 1234
-    assert world.calls == ["run_catch_up"]
+    # The wait for green follows the catch-up, on the same Qdrant client, before the exit.
+    assert world.calls == ["run_catch_up", "wait_for_green"]
+    assert world.waited_on == [world]
     assert world.dry_run_seen == [False]
     assert world.embedder_seen[0]._api_key == "sentinel-key"
     line = out.getvalue()
@@ -1122,15 +1144,25 @@ def test_embed_dry_run_where_a_full_run_would_start_is_refused_and_starts_nothin
 
 @pytest.mark.parametrize(
     ("flags", "expected"),
-    [([], (False, False)), (["--full"], (True, False)), (["--dry-run"], (False, True))],
+    [
+        ([], (False, False, False)),
+        (["--full"], (True, False, False)),
+        (["--dry-run"], (False, True, False)),
+        (["--catch-up-only"], (False, False, True)),
+    ],
 )
 def test_embed_flags_reach_the_stage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str], expected: tuple[bool, bool]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    expected: tuple[bool, bool, bool],
 ) -> None:
-    seen: list[tuple[bool, bool]] = []
+    seen: list[tuple[bool, bool, bool]] = []
 
-    def stage(config: object, out: object, *, full: bool, dry_run: bool) -> int:
-        seen.append((full, dry_run))
+    def stage(
+        config: object, out: object, *, full: bool, dry_run: bool, catch_up_only: bool
+    ) -> int:
+        seen.append((full, dry_run, catch_up_only))
         return 0
 
     monkeypatch.setattr(cli, "_embed", stage)
@@ -1138,15 +1170,141 @@ def test_embed_flags_reach_the_stage(
     assert seen == [expected]
 
 
-def test_embed_full_together_with_dry_run_exits_2_and_starts_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "flags",
+    [["--full", "--dry-run"], ["--catch-up-only", "--full"], ["--catch-up-only", "--dry-run"]],
+)
+def test_embed_flags_that_exclude_each_other_exit_2_and_start_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str]
 ) -> None:
     called: list[str] = []
     monkeypatch.setattr(cli, "_embed", lambda *_args, **_kwargs: called.append("embed"))
     with pytest.raises(SystemExit) as raised:
-        _run(["--config", str(_settings(tmp_path, _EMBED_URL)), "embed", "--full", "--dry-run"])
+        _run(["--config", str(_settings(tmp_path, _EMBED_URL)), "embed", *flags])
     assert raised.value.code == 2
     assert called == []
+
+
+# -- embed --catch-up-only: what an automatic start may run ----------------------------------------
+
+
+def test_embed_catch_up_only_without_an_embedding_url_exits_0_and_starts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = _EmbedWorld(monkeypatch, "catch_up")
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.main"):
+        code, _, err = _run(["--config", str(_settings(tmp_path)), "embed", "--catch-up-only"])
+    assert (code, err) == (0, "")
+    assert world.calls == []
+    assert world.choose_args == {}  # `choose_mode` was never asked, nor Qdrant opened
+    assert "no embedding_url is set" in caplog.text
+
+
+def test_embed_catch_up_only_with_nothing_to_do_exits_0_and_runs_neither_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "nothing")
+    code, _, _ = _run(
+        ["--config", str(_settings(tmp_path, _EMBED_URL)), "embed", "--catch-up-only"]
+    )
+    assert code == 0
+    assert world.calls == []
+
+
+def test_embed_catch_up_only_where_a_full_run_would_start_exits_0_and_starts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Rows 2 and 3 of `choose_mode` (an unfinished full collection, no alias) say "full": a
+    # days-long run that only a person starts.
+    world = _EmbedWorld(monkeypatch, "full")
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.main"):
+        code, _, _ = _run(
+            ["--config", str(_settings(tmp_path, _EMBED_URL)), "embed", "--catch-up-only"]
+        )
+    assert code == 0
+    assert world.calls == []
+    assert "no catch-up to do" in caplog.text
+
+
+def test_embed_catch_up_only_with_a_catch_up_due_runs_it_and_waits_for_green(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "catch_up")
+    monkeypatch.setenv("EMBEDDING_API_KEY", "sentinel-key")
+    code, out, _ = _run(
+        ["--config", str(_settings(tmp_path, _EMBED_URL)), "embed", "--catch-up-only"]
+    )
+    assert code == 0
+    assert world.calls == ["run_catch_up", "wait_for_green"]
+    assert world.choose_args == {"full": False}
+    assert "catch-up 20261001 -> 20261201 done" in out
+
+
+@pytest.mark.parametrize("where", ["choose_mode", "run_catch_up"])
+def test_embed_catch_up_only_refusal_still_exits_2_and_waits_for_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    # An automatic run that meets the safety valve must fail loudly, not be skipped.
+    refusal = EmbedRefused("the safety valve refused; run `embed --full`")
+    world = _EmbedWorld(monkeypatch, refusal if where == "choose_mode" else "catch_up")
+    world.refuse = refusal if where == "run_catch_up" else None
+    code, _, err = _run(
+        ["--config", str(_settings(tmp_path, _EMBED_URL)), "embed", "--catch-up-only"]
+    )
+    assert code == 2
+    assert "the safety valve refused" in err
+    assert "wait_for_green" not in world.calls
+
+
+def test_embed_catch_up_only_failing_for_another_reason_exits_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "catch_up")
+    world.refuse = EmbedError("the embedding server went away")
+    code, _, err = _run(
+        ["--config", str(_settings(tmp_path, _EMBED_URL)), "embed", "--catch-up-only"]
+    )
+    assert code == 1
+    assert "went away" in err
+    assert "wait_for_green" not in world.calls
+
+
+# -- embed: the wait for green after a catch-up ---------------------------------------------------
+
+
+def test_embed_catch_up_that_found_nothing_to_do_does_not_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "catch_up")
+    world.report = replace(world.report, mode="nothing")
+    config = make_config(tmp_path, embedding_url="http://100.64.0.9:8080")
+    assert cli._embed(config, io.StringIO()) == 1234
+    assert world.calls == ["run_catch_up"]
+
+
+def test_embed_full_run_does_not_wait_for_green(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _EmbedWorld(monkeypatch, "full")
+    cli._embed(make_config(tmp_path, embedding_url="http://100.64.0.9:8080"), io.StringIO())
+    assert world.calls == ["run_embed"]
+
+
+def test_embed_catch_up_ends_with_exit_0_when_the_wait_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The catch-up is complete whether or not Qdrant has finished indexing: the timeout is a
+    # warning from the wait (qualified in test_catchup.py), not a failed run.
+    world = _EmbedWorld(monkeypatch, "catch_up")
+
+    def timed_out(client: object) -> bool:
+        world.calls.append("timed out")
+        return False
+
+    monkeypatch.setattr(cli, "wait_for_green", timed_out)
+    code, _, _ = _run(["--config", str(_settings(tmp_path, _EMBED_URL)), "embed"])
+    assert code == 0
+    assert world.calls == ["run_catch_up", "timed out"]
 
 
 def test_embed_dry_run_where_a_full_run_would_start_exits_2_through_the_command_line(

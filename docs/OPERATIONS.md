@@ -365,7 +365,7 @@ $ curl -s -o /dev/null -w '%{http_code}\n' http://<mirror-host>:8300/v1/wiki/hea
 |---|---|
 | `wiki-mirror status` | Services, the mirror's health and, when it is `degraded`, each reason as a red line; the semantic index, the search modes a search can use now and, when `semantic` and `hybrid` are off, why; the maintenance job's last run, Qdrant's restarts and memory, and any collection the job holds; the build unit, the three timers, the checkout's commit, the firewall counters. Exits non-zero if the API does not answer. |
 | `wiki-mirror build-now` | Starts the build unit in the background and returns. Resets the retry limit. Refuses if a build is running. |
-| `wiki-mirror embed-now [--dry-run\|--full]` | Brings the semantic index up to the served snapshot ([below](#the-semantic-index-w2-the-first-embedding-run)), in the background, and returns: the first run, or one that was interrupted, resumes a full embedding; after that it is a catch-up of hours ([the monthly catch-up](#the-monthly-catch-up)). Resets the retry limit. Refuses if a run or a build is going. `--dry-run` plans the catch-up in the foreground and prints its counts, writing nothing; run it first. `--full` embeds every passage into a new collection (days), on purpose only. |
+| `wiki-mirror embed-now [--dry-run\|--full]` | Brings the semantic index up to the served snapshot ([below](#the-semantic-index-w2-the-first-embedding-run)), in the background, and returns: the first run, or one that was interrupted, resumes a full embedding; after that it is a catch-up of hours ([the monthly catch-up](#the-monthly-catch-up)), which also starts by itself after each successful build, so `embed-now` is for the first run and for resuming. Always writes the unit's argument file (`EMBED_ARGS=` or `EMBED_ARGS=--full`). Resets the retry limit. Refuses if a run or a build is going. `--dry-run` plans the catch-up in the foreground and prints its counts, writing nothing; run it first. `--full` embeds every passage into a new collection (days), on purpose only. |
 | `wiki-mirror logs [api\|build\|embed\|maintain\|qdrant]` | Follows a unit's journal (default `api`). For an idle build, embed or maintenance unit it prints the last 100 lines instead. |
 | `wiki-mirror update [--accept-format-change]` | The update ([below](#the-nightly-update)). |
 | `wiki-mirror search "<query>" [limit] [--mode lexical\|semantic\|hybrid]` | A real query through the real API, default 5 results, in the keyword mode unless you ask for another. An unknown mode is refused before anything is sent. Put `--` before a query that starts with dashes. A `semantic` or `hybrid` search the service cannot serve prints its reason and exits 1 ([when a search says `semantic_unavailable`](#when-a-search-says-semantic_unavailable)); it never falls back to keywords. |
@@ -475,7 +475,8 @@ that build serves), and the run stops with "there is no lexical collection to em
 This section is the first, full run. Every later month is a **catch-up** of that collection in place, which embeds only
 what changed and takes hours: [The monthly catch-up](#the-monthly-catch-up) below. The same `embed-now` does either;
 `embed` decides by what it finds (no semantic collection, or an unfinished full one: a full run; a complete one older
-than the keyword index: a catch-up).
+than the keyword index: a catch-up). The catch-up also starts by itself after each successful build; the first run
+never does ([D15](DECISIONS.md#d15)).
 
 ### The embedding server
 
@@ -640,7 +641,7 @@ What happens when something goes wrong:
 | Embedding server slow or down | Each request is retried for up to 15 minutes (backoff, and `Retry-After` is honoured), then the run fails and the unit's retry takes over. |
 | A refusal (400, 401, 403, 404) or a reply of the wrong shape | The run stops at once with a fixed message that says what to check, never the key or any text. Fewer vectors than texts, a wrong-sized vector or a non-number are all refused; nothing is padded. Fix the cause, then `wiki-mirror embed-now`. |
 | `systemctl stop wiki-mirror-embed` | The process is stopped where it is and the unit does not retry (a stop is not a failure). Windows in flight are repeated. `wiki-mirror embed-now` resumes. |
-| Reboot of the box or container | It does **not** restart by itself: the unit is not enabled and has no timer. Run `wiki-mirror embed-now`. |
+| Reboot of the box or container | It does **not** restart by itself: the unit is not enabled and has no timer (it starts only after a successful build). Run `wiki-mirror embed-now`. |
 | Power loss | The resume verification catches a lost tail and steps back (above). |
 | Deploying new code mid-run | The updater defers while the build lock is held. Stop the unit (`systemctl stop wiki-mirror-embed`), run `wiki-mirror update`, then `wiki-mirror embed-now`. If the new code cuts passages differently or changes the text form, the resume is refused (below). |
 
@@ -657,11 +658,18 @@ collection older than the keyword index and **catches it up in place**, embeddin
 passage (about two days of embedding, about three with Qdrant's search-graph build), is only the first run, the resume of an unfinished one, or `wiki-mirror embed-now --full`,
 which you ask for on purpose.
 
-**When.** After the monthly build has finished and swapped in (`wiki-mirror status` shows the new snapshot served
-and the build idle), and not around the 02:20 nightly update: the run holds the build lock for hours, so the update
-defers and the next month's build would wait. The first catch-up, October to November, ran on 2026-11-29; the next
-follows the build of the 2026-12-01 snapshot (the timer fires 2026-12-02 05:00 UTC). The store of the snapshot the
-semantic index reflects must still be on the box ([D13](DECISIONS.md#d13)).
+**When.** By itself, since 2026-12-03 ([D15](DECISIONS.md#d15)): `wiki-mirror-build.service` has
+`OnSuccess=wiki-mirror-embed.service`, so a build that succeeds starts the embed unit with `--catch-up-only`, which
+does a catch-up if one is due and otherwise exits 0 having started nothing (no semantic index, an unfinished first
+run, nothing to do, no `embedding_url`). It never starts a full run. The run holds the build lock for hours, so the
+nightly update defers meanwhile and the next month's build would wait. Run `wiki-mirror embed-now` by hand for the
+first run (the full embedding), after a refusal is resolved, after a failure past the unit's retries, after a reboot
+mid-run (the unit is not enabled), and as the fallback if the automatic start did not happen. If a catch-up does not
+finish within 2 days of a build, health goes `degraded` (below). The first catch-up, October to November, ran by hand
+on 2026-11-29; the December build (2026-12-02) passed unattended, and its catch-up was started by hand on
+2026-12-03 (below). `OnSuccess=` is untested on the box's systemd 252 until the build of
+2027-01-02. The store of the snapshot the semantic index reflects must still be on the box
+([D13](DECISIONS.md#d13)).
 
 **1. A dry run first.**
 
@@ -716,6 +724,13 @@ semantic and hybrid search come back when it finishes`, even if the keyword inde
 meanwhile: the collection then holds both months' text. `lexical` is untouched. `wiki-mirror status` shows the reason
 in its Semantic index block. Health stays `ok`.
 
+**Measured 2026-12-03 (November to December).** The apply ran at 900-980 passages/s written in its first minutes
+(embedding wait 0 s, windows of 1,024 vectors), then 500-700 passages/s once Qdrant's optimizer began building graphs
+alongside. Qdrant's telemetry over the run showed payload updates (`batch_update_points`, the "kept" passages) at
+about 80% of the write time (434 ms on average per 256 operations), against 264 ms per 128-point upsert, with one
+RocksDB thread at 100% CPU and the rest of the box about 85% idle; the build stage's scrolls averaged 713 ms. The run
+was paused at 19:47 (page id 217,104, about 4% of the 770,646 listed pages) to upgrade Qdrant first.
+
 **Interruptions.** A stop, a failure or a reboot resumes at the next `embed-now` (or the unit's own retry): the
 checkpoint is the last window written, and a window repeated costs at most a few embeddings, never a wrong vector.
 **Verify restarts from its first page every time**, on purpose: a write Qdrant acknowledged can be lost in a power
@@ -750,12 +765,16 @@ next build's prune deletes the store itself.
 segments that Qdrant then indexes and merges, and meanwhile its anonymous memory stays high: about 16 GB after the
 first catch-up, against 7.5 GB at rest. Under the 24G cap that left about 7 GB of cache for every collection, Qdrant
 hit its cap hundreds of times a second, and every search, keyword included, timed out at the API's 5 s with
-`503 index_unavailable` (2026-11-29). Raising the cap at runtime fixed it at once (keyword 35-53 ms):
-`systemctl set-property --runtime wiki-mirror-qdrant.service MemoryMax=28G`. That borrows the build's 5G, so put
-it back to 24G before the next monthly build (the reference box scheduled it with `systemd-run --on-calendar=... systemctl
-set-property --runtime wiki-mirror-qdrant.service MemoryMax=24G`; a reboot also restores it). Check with
+`503 index_unavailable` (2026-11-29). Raising the cap at runtime fixed it at once (keyword 35-53 ms). Since
+2026-12-03 ([D15](DECISIONS.md#d15)) the embed unit does that itself: its ExecStartPre raises
+`wiki-mirror-qdrant.service` MemoryMax to 28G (runtime only, as root), and its last ExecStopPost puts 24G back on every
+stop, success or not. The 4G are borrowed from the build's 5G, which is safe because the build and the embed share the
+build lock. A run started outside the unit (the program in a shell) does not get the borrow: for that, raise it by
+hand with `systemctl set-property --runtime wiki-mirror-qdrant.service MemoryMax=28G` and put 24G back after the
+collection is green (a reboot also restores it). Check with
 `grep '^anon ' /sys/fs/cgroup/system.slice/wiki-mirror-qdrant.service/memory.stat` and `max` in `memory.events` next to
-it.
+it. If the cap stays at 28G after a stop (`systemctl show -p MemoryMax wiki-mirror-qdrant.service`), the ExecStopPost
+failed: set 24G by hand before the next build.
 
 **A finished catch-up is not yet a ready semantic search.** Two stages follow it, measured after the first one:
 
@@ -772,9 +791,15 @@ it.
    (hybrid), close to the half second measured cold before the catch-up ([API.md](API.md#performance-and-capacity)).
    Repeated questions take about 0.2 s.
 
-The catch-up does not yet wait for either stage: `status` lists `semantic` as soon as verify passes. Until it does
-([ROADMAP.md](ROADMAP.md)), treat semantic and hybrid as unavailable for about two hours after a catch-up, and warm
-the cache with a few dozen searches before relying on their latency.
+Since 2026-12-03 ([D15](DECISIONS.md#d15)) the first stage is handled by the software. After a catch-up,
+`catchup.wait_for_green` polls Qdrant every 60 s (a progress line every 10 minutes) until the collection is `green`,
+for at most 6 hours, and only then does the process exit, so the unit stays active, holding the build lock and the
+borrowed memory, for that long; on timeout it logs a warning and exits 0, the catch-up being complete. Meanwhile
+serving does not pair the semantic index: `semantic` and `hybrid` answer `503 semantic_unavailable` with `the semantic
+index is still being indexed (Qdrant status <status>); semantic and hybrid search come back when it is green`, and
+they pair by themselves on the first look after it turns green. `status` shows that reason. The second stage is not
+handled: the cache warm-up is not built, so the first ~100 searches after green take 2-3 s (under the 5 s limit);
+warm it with a few dozen searches if their latency matters.
 
 **Disk.** The catch-up checks the free-disk floor plus 25 GB of room before it writes anything (the optimizer vacuums
 the segments it rewrote, about 22% of the points a month, two at a time). The collection grows temporarily and
@@ -782,8 +807,9 @@ settles as the vacuum finishes; watch `wiki-mirror status`.
 
 ### What is not built yet
 
-* **The catch-up is not unattended.** It is run by hand after each monthly build (above); chaining it after the keyword
-  update is W3 ([ROADMAP.md](ROADMAP.md)).
+* **The catch-up's cache warm-up is not built.** The catch-up itself is unattended since 2026-12-03
+  ([D15](DECISIONS.md#d15)): it starts after each successful build and waits for the collection to turn green. The
+  first ~100 searches after that are still slow (2-3 s, above).
 * **Hybrid search is not the default.** `semantic` and `hybrid` are opt-in modes of a search ([D10](DECISIONS.md#d10)):
   `lexical` stays the default until the golden set and the fusion-weight check have run on the full index. After each
   monthly build they answer `503 semantic_unavailable` until the catch-up above has run, because the semantic index is
@@ -875,7 +901,8 @@ them:
 | `the semantic index <name> has no readable state (...)` | `state/index_semantic_<born>.json` is missing or unreadable. See the failure-modes row for "has no usable state". |
 | `the semantic index <name> is still being built (its embedding run is not done)` | Wait for the run: `wiki-mirror logs embed`. |
 | `the semantic catch-up to snapshot <T> is in progress; semantic and hybrid search come back when it finishes` | A catch-up is pending in the collection ([the monthly catch-up](#the-monthly-catch-up)): some points already hold the new month's text, so it is not served even if the keyword index is rolled back to the old snapshot. Follow it with `wiki-mirror logs embed`; if no run is going, `wiki-mirror embed-now` resumes it. Use `lexical` meanwhile. |
-| `the semantic index is of snapshot <A>, the articles served are of <B>; the semantic catch-up brings it up to date` | The intended state after each monthly build until the catch-up has run ([the monthly catch-up](#the-monthly-catch-up)). Nothing is wrong; run `wiki-mirror embed-now --dry-run`, then `wiki-mirror embed-now`. Use `lexical` meanwhile. |
+| `the semantic index is of snapshot <A>, the articles served are of <B>; the semantic catch-up brings it up to date` | The intended state after each monthly build until the catch-up has run ([the monthly catch-up](#the-monthly-catch-up)), which starts by itself after a successful build. Nothing is wrong for the first hours; if the unit did not start or stopped (`systemctl status wiki-mirror-embed`), run `wiki-mirror embed-now --dry-run`, then `wiki-mirror embed-now`. After 2 days health says `degraded`. Use `lexical` meanwhile. |
+| `the semantic index is still being indexed (Qdrant status <status>); semantic and hybrid search come back when it is green` | The catch-up is done but Qdrant's optimizer has not yet indexed the rewritten segments (about 2 hours; the embed unit stays active until it is green). Nothing to do: the index pairs by itself on the first look after the collection turns `green`. Use `lexical` meanwhile. If it stays `yellow` for more than 6 hours, see `wiki-mirror logs qdrant`. |
 | `the semantic index <name> was built with a different chunker than this code's, ...` | The code that cuts passages changed since the embedding run. Its passage numbers no longer line up, so it is refused. A catch-up refuses here too (the chunker is part of what it checks); `embed-now --full` starts a new full collection (about three days). |
 | `the embedding server is not configured (embedding_url in mirror.yaml)` | Set `embedding_url`, then `systemctl restart wiki-mirror`. |
 | `EMBEDDING_API_KEY holds a character that is not printable ASCII, so it cannot be sent; fix it in the API's mirror.env` | The key in `mirror.env` has a non-ASCII character (often a pasted smart quote or a stray byte), which an HTTP header cannot carry. Re-type the line, then `systemctl restart wiki-mirror`. The message never shows the character. |
@@ -1299,16 +1326,20 @@ answer.** A box that is down cannot push anything, so the pull catches it too.
 - the last code update is `held` (a format change needs a person's decision), `failed` or `rolled_back`;
 - code updates have been `deferred` for more than 4 days (a build or the embedding run holds the lock for about
   3 days at most);
-- a running build has not stamped its state for 12 hours.
+- a running build has not stamped its state for 12 hours;
+- the semantic index is complete but of an older snapshot than the one served, and the served one has been in place
+  for more than 2 days (`SEMANTIC_BEHIND_DAYS`; [D15](DECISIONS.md#d15)): the catch-up that starts after each build
+  did not run or did not finish. The reason names both snapshots and the days, and a box with no semantic index is
+  never degraded by it.
 
 `status` is `building` only for a first build, before anything is served: a monthly build on a serving box leaves
 it `ok`. The `degraded` causes about the update and a stalled build do not override `building` or `empty`.
 
 A `held` update keeps `status` at `degraded` every night until a person decides: accept it
 (`wiki-mirror update --accept-format-change`, then `wiki-mirror build-now`), or a later run finds nothing to hold.
-The semantic index is not part of `status`, because nothing depends on it unless a search asks for it
-([D10](DECISIONS.md#d10)); if you want to know when it pauses or fails, add a second check on `semantic.status`
-(`grey` or `red`).
+The semantic index is part of `status` only through the rule above, a catch-up that is days late, because nothing
+depends on it unless a search asks for it ([D10](DECISIONS.md#d10)); an unpaired index (still indexing after a catch-up)
+is not a fault. If you want to know when it pauses or fails, add a second check on `semantic.status` (`grey` or `red`).
 
 ## Failure modes and recovery
 

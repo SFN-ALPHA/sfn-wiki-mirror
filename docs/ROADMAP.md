@@ -15,8 +15,8 @@
 | **Alerts** | Health's `status` is the one signal: it turns `degraded` on a failed build, a stale snapshot, a held, failed or rolled-back update, a long deferral, a stalled build and the maintenance causes, and an external monitor polls it ([D12](DECISIONS.md#d12), [OPERATIONS.md](OPERATIONS.md#alerts)) | **Built 2026-11-28** (pull, not push). The operator points a monitor at health with `wiki-mirror key add monitor`. Moved up from "later" by the November failure |
 | **Annotations** | What the parser drops today, kept beside the text: links, images, references, infobox fields, tables, math, quality signals and more; article reads return them | **Planned 2026-10-19**, [below](#article-annotations-and-the-reader); missed the 2026-11-02 build, target the 2027-01-02 build (or a hand-started rebuild) |
 | **Reader** | A web portal on the LAN: search, results, article text with clickable links, and a search lab that runs one question through `lexical`, `semantic` and `hybrid` side by side | **Next** (the operator's priority, 2026-11-28). Planned 2026-10-19, [below](#part-3-the-reader); it can start against today's article reads |
-| **W2** | Semantic index, hybrid search, query-focused snippet | **In progress.** Built: the embedding run ([D7](DECISIONS.md#d7)), the `semantic` and `hybrid` search modes, opt-in with the default still `lexical` ([D10](DECISIONS.md#d10)), and the [semantic catch-up](#the-semantic-catch-up) ([D14](DECISIONS.md#d14)); the first catch-up, October to November, ran on 2026-11-29, and until a catch-up completes `semantic` and `hybrid` answer 503, which is the case from each monthly swap on. Not done: the golden-set check at full scale, the fusion-weight check, the focused snippet, and making hybrid the default. History: the cut was decided 2026-10-19 ([D5](DECISIONS.md#d5)), the first full run finished 2026-10-22, and the index moved to disk with a 24G cap on 2026-10-23 ([D8](DECISIONS.md#d8)) |
-| **W3** | Monthly in-place updates | Designed ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)). Partly built: the semantic half, the in-place catch-up ([D14](DECISIONS.md#d14)), run by hand after each build. Not started: carry-forward parse, validation, the keyword in-place apply, the audit, and running the catch-up unattended |
+| **W2** | Semantic index, hybrid search, query-focused snippet | **In progress.** Built: the embedding run ([D7](DECISIONS.md#d7)), the `semantic` and `hybrid` search modes, opt-in with the default still `lexical` ([D10](DECISIONS.md#d10)), and the [semantic catch-up](#the-semantic-catch-up) ([D14](DECISIONS.md#d14)); the first catch-up, October to November, ran on 2026-11-29, and until a catch-up completes (and Qdrant has indexed it, `green`) `semantic` and `hybrid` answer 503, which is the case from each monthly swap on. Not done: the golden-set check at full scale, the fusion-weight check, the focused snippet, and making hybrid the default. History: the cut was decided 2026-10-19 ([D5](DECISIONS.md#d5)), the first full run finished 2026-10-22, and the index moved to disk with a 24G cap on 2026-10-23 ([D8](DECISIONS.md#d8)) |
+| **W3** | Monthly in-place updates | Designed ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)). Partly built: the semantic half, the in-place catch-up ([D14](DECISIONS.md#d14)), started by itself after each successful build since 2026-12-03 ([D15](DECISIONS.md#d15); untested on the box until the 2027-01-02 build). Not started: carry-forward parse, validation, the keyword in-place apply and the audit |
 
 Until W3 lands the monthly timer runs a full keyword build beside the live collection and swaps the alias, which
 redoes everything each month. The first build was started by hand; the timer's first unattended run, on 2026-11-02,
@@ -32,7 +32,7 @@ operator's choice**: a web portal to browse the library and to try keyword, sema
 (the search lab); it needs neither annotations nor the catch-up to start; (4) the semantic catch-up, bringing the semantic index from 2026-10-01 to 2026-11-01 (its first increment, the
 store it needs, shipped 2026-11-28 as [D13](DECISIONS.md#d13); the engine and the `embed` command that calls it were
 built 2026-11-29, [D14](DECISIONS.md#d14), and its first run, October to November, ran on 2026-11-29); the next one
-follows the build of the 2026-12-01 snapshot (the timer fires 2026-12-02 05:00 UTC); while a catch-up is pending,
+follows the build of the 2026-12-01 snapshot (the timer fired 2026-12-02 05:00 UTC; that build passed, and its catch-up was started by hand on 2026-12-03; from the next build it starts by itself, [D15](DECISIONS.md#d15)); while a catch-up is pending,
 `semantic` and `hybrid` answer 503, so the search lab can try them only after it; (5) annotations, for the 2027-01-02 build, since they change the
 parser and so need a full parse; (6) the rest of W3.
 
@@ -349,7 +349,7 @@ five minutes can unload bge-m3 and let small GPUs sleep, so a resume may wait a 
 
 ### The semantic catch-up
 
-This is the semantic half of W3 (the in-place monthly update), built early and run by hand.
+This is the semantic half of W3 (the in-place monthly update), built early; run by hand until 2026-12-03, then started by itself after each build ([D15](DECISIONS.md#d15)).
 
 **Goal.** After a monthly keyword build, bring the existing semantic collection up to the new month in place,
 embedding only passages whose text changed. **Done when** the snapshot served is applied to
@@ -368,16 +368,19 @@ near their capacity. Windows now hold 1,024 vectors (2026-12-01), and a load tes
 limit. The progress line now reports the busy time of each stage, to show what bounds the next run. (2) 76% of the writes only change the article's hash; a per-passage hash would skip them (D14). (3) Qdrant
 on a 16K dataset reads 3 to 3.5 times less from disk ([OPERATIONS.md](OPERATIONS.md#memory-and-disk-guidance)). (4)
 After the apply, Qdrant's memory stays high until its optimizer finishes, and under the 24G cap every search timed out
-until the cap was raised for a while ([OPERATIONS.md](OPERATIONS.md#the-monthly-catch-up)); the catch-up should
-handle that itself before it runs unattended. (5) A finished catch-up is not yet a ready semantic search: the
-collection stayed `yellow` for about 2 hours while Qdrant indexed 3.3 million rewritten points (semantic and hybrid
-503 at 5 s throughout), and then a new question's first search took 2.4 to 3.2 s until about a hundred searches had
-warmed the cache. The catch-up should keep `semantic` out of the search modes until the collection is `green`, then
-warm it, before it reports done. The engine is
+until the cap was raised for a while ([OPERATIONS.md](OPERATIONS.md#the-monthly-catch-up)); **built 2026-12-03
+([D15](DECISIONS.md#d15)):** the embed unit borrows 4G of the build's cap for the run and gives it back. (5) A
+finished catch-up is not yet a ready semantic search: the collection stayed `yellow` for about 2 hours while Qdrant
+indexed 3.3 million rewritten points (semantic and hybrid 503 at 5 s throughout), and then a new question's first
+search took 2.4 to 3.2 s until about a hundred searches had warmed the cache. **Built 2026-12-03 (D15):** serving
+keeps `semantic` and `hybrid` out of the search modes until the collection is `green`, and the run waits for green
+before it exits. **Not built:** the cache warm-up (the first ~100 searches take 2-3 s, under the 5 s limit). The
+engine is
 `catchup.py` and `wiki-mirror embed` calls it, so `embed-now` now decides by itself: a catch-up of the existing
 collection (hours), a full run only for the first run or on `embed-now --full`. The operator runs
 `wiki-mirror embed-now --dry-run` first and reads its counts, then `wiki-mirror embed-now`
-([OPERATIONS.md](OPERATIONS.md#the-monthly-catch-up)), after each monthly build. Until a catch-up is done,
+([OPERATIONS.md](OPERATIONS.md#the-monthly-catch-up)), for a first run or when the automatic start did not
+happen (it starts by itself after each successful build since 2026-12-03, D15). Until a catch-up is done,
 `semantic` and `hybrid` answer 503, and while it runs they say the catch-up is in progress.
 
 **Plan corrections (2026-11-28) and what was built (2026-11-29):**
@@ -452,9 +455,11 @@ however many builds pass first.
    rest.* `_prune_local` also keeps the article store named by
    the semantic collection's `applied_snapshot`, so a keyword build can never delete the store that a not yet
    caught-up semantic index pairs with. The catch-up requires it.
-7. **Run by hand, as a dry run first.** After each monthly build the operator runs
+7. **Run by hand, as a dry run first; since 2026-12-03 also by itself.** The operator can run
    `wiki-mirror embed-now --dry-run`, which plans in the foreground and prints the counts without writing
-   anything, then `wiki-mirror embed-now`. W3 chains it after the keyword update so it runs unattended.
+   anything, then `wiki-mirror embed-now`. *Built 2026-12-03 ([D15](DECISIONS.md#d15)):* a successful build starts
+   the embed unit with `--catch-up-only` (`OnSuccess=`), so the monthly catch-up runs unattended; a full run is
+   still only by hand.
 
 **Cost.** Expected churn was 0.3 to 1 million passages a month ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)).
 **Measured 2026-11-28, October to November** (both stores compared page by page): 888,717 articles changed text
@@ -474,7 +479,7 @@ expected 20% to 25%.
 every `text_hash` would change and the safety valve would stop the catch-up.
 
 **Until the catch-up has run, nothing serves stale vectors.** Hybrid search switches on only when the semantic
-collection covers `applied_snapshot` (W2 item 5) and no catch-up is pending in it, so in the meantime, and while one
+collection covers `applied_snapshot` (W2 item 5), no catch-up is pending in it and Qdrant reports it `green` (D15), so in the meantime, and while one
 runs, keyword search answers alone and `semantic` and `hybrid` answer 503 with the reason.
 
 **Not yet measured (M4, on the box, with the first run):** that a moved vector read back from Qdrant equals the

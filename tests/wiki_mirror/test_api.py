@@ -48,6 +48,7 @@ from tests.fixtures.wiki_mirror_fakes import (
     FakeState,
     FakeStateStore,
     StubServed,
+    add_semantic_index,
     build_snapshot,
     index_without_store,
     make_article,
@@ -61,6 +62,7 @@ from wiki_mirror.api import (
     BUILD_STALLED_HOURS,
     MAINTENANCE_STALE_MINUTES,
     QDRANT_CRASH_REPORT_HOURS,
+    SEMANTIC_BEHIND_DAYS,
     STALE_AFTER_DAYS,
     UPDATE_DEFERRED_DAYS,
     ServiceHealth,
@@ -68,6 +70,7 @@ from wiki_mirror.api import (
     create_app,
 )
 from wiki_mirror.config import MirrorConfig
+from wiki_mirror.embed import semantic_state_file
 from wiki_mirror.keys import (
     RECHECK_SECONDS,
     ClientKeyError,
@@ -2410,3 +2413,102 @@ def test_api_article_largest_page_id_is_a_plain_404(app_factory: AppFactory) -> 
     client, _ = app_factory()
     response = client.get(f"/v1/wiki/article?page_id={MAX_PAGE_ID}", headers=_AUTH)
     assert (response.status_code, response.json()["error"]) == (404, "not_found")
+
+
+# -- a semantic index left behind shows on health ----------------------------------------------
+
+#: When the November build finished and the lexical alias moved (the build state's `updated_at`).
+_NOVEMBER_SERVED_SINCE = datetime(2026, 11, 1, 2, 0, 0, tzinfo=UTC)
+
+
+def _behind_report(
+    tmp_path: Path,
+    frozen_clock: FrozenClock,
+    elapsed: timedelta,
+    *,
+    semantic: bool = True,
+    caught_up: bool = False,
+    semantic_complete: bool = True,
+) -> dict[str, Any]:
+    """Health of a box that served October with a semantic index, then built November.
+
+    Args:
+        tmp_path: The data directory's parent.
+        frozen_clock: The holder's clock.
+        elapsed: How long after the November build finished health is asked.
+        semantic: Whether the box has a semantic index at all.
+        caught_up: Whether the semantic index was brought up to November.
+        semantic_complete: Whether the semantic index's state says its run completed.
+    """
+    server = FakeEmbeddingServer()
+    served, qdrant, settings = served_over(
+        tmp_path,
+        _articles(),
+        clock=frozen_clock.monotonic,
+        semantic=server if semantic else None,
+    )
+    november = make_snapshot("2026-11-01")
+    build_snapshot(settings, qdrant, _articles("november"), november)
+    if semantic and caught_up:
+        add_semantic_index(settings, qdrant, _articles("november"), november)
+    if semantic and not semantic_complete:
+        path = semantic_state_file(settings.data_dir, "20261001")
+        state = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps({**state, "complete": False}), encoding="utf-8")
+    stamped = _NOVEMBER_SERVED_SINCE.strftime("%Y-%m-%dT%H:%M:%SZ")
+    health = ServiceHealth(
+        settings,
+        served,
+        qdrant,
+        state_reader=FakeStateStore(FakeState(phase="serving", updated_at=stamped)).read,
+        clock=_Clock(_NOVEMBER_SERVED_SINCE + elapsed),
+    )
+    report = health()
+    served.close()
+    return report
+
+
+def test_health_semantic_index_behind_for_over_the_limit_is_degraded_and_says_why(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    report = _behind_report(
+        tmp_path, frozen_clock, timedelta(days=SEMANTIC_BEHIND_DAYS, minutes=1)
+    )
+    assert report["status"] == "degraded"
+    assert report["reasons"] == [
+        "the semantic index is of snapshot 20261001, behind the served 20261101 for "
+        f"{SEMANTIC_BEHIND_DAYS} days; see wiki-mirror status and docs/OPERATIONS.md "
+        "(the monthly catch-up)"
+    ]
+
+
+def test_health_semantic_index_behind_for_just_under_the_limit_is_ok(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    report = _behind_report(
+        tmp_path, frozen_clock, timedelta(days=SEMANTIC_BEHIND_DAYS) - timedelta(minutes=1)
+    )
+    assert (report["status"], report["reasons"]) == ("ok", [])
+
+
+def test_health_without_a_semantic_index_is_never_degraded_for_it(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    report = _behind_report(tmp_path, frozen_clock, timedelta(days=10), semantic=False)
+    assert (report["status"], report["reasons"]) == ("ok", [])
+
+
+def test_health_semantic_index_not_complete_is_never_degraded_for_being_behind(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    report = _behind_report(
+        tmp_path, frozen_clock, timedelta(days=10), semantic_complete=False
+    )
+    assert (report["status"], report["reasons"]) == ("ok", [])
+
+
+def test_health_semantic_index_current_is_ok_however_long_the_snapshot_has_served(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    report = _behind_report(tmp_path, frozen_clock, timedelta(days=10), caught_up=True)
+    assert (report["status"], report["reasons"]) == ("ok", [])

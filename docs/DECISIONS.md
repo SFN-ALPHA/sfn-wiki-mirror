@@ -24,6 +24,7 @@ only the conclusion, and say what was accepted as a cost.
 | [D12](#d12) | 2026-11-28 | Alerts are pulled: a monitor polls health, and `status` is the one signal; a bad code update, a long deferral and a stalled build now count |
 | [D13](#d13) | 2026-11-28 | The semantic index's store is kept: a build's prune also keeps the article store the semantic index is paired with |
 | [D14](#d14) | 2026-11-29 | The semantic index catches up in place, reusing vectors: a monthly run embeds only the text that is new |
+| [D15](#d15) | 2026-12-03 | The semantic catch-up runs by itself after each successful build: Qdrant's memory cap is borrowed for the run, and semantic search waits for `green` |
 
 <a id="d1"></a>
 ## D1 - 2026-10-16 - A local Wikipedia mirror
@@ -809,3 +810,57 @@ updates or re-aliases the collection (an HNSW parameter change rebuilds every se
 * **Accepted: the first run is a plan of about 30 minutes before anything is written**, and the operator runs
   `embed-now --dry-run` first to see its counts.
 * **The store of A is required** and is released by the next build's prune once `applied_snapshot` moves.
+
+<a id="d15"></a>
+## D15 - 2026-12-03 - The semantic catch-up runs by itself after each successful build
+
+**Context.** The first catch-up (2026-11-29, [D14](#d14)) ran by hand. It needed Qdrant's memory cap raised by hand
+(`systemctl set-property --runtime`), and about two hours of waiting after it finished before the collection was
+`green` and semantic search worked again. The December build (2026-12-02) passed unattended, so the one remaining
+manual step in the month was the catch-up, and nothing showed when it was forgotten.
+
+**Decision.** Three changes make the monthly catch-up run unattended. It is the update path, so it is recorded here.
+
+* **It starts by itself.** `wiki-mirror-build.service` has `OnSuccess=wiki-mirror-embed.service`; a failed or stopped
+  build starts nothing. The embed unit's default is `EMBED_ARGS=--catch-up-only`: `wiki-mirror embed
+  --catch-up-only` does a catch-up if one is due and otherwise exits 0 having started nothing (no semantic index,
+  an unfinished first run, nothing to do, no `embedding_url`). It never starts a full run, which is days of the
+  embedding server's time and stays a person's decision (`wiki-mirror embed-now`). A refusal is still exit 2, loud and
+  not retried. `embed-now` now always writes `/run/wiki-mirror/embed.args` (`EMBED_ARGS=` for a plain run,
+  `EMBED_ARGS=--full`), which overrides the default; the build unit's ExecStartPre removes a stale file so the start
+  after a build does not inherit a failed manual `--full`.
+* **Qdrant's memory cap is borrowed for the run.** The embed unit's ExecStartPre raises
+  `wiki-mirror-qdrant.service` MemoryMax from 24G to 28G (runtime only), and its last ExecStopPost puts 24G back, on
+  every stop. The 4G are the build unit's 5G, which cannot be in use: the build and the embed share the build lock.
+  After a catch-up, `catchup.wait_for_green` waits (poll 60 s, a progress line every 10 minutes, at most 6 h) until
+  the semantic collection is `green` before the process exits, so the borrowed cap and the lock are held for as long
+  as Qdrant's optimizer needs; on timeout it logs a warning and exits 0.
+* **Serving and health follow the collection's status.** `serving.py` pairs the semantic index only when Qdrant
+  reports its collection `green`; otherwise `semantic` and `hybrid` answer 503 `semantic_unavailable` with the reason
+  that the semantic index is still being indexed (Qdrant status `<status>`), and it re-pairs by itself on a later
+  look. Health gains a cause: a complete semantic index whose applied snapshot is older than the served one, with the
+  build in phase `serving` and `updated_at` more than `SEMANTIC_BEHIND_DAYS` = 2 days ago, makes status `degraded`. A
+  box with no semantic index is never degraded by it.
+
+**Alternatives considered.**
+
+* **A timer for the embed unit.** Rejected: a second schedule to keep in step with the build's, whose start date
+  moves; `OnSuccess=` fires exactly when there is something to do.
+* **A config switch to turn the automatic start on.** Rejected: a knob instead of a decision. `--catch-up-only`
+  already makes it a no-op on a box without a semantic index.
+* **Raise Qdrant's cap to 28G permanently.** Rejected: the sum of the units' caps would no longer fit 32 GB during a
+  build.
+* **Warm the page cache after green.** Not built: the first 100 or so searches after green take 2 to 3 s, under the 5 s
+  limit, and it is not worth the code. It stays on the [roadmap](ROADMAP.md#the-semantic-catch-up) as possible work.
+
+**Consequences.**
+
+* **A catch-up that stopped, was refused or failed shows on health after 2 days** (`degraded`, with the snapshots and
+  the days), where before it showed nowhere.
+* **The nightly update defers while the catch-up holds the build lock**, as before; the catch-up is hours, plus up to
+  six waiting for green.
+* **Accepted:** the embed unit runs two commands as root (`+`) that change a runtime property of the Qdrant unit.
+  Nothing is written to disk, and a reboot restores the unit file's value.
+* **Not yet proven on the box:** `OnSuccess=` and the empty `EMBED_ARGS=` override of the default are covered by the
+  deploy tests but untested on a real systemd 252 until the build of 2027-01-02. If the catch-up does not start after
+  that build, `wiki-mirror embed-now` is the fallback and health says so after 2 days.

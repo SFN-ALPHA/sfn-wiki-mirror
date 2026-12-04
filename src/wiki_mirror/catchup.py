@@ -62,6 +62,12 @@ Non-obvious constraints of the engine:
   unchanged needs no vector or payload work for search; its points keep the old `revision_id`,
   which no search path reads (the revision shown comes from the article store).
 * **Logs and errors carry counts and page ids**, never a title or text (titles are content).
+* **A finished catch-up leaves Qdrant busy, and `wait_for_green` is how the run waits it out.**
+  The rewritten segments keep Qdrant's anonymous memory near 16 GB until its optimizer has
+  indexed them (1 h 53 min on 2026-11-29), and the collection stays `yellow` meanwhile. The
+  `embed` command calls it after a catch-up that ran, so the unit that runs it still holds the
+  build lock, and the extra memory it borrowed for Qdrant, until the work is done. It never
+  changes the state file: the catch-up is complete, and a wait that times out says so and exits 0.
 
 Non-obvious constraints of `reconcile`:
 
@@ -166,6 +172,7 @@ __all__ = [
     "choose_mode",
     "reconcile",
     "run_catch_up",
+    "wait_for_green",
 ]
 
 logger = logging.getLogger("wiki_mirror.catchup")
@@ -204,6 +211,19 @@ _TRIP_FRACTION: Final = 0.60
 #: `embed._verified_checkpoint`), and a catch-up that moved `applied_snapshot` over a lost
 #: write would carry the loss into every later month. The count is taken again after the wait.
 _SETTLE_SECONDS: Final = 60.0
+
+#: Seconds between looks at the collection's status while `wait_for_green` waits: the status
+#: changes over minutes, and the call is one cheap GET.
+GREEN_POLL_SECONDS: Final = 60.0
+
+#: Seconds between progress lines of `wait_for_green`; a wait is hours, a line per poll is noise.
+GREEN_PROGRESS_SECONDS: Final = 600.0
+
+#: The longest `wait_for_green` waits, seconds. After the first catch-up (2026-11-29, 1.72M
+#: vectors embedded) Qdrant's optimizer took 1 h 53 min to index the rewritten segments, holding
+#: about 16 GB of anonymous memory meanwhile; six hours is three times that, and a collection
+#: that is still yellow then is something a person should look at, not something to wait on.
+GREEN_WAIT_SECONDS: Final = 6 * 3600.0
 
 #: Unlisted pages whose points are checked in verify (`_audit_residue`). A sample of this size
 #: finds damage on one page in a thousand with high odds and costs a few seconds.
@@ -2321,3 +2341,95 @@ async def _catch_up(
     return _report(
         ctx.state, tag, applied, header.counts, count, tuning.clock() - began, dry_run=False
     )
+
+
+# -- after the run --------------------------------------------------------------------------------
+
+
+def _collection_status(client: QdrantClient) -> str:
+    """The status word of the collection the alias `wikipedia_semantic` points at now.
+
+    Raises:
+        LookupError: The alias is not set.
+        Exception: Whatever Qdrant raises (the caller retries on the next poll).
+    """
+    name = _alias_target(client)
+    if name is None:
+        msg = "the semantic alias is not set"
+        raise LookupError(msg)
+    status = client.get_collection(collection_name=name).status
+    return str(getattr(status, "value", status))
+
+
+def wait_for_green(
+    client: QdrantClient,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    poll_seconds: float = GREEN_POLL_SECONDS,
+    progress_seconds: float = GREEN_PROGRESS_SECONDS,
+    limit_seconds: float = GREEN_WAIT_SECONDS,
+) -> bool:
+    """Wait until Qdrant reports the semantic collection `green`, or until the limit.
+
+    A catch-up rewrites segments and Qdrant's optimizer then indexes them for about two hours,
+    during which its anonymous memory stays high and the collection is `yellow` (module docstring).
+    The caller holds the build lock, so no build starts meanwhile. The wait changes nothing in
+    Qdrant, in the state file or in the change lists.
+
+    A Qdrant that does not answer (or an alias that is not set) counts as "not green yet" and is
+    asked again at the next poll, so one transient error does not end the wait; one that stays
+    unreachable ends it at the limit like a collection that stays yellow. A line with the status
+    is logged every `progress_seconds`; nothing but status words, counts and exception types.
+
+    Args:
+        client: A Qdrant client for the loopback server.
+        clock: Monotonic seconds; tests inject theirs.
+        sleep: Blocks for the given seconds; tests inject a recorder, so nothing waits for real.
+        poll_seconds: Seconds between looks at the status.
+        progress_seconds: Seconds between progress lines.
+        limit_seconds: Longest total wait.
+
+    Returns:
+        True when the collection was `green`; False when the limit passed first (a warning
+        naming the last status is logged).
+    """
+    began = last_line = clock()
+    status = "unknown"
+    failing = False
+    while True:
+        try:
+            status = _collection_status(client)
+            failing = False
+        except Exception as exc:
+            # Deliberately broad: whatever the status call raised, the answer is the same, ask
+            # again at the next poll; the limit below bounds the wait. The first failure of a
+            # streak is logged, then the progress lines carry the status.
+            status = "unknown"
+            if not failing:
+                logger.warning(
+                    "catch-up: could not read the collection's status (%s); asking again",
+                    type(exc).__name__,
+                )
+            failing = True
+        now = clock()
+        waited = now - began
+        if status == "green":
+            logger.info("catch-up: the semantic collection is green after %.0f s", waited)
+            return True
+        if waited >= limit_seconds:
+            logger.warning(
+                "catch-up: the semantic collection is still %s after %.0f s; not waiting any "
+                "longer (the catch-up itself is complete)",
+                status,
+                waited,
+            )
+            return False
+        if now - last_line >= progress_seconds:
+            last_line = now
+            logger.info(
+                "catch-up: waiting for the semantic collection to turn green: %s after %.0f s",
+                status,
+                waited,
+            )
+        sleep(min(poll_seconds, limit_seconds - waited))

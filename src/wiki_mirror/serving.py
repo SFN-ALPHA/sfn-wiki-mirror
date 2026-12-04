@@ -54,14 +54,20 @@ Non-obvious constraints:
   one has overwritten some points with the new month's text, so the collection is neither
   month whole, even if `applied_snapshot` still equals the served one); its `applied_snapshot`
   is the served store's; it was cut by this code's chunker; `embedding_url` is set; and the API's
-  `EMBEDDING_API_KEY`, if any, is printable ASCII (`query_embed.key_problem`). Otherwise `semantic`
+  `EMBEDDING_API_KEY`, if any, is printable ASCII (`query_embed.key_problem`); and Qdrant
+  reports its collection `green`. Not before: for about 2 hours after a catch-up the collection
+  is `yellow` (new segments with no HNSW graph yet), and a search over it full-scans them and
+  fails at the API's timeout. The verdict is re-judged on every look, so it pairs by itself once
+  the collection turns `green`. That is one `get_collection` call per look, which is every
+  `ALIAS_RECHECK_SECONDS` at most and on each health poll. Otherwise `semantic`
   and `hybrid` searches answer 503 `semantic_unavailable` with that reason, never keyword
   results. This matters at the monthly build: the lexical index moves to the new snapshot at
   once and the semantic one stays on the old until the catch-up (docs/ROADMAP.md), and a
   semantic hit's snippet would be cut from the wrong month's text. The pairing reads only local
   state and Qdrant and never calls the embedding server, so a down embedding server cannot
   slow a look or turn a pairing off: it fails the one search that needs it. A semantic problem
-  is not `problem`: nothing depends on the semantic index by default, so health stays `ok`.
+  is not `problem`: nothing depends on the semantic index by default. (Health's own rule for a
+  semantic index that has fallen days behind is in `api.ServiceHealth`.)
   If Qdrant cannot be asked, the previous verdict stands (as for the lexical alias).
 * **The index must have been cut by this code's chunker.** The index state a build leaves
   records `index.chunker_fingerprint()`; when the served collection's differs from the running
@@ -120,6 +126,11 @@ _CHUNKER_PROBLEM = "the served index was built with a different chunker than thi
 #: Why semantic search is off when Qdrant could not be asked about the semantic alias and there is
 #: no earlier verdict to keep.
 _SEMANTIC_QDRANT_DOWN = "Qdrant could not be asked where the semantic alias points"
+
+
+def _status_word(status: object) -> str:
+    """A Qdrant collection status as its word (`green`), whether the client's enum or a string."""
+    return str(getattr(status, "value", status))
 
 
 @dataclass(frozen=True)
@@ -520,6 +531,16 @@ class ServedSnapshot:
         key_sentence = key_problem(self._environ.get(EMBEDDING_API_KEY_ENV, "").strip())
         if key_sentence is not None:
             return key_sentence
+        # Last, so the Qdrant call is made only for an index that is otherwise usable. After a
+        # catch-up the collection stays `yellow` for about 2 hours (measured 2026-11-29): new
+        # segments have no HNSW graph yet, and a search full-scans them and times out. The
+        # verdict is not sticky: a later look that finds it `green` pairs it.
+        status = _status_word(self._client.get_collection(name).status)
+        if status != "green":
+            return (
+                f"the semantic index is still being indexed (Qdrant status {status}); "
+                "semantic and hybrid search come back when it is green"
+            )
         return _SemanticPairing(name, info.model, info.dimensions)
 
     def _swap_in(self, new: Serving) -> None:

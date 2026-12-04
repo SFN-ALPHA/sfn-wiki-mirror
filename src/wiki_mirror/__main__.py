@@ -4,13 +4,17 @@ The one entry point on the mirror's container. The monthly job runs `build` (dow
 as the `wikimirror-sync` user, which has internet but never serves; the systemd unit runs `serve` as
 `wikimirror`, which serves but has no internet. `download`, `parse` and `index` run one stage by
 hand, for resuming a stage that failed, `embed` (W2) brings the semantic collection up to the
-snapshot the keyword index serves, run by `wiki-mirror-embed.service` once a build has finished
-(`catchup.choose_mode` decides: a catch-up of the existing collection in place, which is what
+snapshot the keyword index serves, run by `wiki-mirror-embed.service` (started automatically
+after each successful build with `--catch-up-only`, or by hand with `wiki-mirror embed-now`;
+`catchup.choose_mode` decides: a catch-up of the existing collection in place, which is what
 every month after the first needs; a full embedding of every passage, for the first run or on
-`--full`; or nothing), `maintain` heals Qdrant
-(resumes paused collections, keeps the semantic collection's settings) and records what it saw,
-run every 15 minutes by `wiki-mirror-maintain.timer`, `status` shows where a build stands, and
-`key` manages the API keys of the other agents (reached as `wiki-mirror key add|list|revoke`).
+`--full`; or nothing; `--catch-up-only` does the first and otherwise exits 0 having started
+nothing, so an automatic start can never begin a days-long full run, and after a catch-up it
+waits until Qdrant has indexed the rewritten segments, `catchup.wait_for_green`), `maintain`
+heals Qdrant (resumes paused collections, keeps the semantic collection's settings) and records
+what it saw, run every 15 minutes by `wiki-mirror-maintain.timer`, `status` shows where a build
+stands, and `key` manages the API keys of the other agents (reached as
+`wiki-mirror key add|list|revoke`).
 
 Non-obvious constraints:
 
@@ -21,7 +25,10 @@ Non-obvious constraints:
   or the configuration, a missing store of the snapshot the vectors reflect, a verify that
   failed twice, or `--dry-run` where a full run would start): a restart would only refuse
   again, and a person must decide (the message names the way out, usually `embed --full`).
-  `embed --full` and `embed --dry-run` exclude each other (argparse, exit 2). Any other embed
+  `embed --full`, `embed --dry-run` and `embed --catch-up-only` exclude one another (argparse,
+  exit 2). `embed --catch-up-only` is the exception to "`embed` without `embedding_url` is exit
+  2": a box without an embedding server has no semantic index to catch up, which is a success
+  that starts nothing (exit 0), and a refusal still exits 2. Any other embed
   failure exits 1 and systemd restarts it from its checkpoint. `maintain` exits 0 whenever it
   wrote its record,
   whatever problems the record holds (they are for health to show), and 1 only when the record
@@ -89,7 +96,7 @@ from wiki_mirror.build import (
     run_parse,
     write_build_state,
 )
-from wiki_mirror.catchup import CatchUpReport, choose_mode, run_catch_up
+from wiki_mirror.catchup import CatchUpReport, choose_mode, run_catch_up, wait_for_green
 from wiki_mirror.config import (
     DEFAULT_CONFIG_PATH,
     MirrorConfig,
@@ -193,6 +200,14 @@ def main(
                 action="store_true",
                 help="plan the catch-up and print its counts; write nothing, embed nothing",
             )
+            modes.add_argument(
+                "--catch-up-only",
+                action="store_true",
+                help=(
+                    "what an automatic start runs: do a catch-up if one is due, and otherwise "
+                    "start nothing and exit 0 (never a full run, never without a semantic index)"
+                ),
+            )
     key =commands.add_parser("key", help="manage the API keys of the other agents (as root)")
     key_commands = key.add_subparsers(dest="key_command", required=True)
     key_commands.add_parser("add", help="issue a key for a new agent").add_argument("name")
@@ -218,7 +233,10 @@ def main(
         return _maintain(config, err)
     if args.command == "key":
         return _key(config, args, out, err, euid)
-    if args.command == "embed" and config.embedding_url is None:
+    # `--catch-up-only` is the automatic start after a build: on a box without an embedding
+    # server it is not a misconfiguration but a box without a semantic index, and `_embed` says so
+    # and exits 0 (a build that succeeded must not leave a failed embed unit behind).
+    if args.command == "embed" and config.embedding_url is None and not args.catch_up_only:
         err.write("wiki-mirror: embed needs embedding_url in mirror.yaml\n")
         return 2
     stages: dict[str, Callable[[MirrorConfig], object]] = {
@@ -227,7 +245,9 @@ def main(
         "index": _index,
         "build": _build,
         # The flags exist on the `embed` parser only, so they are read when that stage runs.
-        "embed": lambda cfg: _embed(cfg, out, full=args.full, dry_run=args.dry_run),
+        "embed": lambda cfg: _embed(
+            cfg, out, full=args.full, dry_run=args.dry_run, catch_up_only=args.catch_up_only
+        ),
     }
     before: BuildState | None = None
     try:
@@ -374,13 +394,32 @@ def _index(config: MirrorConfig, store_file: Path | None = None) -> int:
         store.close()
 
 
-def _embed(config: MirrorConfig, out: TextIO, *, full: bool = False, dry_run: bool = False) -> int:
+def _embed(
+    config: MirrorConfig,
+    out: TextIO,
+    *,
+    full: bool = False,
+    dry_run: bool = False,
+    catch_up_only: bool = False,
+) -> int:
     """Bring the semantic collection up to the snapshot the live lexical collection serves.
 
     `catchup.choose_mode` decides what that takes: a full embedding run (`embed.run_embed`; the
     first run, the resume of an unfinished one, or `full`), a catch-up in place
     (`catchup.run_catch_up`), or nothing. A catch-up prints one line of counts on `out` when it
     ends, so a foreground `--dry-run` shows its result; no title or text is ever printed.
+
+    After a catch-up that ran (not a dry run, not "nothing"), this waits until Qdrant reports the
+    collection `green` (`catchup.wait_for_green`, at most six hours, then a warning and the same
+    exit 0): the optimizer keeps Qdrant's memory high for about two hours after the rewrite, and
+    the unit that runs this holds the build lock and the memory it borrowed for Qdrant until then.
+
+    `catch_up_only` is what the automatic start after a build runs (the embed unit's default
+    `$EMBED_ARGS`). It starts a catch-up if one is due and otherwise nothing: with no
+    `embedding_url`, or when `choose_mode` says `full` (no semantic index yet, or an unfinished
+    full run, both of which are days of the embedding server's time that a person starts) or
+    `nothing`, it logs why and returns 0. A refusal is still an `EmbedRefused`: an automatic run
+    that hits the safety valve must fail loudly, not be skipped.
 
     The embedding key is read from the process environment here (`EMBEDDING_API_KEY`), not from
     the settings. A dry run builds no embedding client and so needs no key.
@@ -390,6 +429,8 @@ def _embed(config: MirrorConfig, out: TextIO, *, full: bool = False, dry_run: bo
         out: Where the summary line is printed.
         full: The operator asked for a full run (`embed --full`).
         dry_run: Plan the catch-up and print its counts; write nothing (`embed --dry-run`).
+        catch_up_only: Run a catch-up or nothing (`embed --catch-up-only`); excludes the two
+            above (the command line enforces it).
 
     Returns:
         The number of passages in the collection afterwards; 0 when there was nothing to do.
@@ -398,9 +439,12 @@ def _embed(config: MirrorConfig, out: TextIO, *, full: bool = False, dry_run: bo
         EmbedRefused: The run cannot go ahead and a person must decide (exit 2): a refusal of
             `choose_mode` or `run_catch_up`, or `dry_run` where a full run would start (a dry run
             of a full run would be a run).
-        EmbedError: `embedding_url` is unset, there is no lexical collection to embed from, or
-            the embedding run itself failed (see `embed.run_embed`).
+        EmbedError: `embedding_url` is unset (not with `catch_up_only`), there is no lexical
+            collection to embed from, or the embedding run itself failed (see `embed.run_embed`).
     """
+    if catch_up_only and config.embedding_url is None:
+        logger.info("embed: no embedding_url is set, so there is no semantic index to catch up")
+        return 0
     client = QdrantClient(url=config.qdrant_url, timeout=_INDEX_QDRANT_TIMEOUT_SECONDS)
     try:
         store = open_source_store(config, client)
@@ -409,6 +453,12 @@ def _embed(config: MirrorConfig, out: TextIO, *, full: bool = False, dry_run: bo
             if mode == "nothing":
                 logger.info("embed: the semantic index already reflects the served snapshot")
                 out.write(f"embed: the semantic index reflects snapshot {store.snapshot.tag}\n")
+                return 0
+            if mode == "full" and catch_up_only:
+                logger.info(
+                    "embed: no catch-up to do: the semantic index is absent or its first run "
+                    "is unfinished; `wiki-mirror embed-now` starts that run"
+                )
                 return 0
             if mode == "full":
                 if dry_run:
@@ -421,6 +471,9 @@ def _embed(config: MirrorConfig, out: TextIO, *, full: bool = False, dry_run: bo
                 return asyncio.run(_embed_async(config, store, client))
             report = asyncio.run(_catch_up_async(config, store, client, dry_run=dry_run))
             out.write(_catch_up_summary(report) + "\n")
+            if not dry_run and report.mode == "catch_up":
+                # The result is logged by the function; either way the catch-up is complete.
+                wait_for_green(client)
             return report.passages
         finally:
             store.close()

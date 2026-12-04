@@ -12,7 +12,9 @@ The semantic index is paired with the served store in the same looks: real `run_
 (collection, alias, state file) over the same snapshot, and a fake embedding server. Named here:
 no semantic alias, an unreadable or incomplete state, an index of another snapshot (the month
 after a build, until the catch-up), a catch-up still pending (unpaired even when the applied
-snapshot equals the served one, as after a keyword rollback), one cut by another chunker, no
+snapshot equals the served one, as after a keyword rollback), a collection Qdrant does not
+report `green` (yellow while it indexes after a catch-up, grey, red; paired again on a later look
+once green), one cut by another chunker, no
 `embedding_url`, a key that is not ASCII, Qdrant not answering (logged once per kind of fault, by
 the exception's type name alone), and that pairing never calls the embedding server. That the key
 and the question reach no log line is qualified on the API route, in `test_api.py`, where the
@@ -38,6 +40,7 @@ import pytest
 from qdrant_client import QdrantClient, models
 
 from tests.fixtures.clock import FrozenClock
+from tests.fixtures.qdrant_fakes import semantic_info
 from tests.fixtures.wiki_mirror_fakes import (
     EMBEDDING_URL,
     TOPIC_DIMS,
@@ -1070,6 +1073,106 @@ def test_semantic_look_failing_with_no_verdict_yet_says_semantic_is_unavailable(
     assert "could not be judged (ConnectionError); semantic and hybrid search are unavailable" in (
         caplog.text
     )
+
+
+# -- the semantic collection must be green ----------------------------------------------------
+
+
+def _report_status(
+    client: QdrantClient, monkeypatch: pytest.MonkeyPatch, statuses: dict[str, str]
+) -> None:
+    """Make Qdrant report the semantic collection's status from `statuses["semantic"]`.
+
+    The reply is the recorded semantic collection (`qdrant_fakes.semantic_info`) with that status
+    word, read on every call, so a test changes the dict to let the collection turn `green`.
+    The in-memory client always says `green`, which is why the status is faked at all.
+    """
+    real = client.get_collection
+
+    def get_collection(name: str, **kwargs: object) -> models.CollectionInfo:
+        if name.startswith("wikipedia_semantic_"):
+            return semantic_info(status=statuses["semantic"])
+        return real(name, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(client, "get_collection", get_collection)
+
+
+def _yellow_reason(status: str) -> str:
+    """What `_semantic_for` says about a collection whose Qdrant status is `status`."""
+    return (
+        f"the semantic index is still being indexed (Qdrant status {status}); "
+        "semantic and hybrid search come back when it is green"
+    )
+
+
+def test_semantic_index_yellow_in_qdrant_is_unpaired_with_the_status_in_the_reason(
+    tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served, client, config, server = _semantic_holder(tmp_path, frozen_clock)
+    _semantic_built(config, client, "october")
+    _report_status(client, monkeypatch, {"semantic": "yellow"})
+    assert _modes_and_reason(served) == (("lexical",), _yellow_reason("yellow"))
+    assert server.requests == []
+
+
+def test_semantic_index_green_in_qdrant_is_paired(
+    tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
+    _semantic_built(config, client, "october")
+    _report_status(client, monkeypatch, {"semantic": "green"})
+    assert _modes_and_reason(served) == (_ALL_MODES, None)
+
+
+def test_semantic_index_yellow_then_green_on_the_same_snapshot_is_paired_on_a_later_look(
+    tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
+    _semantic_built(config, client, "october")
+    statuses = {"semantic": "yellow"}
+    _report_status(client, monkeypatch, statuses)
+    assert _modes_and_reason(served)[0] == ("lexical",)
+    statuses["semantic"] = "green"
+    frozen_clock.advance(ALIAS_RECHECK_SECONDS + 1)
+    assert _modes_and_reason(served) == (_ALL_MODES, None)
+
+
+def test_semantic_index_green_then_yellow_is_unpaired_on_a_later_look(
+    tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
+    _semantic_built(config, client, "october")
+    statuses = {"semantic": "green"}
+    _report_status(client, monkeypatch, statuses)
+    assert _modes_and_reason(served)[0] == _ALL_MODES
+    statuses["semantic"] = "yellow"
+    frozen_clock.advance(ALIAS_RECHECK_SECONDS + 1)
+    assert _modes_and_reason(served) == (("lexical",), _yellow_reason("yellow"))
+
+
+@pytest.mark.parametrize("status", ["grey", "red"])
+def test_semantic_index_grey_or_red_in_qdrant_is_unpaired_and_names_the_status(
+    tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
+    _semantic_built(config, client, "october")
+    _report_status(client, monkeypatch, {"semantic": status})
+    assert _modes_and_reason(served) == (("lexical",), _yellow_reason(status))
+
+
+def test_qdrant_failing_to_report_the_collection_status_keeps_the_earlier_verdict(
+    tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
+    _semantic_built(config, client, "october")
+    assert _modes_and_reason(served)[0] == _ALL_MODES
+
+    def down(name: str, **kwargs: object) -> None:
+        raise ConnectionError("Qdrant is restarting")
+
+    monkeypatch.setattr(client, "get_collection", down)
+    frozen_clock.advance(ALIAS_RECHECK_SECONDS + 1)
+    assert _modes_and_reason(served)[0] == _ALL_MODES
 
 
 # -- threads ----------------------------------------------------------------------------------

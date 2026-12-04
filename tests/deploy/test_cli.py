@@ -18,12 +18,13 @@ as well as systemd's Result (and systemd's alone when the API does not answer), 
 left in progress with an idle unit and a free build lock (a real flock on a scratch lock file).
 `search` is qualified over a recording `curl`: the mode, the limit, the `--` that ends the
 options, and a service error's reason. `embed-now` is qualified over a recording `systemctl` and
-`runuser`: the plain start, `--full` (the one-line argument file the unit reads, 0644 whatever the
-umask, removed again by a plain start), `--dry-run` (the foreground plan as the sync user, the
-program's exit code passed on, no key file read, nothing started), and the refusals: a run or a
-build already going (a dry run refuses on any active state, a retry wait included), and an unknown
-or conflicting argument. The only wall clock is the child process's own, in
-"minutes ago".
+`runuser`: the plain start and `--full` (each writes the one-line argument file the unit reads,
+`EMBED_ARGS=` or `EMBED_ARGS=--full`, 0644 whatever the umask; a plain start replaces a `--full`
+one, and the unit's default without the file is `--catch-up-only`), `--dry-run` (the foreground
+plan as the sync user, the program's exit code passed on, no key file read, nothing started), and
+the refusals: a run or a build already going (a dry run refuses on any active state, a retry wait
+included), and an unknown or conflicting argument. The only wall clock is the child process's own,
+in "minutes ago".
 
 See deploy/README.md and docs/OPERATIONS.md ("The `wiki-mirror` commands").
 """
@@ -281,17 +282,35 @@ def test_cli_embed_now_full_leaves_the_file_world_readable_whatever_the_umask(
     assert Path(env["EMBED_ARGS_FILE"]).stat().st_mode & 0o777 == 0o644
 
 
-def test_cli_plain_embed_now_removes_a_flag_left_by_an_earlier_full_run(
+def test_cli_plain_embed_now_writes_an_empty_argument_that_overrides_the_units_default(
+    installed: Installed,
+) -> None:
+    log = _systemd_stubs(installed)
+    env = _embed_env(installed)
+    args_file = Path(env["EMBED_ARGS_FILE"])
+    result = installed.run("embed-now", env=env)
+    assert result.returncode == 0, result.stderr
+    # The unit's own default is `--catch-up-only`; an empty value from the file is the plain run
+    # (a catch-up, a first full run, or the resume of an unfinished one).
+    assert args_file.read_text(encoding="utf-8") == "EMBED_ARGS=\n"
+    assert args_file.stat().st_mode & 0o777 == 0o644
+    assert log.read_text(encoding="utf-8").splitlines()[-1] == (
+        "systemctl start --no-block wiki-mirror-embed.service"
+    )
+    assert "Full embedding run" not in result.stdout
+
+
+def test_cli_plain_embed_now_replaces_a_flag_left_by_an_earlier_full_run(
     installed: Installed,
 ) -> None:
     _systemd_stubs(installed)
     env = _embed_env(installed)
     args_file = Path(env["EMBED_ARGS_FILE"])
     assert installed.run("embed-now", "--full", env=env).returncode == 0
-    assert args_file.exists()
+    assert args_file.read_text(encoding="utf-8") == "EMBED_ARGS=--full\n"
     result = installed.run("embed-now", env=env)
     assert result.returncode == 0, result.stderr
-    assert not args_file.exists()
+    assert args_file.read_text(encoding="utf-8") == "EMBED_ARGS=\n"
     assert "Full embedding run" not in result.stdout
 
 
