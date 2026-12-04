@@ -15,7 +15,7 @@
 | **Alerts** | Health's `status` is the one signal: it turns `degraded` on a failed build, a stale snapshot, a held, failed or rolled-back update, a long deferral, a stalled build and the maintenance causes, and an external monitor polls it ([D12](DECISIONS.md#d12), [OPERATIONS.md](OPERATIONS.md#alerts)) | **Built 2026-11-28** (pull, not push). The operator points a monitor at health with `wiki-mirror key add monitor`. Moved up from "later" by the November failure |
 | **Annotations** | What the parser drops today, kept beside the text: links, images, references, infobox fields, tables, math, quality signals and more; article reads return them | **Planned 2026-10-19**, [below](#article-annotations-and-the-reader); missed the 2026-11-02 build, target the 2027-01-02 build (or a hand-started rebuild) |
 | **Reader** | A web portal on the LAN: search, results, article text with clickable links, and a search lab that runs one question through `lexical`, `semantic` and `hybrid` side by side | **Next** (the operator's priority, 2026-11-28). Planned 2026-10-19, [below](#part-3-the-reader); it can start against today's article reads |
-| **W2** | Semantic index, hybrid search, query-focused snippet | **In progress.** Built: the embedding run ([D7](DECISIONS.md#d7)), the `semantic` and `hybrid` search modes, opt-in with the default still `lexical` ([D10](DECISIONS.md#d10)), and the [semantic catch-up](#the-semantic-catch-up) ([D14](DECISIONS.md#d14)); the first catch-up, October to November, ran on 2026-11-29, and until a catch-up completes (and Qdrant has indexed it, `green`) `semantic` and `hybrid` answer 503, which is the case from each monthly swap on. Not done: the golden-set check at full scale, the fusion-weight check, the focused snippet, and making hybrid the default. History: the cut was decided 2026-10-19 ([D5](DECISIONS.md#d5)), the first full run finished 2026-10-22, and the index moved to disk with a 24G cap on 2026-10-23 ([D8](DECISIONS.md#d8)) |
+| **W2** | Semantic index, hybrid search, query-focused snippet | **In progress.** Built: the embedding run ([D7](DECISIONS.md#d7)), the `semantic` and `hybrid` search modes, opt-in with the default still `lexical` ([D10](DECISIONS.md#d10)), and the [semantic catch-up](#the-semantic-catch-up) ([D14](DECISIONS.md#d14)); the first catch-up, October to November, ran on 2026-11-29, and until a catch-up completes (and Qdrant has indexed it, [D17](DECISIONS.md#d17)) `semantic` and `hybrid` answer 503, which is the case from each monthly swap on. Not done: the golden-set check at full scale, the fusion-weight check, the focused snippet, and making hybrid the default. History: the cut was decided 2026-10-19 ([D5](DECISIONS.md#d5)), the first full run finished 2026-10-22, and the index moved to disk with a 24G cap on 2026-10-23 ([D8](DECISIONS.md#d8)) |
 | **W3** | Monthly in-place updates | Designed ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)). Partly built: the semantic half, the in-place catch-up ([D14](DECISIONS.md#d14)), started by itself after each successful build since 2026-12-03 ([D15](DECISIONS.md#d15); untested on the box until the 2027-01-02 build). Not started: carry-forward parse, validation, the keyword in-place apply and the audit |
 
 Until W3 lands the monthly timer runs a full keyword build beside the live collection and swaps the alias, which
@@ -273,11 +273,12 @@ with hybrid on.
    (like `enterprise.env`), never in `mirror.yaml`, a log or model context: `EMBEDDING_API_KEY` in
    `/etc/wiki-mirror/embedding.env` ([D7](DECISIONS.md#d7)). The API has its own key of the same name in `mirror.env`
    ([D10](DECISIONS.md#d10)).
-3. **Memory.** **Decided and measured 2026-10-23 ([D8](DECISIONS.md#d8)); the cap is 24G.** The cap was
+3. **Memory.** **Decided and measured 2026-10-23 ([D8](DECISIONS.md#d8)); the cap was 24G, and is 28G outside builds
+   since 2026-12-04 ([D17](DECISIONS.md#d17)): the build unit lowers it to 24G for its own run.** The cap was
    raised from 12G to 20G for a semantic index held in RAM (`MemoryMax` in `systemd/wiki-mirror-qdrant.service`;
    the box has 32 GB), and Qdrant was killed at 20G on 2026-10-23 with the graph 62% built: that layout needed about
    22.7 GB at rest. The graph and the binary copy now live on disk, and after the rebuild Qdrant's pinned memory
-   rests at 7.4-7.5 GB (the estimate was 7.0 GB). The cap is 24G, not the 14G first planned, because under cgroup v2
+   rests at 7.4-7.5 GB (the estimate was 7.0 GB). The cap is 24G (during a build), not the 14G first planned, because under cgroup v2
    the page cache of Qdrant's memory-mapped files is charged to its cgroup, so the cap is also its cache budget; 24G
    is what the API (1.5 GB), a build (5 GB), the maintenance job and the system leave on a 32 GB box. Qdrant's pinned
    memory during a monthly build, with two keyword indexes side by side, measured 13.7 GB on 2026-11-27 (the
@@ -369,12 +370,15 @@ limit. The progress line now reports the busy time of each stage, to show what b
 on a 16K dataset reads 3 to 3.5 times less from disk ([OPERATIONS.md](OPERATIONS.md#memory-and-disk-guidance)). (4)
 After the apply, Qdrant's memory stays high until its optimizer finishes, and under the 24G cap every search timed out
 until the cap was raised for a while ([OPERATIONS.md](OPERATIONS.md#the-monthly-catch-up)); **built 2026-12-03
-([D15](DECISIONS.md#d15)):** the embed unit borrows 4G of the build's cap for the run and gives it back. (5) A
+([D15](DECISIONS.md#d15)) and inverted 2026-12-04 ([D17](DECISIONS.md#d17)):** Qdrant keeps 28G outside builds and the
+build unit lowers it to 24G for its own run (D15 had the embed unit borrow 4G for the run). (5) A
 finished catch-up is not yet a ready semantic search: the collection stayed `yellow` for about 2 hours while Qdrant
 indexed 3.3 million rewritten points (semantic and hybrid 503 at 5 s throughout), and then a new question's first
-search took 2.4 to 3.2 s until about a hundred searches had warmed the cache. **Built 2026-12-03 (D15):** serving
-keeps `semantic` and `hybrid` out of the search modes until the collection is `green`, and the run waits for green
-before it exits. **Not built:** the cache warm-up (the first ~100 searches take 2-3 s, under the 5 s limit). The
+search took 2.4 to 3.2 s until about a hundred searches had warmed the cache. **Built 2026-12-03 (D15), changed
+2026-12-04 (D17):** serving keeps `semantic` and `hybrid` out of the search modes until nothing significant is left to
+index (`green`, or at most 50,000 points in unindexed segments, because on 2026-12-04 the collection stayed `yellow`
+for five more hours of vacuum with every point indexed), and the run no longer waits for green. Qdrant's optimizer
+budget went from 3 to 8 threads, one job at a time. **Not built:** the cache warm-up (the first ~100 searches take 2-3 s, under the 5 s limit). The
 engine is
 `catchup.py` and `wiki-mirror embed` calls it, so `embed-now` now decides by itself: a catch-up of the existing
 collection (hours), a full run only for the first run or on `embed-now --full`. The operator runs
@@ -479,7 +483,7 @@ expected 20% to 25%.
 every `text_hash` would change and the safety valve would stop the catch-up.
 
 **Until the catch-up has run, nothing serves stale vectors.** Hybrid search switches on only when the semantic
-collection covers `applied_snapshot` (W2 item 5), no catch-up is pending in it and Qdrant reports it `green` (D15), so in the meantime, and while one
+collection covers `applied_snapshot` (W2 item 5), no catch-up is pending in it and Qdrant has nothing significant left to index in it (D15, D17), so in the meantime, and while one
 runs, keyword search answers alone and `semantic` and `hybrid` answer 503 with the reason.
 
 **Not yet measured (M4, on the box, with the first run):** that a moved vector read back from Qdrant equals the

@@ -54,11 +54,19 @@ Non-obvious constraints:
   one has overwritten some points with the new month's text, so the collection is neither
   month whole, even if `applied_snapshot` still equals the served one); its `applied_snapshot`
   is the served store's; it was cut by this code's chunker; `embedding_url` is set; and the API's
-  `EMBEDDING_API_KEY`, if any, is printable ASCII (`query_embed.key_problem`); and Qdrant
-  reports its collection `green`. Not before: for about 2 hours after a catch-up the collection
-  is `yellow` (new segments with no HNSW graph yet), and a search over it full-scans them and
-  fails at the API's timeout. The verdict is re-judged on every look, so it pairs by itself once
-  the collection turns `green`. That is one `get_collection` call per look, which is every
+  `EMBEDDING_API_KEY`, if any, is printable ASCII (`query_embed.key_problem`); and Qdrant has
+  nothing significant left to index in it (`_unindexed_points`). Not before: for about 2 hours
+  after a catch-up the new segments have no HNSW graph yet, and a search over them full-scans
+  them and fails at the API's timeout. The rule is "no more than `_UNINDEXED_POINTS_LIMIT`
+  points in unindexed (`plain`) segments", not the collection being `green`: after the
+  catch-up of 2026-12-04 every point was indexed within the hour, yet the collection stayed
+  `yellow` for hours more because the optimizer was vacuuming old segments (rewriting those with
+  over 20% deleted points and rebuilding their graphs, one at a time), which a search does not
+  wait on. A `green` collection has nothing left to index by Qdrant's own account, so it is
+  paired without asking more; a `red` one (a failed optimizer) never is; any other (`yellow`,
+  `grey`) is judged by its segments, from Qdrant's telemetry. The verdict is re-judged on every
+  look, so it pairs by itself once the indexing is done. That is one `get_collection` call per
+  look, plus one telemetry call while the collection is not `green`, which is every
   `ALIAS_RECHECK_SECONDS` at most and on each health poll. Otherwise `semantic`
   and `hybrid` searches answer 503 `semantic_unavailable` with that reason, never keyword
   results. This matters at the monthly build: the lexical index moves to the new snapshot at
@@ -89,6 +97,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
+from typing import Any, Final
 
 import httpx
 from qdrant_client import QdrantClient
@@ -128,9 +137,90 @@ _CHUNKER_PROBLEM = "the served index was built with a different chunker than thi
 _SEMANTIC_QDRANT_DOWN = "Qdrant could not be asked where the semantic alias points"
 
 
+#: Most points the semantic collection may hold in segments with no vector index (`plain`) and
+#: still be searched. Qdrant itself leaves a segment plain while it is under `indexing_threshold`
+#: (20,000 KB of vectors, the optimizer's default in the collection's recorded configuration,
+#: `tests/fixtures/qdrant/collection_semantic_yellow.json`), about 10,000 float16 vectors of 1,024
+#: dimensions at 2 KB each, so a few such segments are normal at `green`, and a search over them is
+#: a full scan of a few tens of MB. This is the sum over all of them, with room for five at the
+#: threshold: 50,000 vectors is about 100 MB scanned a question. Past it the unindexed part is
+#: what a catch-up or a rebuild has just written (hundreds of thousands of points or more), and a
+#: search over it times out at the API's limit.
+_UNINDEXED_POINTS_LIMIT: Final = 50_000
+
+
+class _TelemetryError(Exception):
+    """Qdrant's telemetry does not say what is needed: the collection or its segments are absent."""
+
+
 def _status_word(status: object) -> str:
     """A Qdrant collection status as its word (`green`), whether the client's enum or a string."""
     return str(getattr(status, "value", status))
+
+
+def _telemetry(client: QdrantClient) -> Mapping[str, Any]:
+    """Qdrant's `GET /telemetry?details_level=3` reply as plain JSON.
+
+    The generated `service_api.telemetry` is not used: in qdrant-client 1.12 it takes no
+    `details_level` (without it the reply names no collection), and it parses the reply into
+    models of every field of the telemetry, which a server of another patch version may change.
+    This reads the one path the client's own transport already has, with its timeout and any key.
+
+    Args:
+        client: A client of a Qdrant server (not the in-memory mode, which has no telemetry).
+
+    Returns:
+        The decoded reply: `{"result": {"collections": {"collections": [...]}}, ...}`.
+    """
+    reply: Mapping[str, Any] = client.http.service_api.api_client.request(
+        type_=dict, method="GET", url="/telemetry", params={"details_level": 3}
+    )
+    return reply
+
+
+def _unindexed_points(client: QdrantClient, collection: str) -> int:
+    """How many points of `collection` sit in segments Qdrant has not built a vector index for.
+
+    Not the collection's `indexed_vectors_count`: in Qdrant 1.12.4 it includes the points an
+    optimizer has deleted but not yet vacuumed (45,262,580 indexed against 41,848,746 points on
+    the box, 2026-12-04), so it says nothing about what a search would full-scan. The segments'
+    own `segment_type` and `num_points` do: a `plain` segment has no graph and is scanned in
+    full, an `indexed` one is walked. Read from the telemetry's per-segment `info`
+    (`collections.collections[].shards[].local.segments[].info`), summed over every shard
+    held here (one, on this box).
+
+    Args:
+        client: A client of the Qdrant server.
+        collection: A concrete collection name (`wikipedia_semantic_<born>`), not an alias.
+
+    Returns:
+        The number of points in `plain` segments (a `special` segment is not counted).
+
+    Raises:
+        _TelemetryError: The reply has no such collection, no local segments for it, or not
+            the shape expected; the caller treats it like Qdrant not answering.
+        Exception: Whatever the client raises when Qdrant cannot be asked.
+    """
+    reply = _telemetry(client)
+    try:
+        entries = reply["result"]["collections"]["collections"]
+        entry = next(e for e in entries if e["id"] == collection)
+        segments = [
+            segment["info"]
+            for shard in entry["shards"]
+            if shard.get("local") is not None
+            for segment in shard["local"]["segments"]
+        ]
+        if not segments:
+            # Every collection has at least the segment it appends to: none listed means the
+            # reply carries less detail than asked for, not an index with nothing in it, and
+            # "nothing unindexed" must not be guessed from it.
+            msg = "the telemetry lists no segments of the collection"
+            raise _TelemetryError(msg)
+        return sum(int(info["num_points"]) for info in segments if info["segment_type"] == "plain")
+    except (KeyError, TypeError, StopIteration, AttributeError, ValueError) as exc:
+        msg = "the telemetry does not describe the collection's segments"
+        raise _TelemetryError(msg) from exc
 
 
 @dataclass(frozen=True)
@@ -531,16 +621,27 @@ class ServedSnapshot:
         key_sentence = key_problem(self._environ.get(EMBEDDING_API_KEY_ENV, "").strip())
         if key_sentence is not None:
             return key_sentence
-        # Last, so the Qdrant call is made only for an index that is otherwise usable. After a
-        # catch-up the collection stays `yellow` for about 2 hours (measured 2026-11-29): new
-        # segments have no HNSW graph yet, and a search full-scans them and times out. The
-        # verdict is not sticky: a later look that finds it `green` pairs it.
+        # Last, so the Qdrant calls are made only for an index that is otherwise usable. After a
+        # catch-up the new segments have no HNSW graph for about 2 hours (measured 2026-11-29),
+        # and a search full-scans them and times out. The collection is `yellow` for that and
+        # for the optimizer's vacuuming after it, which a search does not wait on (2026-12-04: 5+
+        # hours `yellow` with every point indexed), so `yellow` alone does not unpair. The
+        # verdict is not sticky: a later look that finds the indexing done pairs it.
         status = _status_word(self._client.get_collection(name).status)
-        if status != "green":
+        if status == "red":
             return (
-                f"the semantic index is still being indexed (Qdrant status {status}); "
-                "semantic and hybrid search come back when it is green"
+                f"Qdrant reports the semantic index {name} failed (status red); "
+                "semantic and hybrid search come back when it recovers"
             )
+        if status != "green":
+            # `green` is Qdrant's own "nothing left to optimize", so it needs no telemetry;
+            # anything else is judged by what is unindexed (`_unindexed_points`).
+            unindexed = _unindexed_points(self._client, name)
+            if unindexed > _UNINDEXED_POINTS_LIMIT:
+                return (
+                    f"the semantic index is still being indexed ({unindexed:,} passages not yet "
+                    "indexed); semantic and hybrid search come back when they are"
+                )
         return _SemanticPairing(name, info.model, info.dimensions)
 
     def _swap_in(self, new: Serving) -> None:

@@ -58,12 +58,8 @@ the one raised, from a builder or from a commit, and leaves no thread running an
 after it; the pages prepared ahead reach their bound and never pass it, and the builders run at the
 same time and never more than their number; a crash and a resume, and a repair, go as with one.
 
-The last group (`wait_for_green`, unit) runs the wait that follows a catch-up over a fake Qdrant
-and an injected clock and sleep that share one counter, so six hours pass in no time: it returns
-at once on `green`, polls a yellow collection every minute, logs a progress line every ten
-minutes, gives up at six hours with a warning naming the status, tolerates a transient Qdrant
-error and treats one that never answers, or an alias that is not set, like a collection that
-never turns green.
+A finished catch-up does not wait for Qdrant's optimizer (D17): there is no wait to qualify here,
+and `test_catchup_module_no_longer_has_a_wait_for_green` pins that it is gone.
 
 See docs/DESIGN.md section 12.6.
 """
@@ -91,7 +87,6 @@ import pytest
 from qdrant_client import QdrantClient, models
 from qdrant_client.http.exceptions import ResponseHandlingException
 
-from tests.fixtures.qdrant_fakes import SEMANTIC, FakeQdrant, semantic_info
 from tests.fixtures.wiki_mirror_fakes import (
     FakeSource,
     make_article,
@@ -110,7 +105,6 @@ from wiki_mirror.catchup import (
     choose_mode,
     reconcile,
     run_catch_up,
-    wait_for_green,
 )
 from wiki_mirror.config import MirrorConfig
 from wiki_mirror.embed import (
@@ -3822,136 +3816,13 @@ def test_choose_mode_a_collection_behind_the_target_is_a_catch_up(tmp_path: Path
     assert _choose(_world(tmp_path)) == "catch_up"
 
 
-# -- after the run: waiting for the collection to turn green -------------------------------------
-
-
-class _Time:
-    """A clock and a sleep that share one counter: sleeping advances time and takes none."""
-
-    def __init__(self, on_sleep: Callable[[int], None] | None = None) -> None:
-        self.now = 0.0
-        self.slept: list[float] = []
-        self._on_sleep = on_sleep
-
-    def clock(self) -> float:
-        """The injected monotonic clock."""
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        """The injected sleep: record it, advance the clock, and let the test act."""
-        self.slept.append(seconds)
-        self.now += seconds
-        if self._on_sleep is not None:
-            self._on_sleep(len(self.slept))
-
-
-class _FlakyQdrant(FakeQdrant):
-    """A `FakeQdrant` whose first `failures` descriptions of a collection raise `error`."""
-
-    def __init__(self, status: str, failures: int, error: Exception) -> None:
-        super().__init__({SEMANTIC: semantic_info(status=status)})
-        self.failures = failures
-        self.error = error
-
-    def get_collection(self, collection_name: str, **kwargs: Any) -> models.CollectionInfo:
-        """Raise the error while failures remain, then answer."""
-        if self.failures > 0:
-            self.failures -= 1
-            raise self.error
-        return super().get_collection(collection_name, **kwargs)
-
-
-def _wait(
-    client: Any, time: _Time, caplog: pytest.LogCaptureFixture, **limits: float
-) -> tuple[bool, list[str]]:
-    """Run `wait_for_green` on the injected time; return its answer and the messages it logged."""
-    with caplog.at_level(logging.INFO, logger="wiki_mirror.catchup"):
-        green = wait_for_green(client, clock=time.clock, sleep=time.sleep, **limits)
-    return green, [record.getMessage() for record in caplog.records]
+# -- after the run: nothing to wait for ----------------------------------------------------------
 
 
 @pytest.mark.unit
-def test_wait_for_green_a_green_collection_returns_at_once_without_sleeping(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    time = _Time()
-    green, messages = _wait(FakeQdrant({SEMANTIC: semantic_info(status="green")}), time, caplog)
-    assert green is True
-    assert time.slept == []
-    assert any("is green after 0 s" in message for message in messages)
-
-
-@pytest.mark.unit
-def test_wait_for_green_a_yellow_collection_is_polled_every_minute_until_it_turns_green(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    qdrant = FakeQdrant({SEMANTIC: semantic_info(status="yellow")})
-    time = _Time(lambda sleeps: qdrant.set_status(SEMANTIC, "green") if sleeps == 3 else None)
-    green, _ = _wait(qdrant, time, caplog)
-    assert green is True
-    assert time.slept == [60.0, 60.0, 60.0]
-    assert set(qdrant.described) == {SEMANTIC}  # the collection the alias points at
-
-
-@pytest.mark.unit
-def test_wait_for_green_a_collection_that_stays_yellow_times_out_with_a_warning_naming_it(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    time = _Time()
-    green, _ = _wait(FakeQdrant({SEMANTIC: semantic_info(status="yellow")}), time, caplog)
-    assert green is False
-    assert sum(time.slept) == catchup.GREEN_WAIT_SECONDS == 6 * 3600.0
-    (warning,) = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert "still yellow after 21600 s" in warning.getMessage()
-
-
-@pytest.mark.unit
-def test_wait_for_green_logs_a_progress_line_every_ten_minutes_with_the_status(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    qdrant = FakeQdrant({SEMANTIC: semantic_info(status="yellow")})
-    time = _Time(lambda sleeps: qdrant.set_status(SEMANTIC, "green") if sleeps == 35 else None)
-    _, messages = _wait(qdrant, time, caplog)
-    progress = [message for message in messages if "waiting for the semantic" in message]
-    assert [message.rsplit(" ", 2)[-2] for message in progress] == ["600", "1200", "1800"]
-    assert all("yellow" in message for message in progress)
-
-
-@pytest.mark.unit
-def test_wait_for_green_one_transient_qdrant_error_is_tolerated_and_asked_again(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    qdrant = _FlakyQdrant("green", 1, ResponseHandlingException(OSError("connection refused")))
-    time = _Time()
-    green, messages = _wait(qdrant, time, caplog)
-    assert green is True
-    assert time.slept == [60.0]
-    warnings = [m for m in messages if "could not read the collection's status" in m]
-    assert warnings == [
-        "catch-up: could not read the collection's status (ResponseHandlingException); "
-        "asking again"
-    ]
-
-
-@pytest.mark.unit
-def test_wait_for_green_a_qdrant_that_never_answers_ends_like_a_timeout_with_one_error_line(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    qdrant = _FlakyQdrant("green", 10**6, ResponseHandlingException(OSError("down")))
-    time = _Time()
-    green, messages = _wait(qdrant, time, caplog, limit_seconds=3600.0)
-    assert green is False
-    assert sum(time.slept) == 3600.0
-    # One line for the streak of errors, one for the timeout, which names the unknown status.
-    assert sum("could not read" in message for message in messages) == 1
-    assert any("still unknown after 3600 s" in message for message in messages)
-
-
-@pytest.mark.unit
-def test_wait_for_green_an_unset_alias_counts_as_not_green_yet(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    qdrant = FakeQdrant({SEMANTIC: semantic_info(status="green")}, aliases={})
-    green, _ = _wait(qdrant, _Time(), caplog, limit_seconds=300.0)
-    assert green is False
-    assert qdrant.described == []
+def test_catchup_module_no_longer_has_a_wait_for_green() -> None:
+    # Readiness is serving's decision (`serving._unindexed_points`), not a wait inside the embed
+    # unit; a wait that held the build lock and the memory borrowed for Qdrant is what D17 removed.
+    assert not hasattr(catchup, "wait_for_green")
+    assert "wait_for_green" not in catchup.__all__
+    assert not [name for name in vars(catchup) if name.startswith("GREEN_")]

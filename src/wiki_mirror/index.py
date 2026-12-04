@@ -193,6 +193,10 @@ _MAX_SEGMENT_KB: Final = 400_000
 #: full build on the mirror LXC (2026-10-17) three concurrent merges OOM-killed Qdrant at a 4 GB cap
 #: (8.7M passages) and again at 6 GB (12.8M). One at a time is slower to settle but bounds the
 #: heap by the largest single merge; set live on that collection through the API the same day.
+#: This is per collection. Across collections (two lexical ones exist side by side during the
+#: monthly build, and the semantic one is optimized meanwhile) the node-wide CPU budget in
+#: `deploy/qdrant.yaml` (`optimizer_cpu_budget`) is what keeps it to one optimization at a time:
+#: Qdrant 1.12.4 holds a CPU permit for a whole job and refuses a job its permit cannot cover.
 _MAX_OPTIMIZATION_THREADS: Final = 1
 
 #: Points per upsert call. Large enough to amortise the round trip, small enough that one

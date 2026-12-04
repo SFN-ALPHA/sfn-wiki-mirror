@@ -89,7 +89,7 @@ A separate LXC on a Proxmox host (hostname `wikipedia-mirror`) so that:
   5.1 GB of anonymous memory and rests at 4.3 GB. D7 raised Qdrant's cap from 12G to 20G for a semantic index held in
   RAM; that layout needed about 22.7 GB and Qdrant was killed at the cap on 2026-10-23, so D8 moved the semantic
   index's graph and binary copy to disk (section 12.1). Measured after that rebuild, the pinned memory rests at 7.4-7.5
-  GB, and the cap is now 24G because under cgroup v2 it is also Qdrant's page-cache budget (D8). Decision D1 chose binary quantization (about 2 GB per 13M vectors) with full-precision rescoring from disk,
+  GB, and the cap is now 28G (24G during a build) because under cgroup v2 it is also Qdrant's page-cache budget (D8, D17). Decision D1 chose binary quantization (about 2 GB per 13M vectors) with full-precision rescoring from disk,
   which keeps the searchable vectors small; they are now read from the page cache rather than pinned.
 
 ## 5. The design
@@ -205,7 +205,7 @@ step 6, D14), run by hand; [ROADMAP.md](ROADMAP.md) has the rest.
 ## 11. W0: what the box and the account turned out to be (2026-10-16)
 
 - **The container:** hostname `wikipedia-mirror`, an address reserved in the router's DHCP server, Debian 12, 6 vCPU,
-  8 GB RAM at the time, 150 GB local disk. Debian 12 ships Python 3.11 only, so the installer builds 3.13 from
+  8 GB RAM at the time (24 vCPU and 32 GB since 2026-11-27), 150 GB local disk. Debian 12 ships Python 3.11 only, so the installer builds 3.13 from
   source. Qdrant 1.12.4.
 - **The snapshot:** `enwiki_namespace_0` dated 2026-10-01, 7,338,688 records, 151 GB compressed in 435 chunks of
   236-372 MB. One chunk downloaded in 6 s and unpacks to 2.1 GB of NDJSON (HTML and wikitext per article).
@@ -388,7 +388,7 @@ bookkeeping (the remainder). Complete, it would have rested at about 22.7 GB.
   5 h 40 min, 85 segments, no restart; limited by disk, not CPU). Measured, the pinned memory is 7.4-7.5 GB for Qdrant
   plus 0.14 GB for the API. Qdrant memory-maps the files, and the page cache keeps the hot parts and gives them back
   under pressure. That cache is charged to Qdrant's cgroup, so `MemoryMax` is also its cache budget, and it was set to
-  24G (D8).
+  24G (D8); it is 28G outside builds since 2026-12-04 (D17).
 * **What it costs.** Measured on the box over loopback (`limit` 10): about 45 ms median once cached; about 0.5 to
   0.9 s the first time a query touches the files; 6 s median and 37 s worst for the first queries right after the
   rebuild. A first-time query reads about 290 MB from disk, because a search walks the graph of every one of the 85
@@ -605,7 +605,7 @@ store. Carried into W3:
 articles, 30.0 billion characters, article store 25 GB. **41,590,915 passages** (exact count, matching the
 build's log; Qdrant's approximate collection count read 41,593,444) in 43 segments, collection green, Qdrant
 storage 37 GB; 170 GB of disk free afterwards. Indexing ran at 1,150-1,500 passages/s, CPU only. Qdrant's
-anonymous memory peaked at 5.1 GB during the last merges and rests at 4.3 GB; the unit's cap was then 12G (it is 24G now, D8). Test
+anonymous memory peaked at 5.1 GB during the last merges and rests at 4.3 GB; the unit's cap was then 12G (it is 28G now, 24G during a build, D8, D17). Test
 searches put the expected article first and answer in 0.2-0.6 s through `wiki-mirror search`. Five things broke on the
 way, each fixed in the repo: the client's 5 s timeout, MemoryHigh throttling that stalled the optimizer, and three
 OOM kills from concurrent merges and oversized sparse segments (now one optimization at a time, 400 MB segments).

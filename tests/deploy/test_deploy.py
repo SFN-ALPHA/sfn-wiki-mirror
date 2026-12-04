@@ -37,6 +37,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = ROOT / "deploy"
 UNITS = DEPLOY / "systemd"
 EMBED_UNIT = "wiki-mirror-embed.service"
+BUILD_UNIT = "wiki-mirror-build.service"
 #: Every unit that runs the program (not Qdrant, not the updater).
 BOTH_UNITS = ["wiki-mirror.service", "wiki-mirror-build.service", EMBED_UNIT]
 
@@ -173,9 +174,9 @@ def _gigabytes(size: str) -> int:
     return int(size[:-1])
 
 
-def _embed_environment() -> dict[str, str]:
-    """The `Environment=` variables of the embed unit, name to value."""
-    values = [word for line in _unit(EMBED_UNIT)["Service"]["Environment"] for word in line.split()]
+def _environment(name: str) -> dict[str, str]:
+    """The `Environment=` variables of a unit, name to value."""
+    values = [word for line in _unit(name)["Service"]["Environment"] for word in line.split()]
     return dict(value.split("=", 1) for value in values)
 
 
@@ -193,40 +194,54 @@ def test_the_embed_unit_defaults_to_a_catch_up_only_start_that_embed_nows_file_o
     # The default comes first, as the file that overrides it comes last (an EnvironmentFile wins
     # over Environment= in systemd regardless; the order keeps the unit reading as it behaves).
     assert default < override
-    assert _embed_environment()["EMBED_ARGS"] == "--catch-up-only"
+    assert _environment(EMBED_UNIT)["EMBED_ARGS"] == "--catch-up-only"
 
 
-def test_the_embed_unit_borrows_qdrants_cap_for_the_run_and_restores_it_on_every_stop() -> None:
-    service = _unit(EMBED_UNIT)["Service"]
+def test_the_build_unit_lowers_qdrants_cap_for_its_run_and_restores_it_on_every_stop() -> None:
+    service = _unit(BUILD_UNIT)["Service"]
     # `set-property --runtime`: lost at a reboot, never written to the unit; `+`: as root.
     prefix = "+/usr/bin/systemctl set-property --runtime wiki-mirror-qdrant.service "
-    assert service["ExecStartPre"] == [prefix + "MemoryMax=${QDRANT_MEMORY_MAX_DURING_EMBED}"]
-    assert prefix + "MemoryMax=${QDRANT_MEMORY_MAX}" in service["ExecStopPost"]
+    lower = prefix + "MemoryMax=${QDRANT_MEMORY_MAX_DURING_BUILD}"
+    restore = prefix + "MemoryMax=${QDRANT_MEMORY_MAX}"
+    assert lower in service["ExecStartPre"]
     # ExecStopPost runs on success, failure and refusal alike; the restore is the last one, so
     # a failing earlier command cannot skip it.
-    assert service["ExecStopPost"][-1] == prefix + "MemoryMax=${QDRANT_MEMORY_MAX}"
+    assert service["ExecStopPost"] == [restore]
+    # The start line that clears the embed unit's argument file stays as it was.
+    assert "+/bin/rm -f /run/wiki-mirror/embed.args" in service["ExecStartPre"]
 
 
-def test_the_embed_units_normal_cap_equals_the_qdrant_units_own() -> None:
-    normal = _embed_environment()["QDRANT_MEMORY_MAX"]
-    assert [normal] == _unit("wiki-mirror-qdrant.service")["Service"]["MemoryMax"]
+def test_the_build_units_restored_cap_equals_the_qdrant_units_own() -> None:
+    restored = _environment(BUILD_UNIT)["QDRANT_MEMORY_MAX"]
+    assert [restored] == _unit("wiki-mirror-qdrant.service")["Service"]["MemoryMax"]
 
 
-def test_the_cap_the_embed_unit_borrows_fits_in_the_build_units_cap() -> None:
-    # A build and an embedding run share the build lock, so what the build's cap reserves is free
-    # while the embedding run holds Qdrant at the raised cap.
-    environment = _embed_environment()
-    borrowed = _gigabytes(environment["QDRANT_MEMORY_MAX_DURING_EMBED"]) - _gigabytes(
-        environment["QDRANT_MEMORY_MAX"]
+def test_the_cap_the_build_unit_takes_from_qdrant_fits_in_the_build_units_own() -> None:
+    # What a build lowers Qdrant's cap by is what its own cap reserves in the box's budget
+    # (32 GB: Qdrant 24 + build 5 + API 1.5 + maintenance 0.25 + system about 1.25).
+    environment = _environment(BUILD_UNIT)
+    lowered = _gigabytes(environment["QDRANT_MEMORY_MAX"]) - _gigabytes(
+        environment["QDRANT_MEMORY_MAX_DURING_BUILD"]
     )
-    build_cap = _gigabytes(_unit("wiki-mirror-build.service")["Service"]["MemoryMax"][0])
-    assert 0 < borrowed <= build_cap
+    build_cap = _gigabytes(_unit(BUILD_UNIT)["Service"]["MemoryMax"][0])
+    assert 0 < lowered <= build_cap
+
+
+def test_the_embed_unit_leaves_qdrants_cap_alone() -> None:
+    # D17 moved the borrow to the build: the embed run starts under Qdrant's own 28G and has no
+    # cap command, no restore and none of the variables that fed them.
+    service = _unit(EMBED_UNIT)["Service"]
+    assert "ExecStartPre" not in service
+    assert [line for line in service["ExecStopPost"] if "set-property" in line] == []
+    assert "systemctl" not in " ".join(service["ExecStopPost"])
+    assert [name for name in _environment(EMBED_UNIT) if name.startswith("QDRANT_")] == []
+    assert "QDRANT_MEMORY" not in (UNITS / EMBED_UNIT).read_text(encoding="utf-8")
 
 
 def test_a_build_start_clears_the_embed_argument_file_a_failed_manual_run_left() -> None:
     # Else a failed `embed-now --full` would hand `--full` to the automatic start after the build.
-    service = _unit("wiki-mirror-build.service")["Service"]
-    assert service["ExecStartPre"] == ["+/bin/rm -f /run/wiki-mirror/embed.args"]
+    service = _unit(BUILD_UNIT)["Service"]
+    assert service["ExecStartPre"][0] == "+/bin/rm -f /run/wiki-mirror/embed.args"
 
 
 def test_a_failed_embed_run_is_retried_every_15_minutes_a_bounded_number_of_starts() -> None:
@@ -317,8 +332,10 @@ def test_the_maintain_unit_may_reach_qdrant_on_loopback_in_the_firewall() -> Non
     assert 'oifname "lo" accept' in NFT
 
 
-def test_qdrant_is_capped_at_24g_for_the_semantic_index() -> None:
-    assert _unit("wiki-mirror-qdrant.service")["Service"]["MemoryMax"] == ["24G"]
+def test_qdrant_is_capped_at_28g_outside_a_build_for_the_semantic_index() -> None:
+    # 28G is what Qdrant gets while no build runs (page cache for semantic search, and room for
+    # the optimizer after a catch-up); the build unit lowers it to 24G for its own run.
+    assert _unit("wiki-mirror-qdrant.service")["Service"]["MemoryMax"] == ["28G"]
 
 
 # -- the firewall -----------------------------------------------------------------------------

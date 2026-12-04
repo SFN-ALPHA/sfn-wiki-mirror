@@ -3,7 +3,7 @@
 # Installed by install.sh to /etc/wiki-mirror/mirror.yaml and read by every
 # `python -m wiki_mirror` entry point (src/wiki_mirror/config.py). Every
 # field has a code default that already fits this box (paths, port 8300, loopback Qdrant,
-# 6 cores), so nothing is overridden: the file exists so there is one documented place to
+# parse workers sized for 6 cores; the box has 24 now), so nothing is overridden: the file exists so there is one documented place to
 # change a setting, and so a typo fails loudly at start (unknown keys are rejected).
 #
 # **Never put a secret here.** The bearer key is WIKI_MIRROR_API_KEY in mirror.env;
@@ -27,7 +27,7 @@
 # listen_port: 8300
 # download_concurrency: 4                   # chunks in flight (240-370 MB each)
 # monthly_chunk_budget: 1200                # free tier allows 1,500; a full pull is 435
-# parse_workers: 5                          # of 6 cores; Qdrant and the API share the sixth
+# parse_workers: 5                          # set for 6 cores (Qdrant and the API share the sixth); the box has 24 now, value unchanged pending a measurement
 # lexical_dimensions: 16777216              # 2**24, see config.py before changing
 # max_read_chars: 12000                     # a client's tool replies should stay under 12K
 # retain_snapshots: 2                       # serving + previous, on the NAS

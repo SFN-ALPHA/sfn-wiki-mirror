@@ -21,7 +21,7 @@ and the failure modes.
 ## Order of operations
 
 Sizing, in one place ([docs/SIZING.md](../docs/SIZING.md) has the arithmetic): a Debian 12 or 13 x86_64 box with
-6 vCPU (the parse stage uses 5 workers), 8 GB RAM minimum and 32 GB advised, **250 GB of fast local disk**, and
+6 vCPU or more (the parse stage uses 5 workers, a default set for 6 cores; the maintainer's box has 24), 8 GB RAM minimum and 32 GB advised, **250 GB of fast local disk**, and
 about 300 GB of bulk storage for the downloaded snapshots. Time: about 30 minutes to install, about 151 GB to
 download, about 14 hours for the first build. You also need a free Wikimedia Enterprise account
 (<https://enterprise.wikimedia.com/>; docs/OPERATIONS.md, Install step 3).

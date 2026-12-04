@@ -1,4 +1,4 @@
-# Qdrant 1.12.4 settings for the mirror's LXC (6 vCPU, 32 GB RAM, 8 GB at the least; local SSD).
+# Qdrant 1.12.4 settings for the mirror's LXC (24 vCPU, 32 GB RAM, 8 GB at the least; local SSD).
 #
 # Installed by install.sh to /etc/wiki-mirror/qdrant.yaml and read by
 # wiki-mirror-qdrant.service (`--config-path`). Only keys that differ from Qdrant's
@@ -38,14 +38,51 @@ storage:
   on_disk_payload: true
 
   performance:
-    # Search threads: 2 of 6 cores. The default (0 = all cores) is for a box that serves
+    # Search threads: 2 of 24 cores. The default (0 = all cores) is for a box that serves
     # queries alone; here a build runs on the same cores, and the API serves a handful of
-    # LAN clients, so two concurrent searches are plenty.
+    # LAN clients, so two concurrent searches are plenty. Left as it was when the box had 6
+    # cores: no search was measured waiting for a thread, so there is no number to raise it to.
     max_search_threads: 2
-    # Total CPU the segment optimizers (HNSW builds, merges) may use: 3 of 6 cores. The
-    # default (0 = cores minus one) would let indexing starve the parse workers and push
-    # optimizer memory past the box's headroom during a bulk upsert.
-    optimizer_cpu_budget: 3
+    # Total CPU the segment optimizers (HNSW builds, merges, vacuums, inverted-index builds)
+    # may use, summed over every collection: 8 of 24 cores. In Qdrant 1.12.4 this one number is
+    # both the threads of a single HNSW build and the cap on how many jobs run at once:
+    #   * A job asks for `max_indexing_threads` CPUs, or when that is 0 (the default, and what
+    #     the code leaves it at) for min(8, cores) = 8 here (`num_rayon_threads` in
+    #     lib/segment/src/index/hnsw_index/mod.rs; `thread_count_for_hnsw` in
+    #     lib/common/common/src/defaults.rs). It takes min(free budget, 8) as a permit and holds
+    #     it for the whole job, and is refused unless the permit is at least half of
+    #     min(8, budget), rounded up (`CpuBudget::try_acquire`, lib/common/common/src/cpu.rs;
+    #     `launch_optimization`, lib/collection/src/update_handler.rs).
+    #   * The permit is the size of the HNSW build's thread pool (`hnsw-build-N` threads,
+    #     `build_index`, lib/segment/src/index/hnsw_index/hnsw.rs). It sizes nothing else the job
+    #     does: copying the points into the new segment (`SegmentBuilder::update`) has no
+    #     parallelism, and the sparse inverted-index builds of the lexical collections are not
+    #     given the permit (`SegmentBuilder::build`, lib/segment/src/segment_constructor/
+    #     segment_builder.rs). Those phases hold the permit, and so the budget, without using it
+    #     (measured: the copy runs on one thread, about a quarter of an 8-thread build).
+    #   * With 8, the first job takes all 8 and a second finds none, so ONE optimization runs at
+    #     a time on the whole node, on 8 threads. Any budget from 4 to 11 does the same; 12 would
+    #     leave 4, enough for a second job. One at a time is the memory bound: the 2026-10-17
+    #     out-of-memory kill was concurrent lexical merges, each building an inverted index on
+    #     the heap (docs/DECISIONS.md D8), and the lexical and the semantic collections share
+    #     this budget (per-collection `max_optimization_threads` only caps each of them).
+    #   * Measured on 2026-12-04 with the 1.12.4 binary on a 24-core machine, 800,000 random
+    #     1024-d float16 points in one segment, the code's collection layout, HNSW switched on
+    #     afterwards: budget 3, 375 s (three `hnsw-build` threads at 100%); budget 8, 210 s (of
+    #     it about 50 s of one-thread copying, then eight threads at 6-8 cores busy). Two
+    #     collections switched on together built one after the other, never more than 8
+    #     threads; with budget 12 the second started at once, on 4.
+    #   * Before 2026-12-04 the budget was 3: still one job at a time, but on 3 threads. The
+    #     default (0 = cores minus one = 23) would run three jobs at once, which is the kill
+    #     again. Do not raise this to 12 or more without also setting `max_indexing_threads` of
+    #     every collection, lexical too, to the budget (so one job always takes all of it);
+    #     tests/deploy/test_qdrant_yaml.py holds the rule.
+    #   * 8 is also inside Qdrant's own guidance for a build, "best to keep between 8 and 16 to
+    #     prevent likelihood of building broken/inefficient HNSW graphs" (config/config.yaml,
+    #     `max_indexing_threads`). Its HNSW threads run at nice 10 (`linux_low_thread_priority`,
+    #     hnsw.rs), so searches, the API and the catch-up's builder threads win the cores they
+    #     need; 16 cores stay free.
+    optimizer_cpu_budget: 8
 
   optimizers:
     # Segments above this size are memory-mapped rather than held on the heap, so the

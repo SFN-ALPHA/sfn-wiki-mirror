@@ -10,7 +10,7 @@
 # memory-maps its segments and misbehaves on NFS (docs/DESIGN.md section 4).
 #
 # Memory: this box has 32 GB (8 GB until 2026-10-17) for Qdrant, the API (1.5 G cap) and a build
-# (5 G cap) together. MemoryMax is the hard stop that turns a runaway into a restart (Restart=on-failure) instead of
+# (5 G cap) together (the cap below is lowered for a build's run). MemoryMax is the hard stop that turns a runaway into a restart (Restart=on-failure) instead of
 # an OOM of the whole container. Qdrant's mmap pages are reclaimable page cache, and at
 # MemoryMax the kernel reclaims them first; only anonymous memory (about 1 GB while indexing)
 # can trigger the kill.
@@ -43,23 +43,34 @@
 # (2026-10-23) it rests at 7.4-7.5 GB (7.52 GB in the cgroup), under the goal of 10 GB pinned for
 # the whole mirror.
 #
-# MemoryMax is 24G, and the reason is not the pinned memory. Under cgroup v2 the page cache that
+# MemoryMax is 28G, and the reason is not the pinned memory. Under cgroup v2 the page cache that
 # Qdrant's memory-mapped files bring in is charged to this cgroup, so the cap is also Qdrant's
 # cache budget. Measured with a 26G runtime cap: memory.current sat at the cap (7.52 GB anonymous
 # plus 19.93 GB file cache), memory.events showed `max` 13693 (cache reclaimed at the cap) and
 # `oom_kill` 0. Reclaiming cache never kills, but a small cap means a small cache and slower
 # semantic search; a 14G cap would leave about 6.5 GB of cache against about 10.4 GB of graph and
 # 5.3 GB of binary copy that a search walks. The cap's job is to stop a runaway Qdrant before the
-# container runs out of memory. On a 32 GB box, 24G is what the other units' caps leave: API 1.5G,
-# build 5G, maintenance job 256M (the 2G embedding run never runs beside a build: they share the
-# build lock) and about 1.25 GB for the system. A box with less RAM lowers the cap by the
-# difference and pays in cache. The anonymous peak during a monthly build, when two keyword
-# indexes exist side by side, is an estimate (12 GB) and still to be measured. A cap set at runtime
-# with `systemctl set-property --runtime` lasts until reboot; this value applies after the next
-# install.sh run or reboot. The embedding unit does exactly that, on purpose, for the length of
-# each run: it raises this cap by 4G (borrowed from the build's 5G, which cannot run then) while a
-# catch-up's rewritten segments are indexed, and puts 24G back when it stops; its header has the
-# values, which must equal this line (tests/deploy/test_deploy.py).
+# container runs out of memory.
+#
+# It was 24G until 2026-12-04, which is what the other units' caps leave on a 32 GB box while a
+# build runs: API 1.5G, build 5G, maintenance job 256M and about 1.25 GB for the system. 28G is
+# what Qdrant gets whenever no build is running, and the build is the only job that needs 24G, so
+# the build unit lowers this cap to 24G for its own run and puts 28G back on every stop (its
+# header; the values must match this line, tests/deploy/test_deploy.py). Two reasons for 28G
+# outside a build. After a catch-up Qdrant's anonymous memory stays near 16-17 GB until its
+# optimizer has indexed and vacuumed the rewritten segments (hours: the collection was still
+# `yellow` five hours after the 2026-12-04 catch-up), and under 24G every search, keyword search
+# included, timed out on 2026-11-29; 28G absorbs it with no job holding a borrowed cap for as
+# long as the optimizer takes (D15 had the embed unit raise it and wait; D17 inverted that). And
+# the extra 4 GB is page cache for semantic search all month: its hot set is the binary copy
+# (5.7 GB) and the HNSW graph (12 GB), docs/OPERATIONS.md. The embed run (a catch-up, with its
+# own 2G cap) then sums to 28 + 2 + 1.5 + 0.25 + about 1.25 = 33 GB of caps on a 32 GB box, the
+# same over-commit D15 accepted: the process really uses a few hundred MB. A box with less RAM
+# lowers the cap by the difference and pays in cache. The anonymous peak during a monthly build,
+# when two keyword indexes exist side by side, is an estimate (12 GB) and still to be measured. A
+# cap set at runtime with `systemctl set-property --runtime` lasts until reboot, where this value
+# applies again (as after the next install.sh run): a reboot during a build restores 28G, and
+# the build, resumed, lowers it at its start.
 #
 # The maintenance job (wiki-mirror-maintain.timer) resumes a collection left paused by a restart,
 # unless its crash-loop guard holds it, and wiki-mirror status and /v1/wiki/health show Qdrant's
@@ -90,7 +101,7 @@ RestartSec=5s
 # Let it flush its WAL; a hard kill mid-write costs an index repair on the next start.
 TimeoutStopSec=120
 
-MemoryMax=24G
+MemoryMax=28G
 # Memory-mapped segments: the default file limit is far too low for a corpus this size.
 LimitNOFILE=65536
 

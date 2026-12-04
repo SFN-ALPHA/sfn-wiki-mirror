@@ -11,9 +11,10 @@
 # nothing. It is checkpointed (after every window), so a stop, a reboot or a failure resumes from
 # the last checkpoint on the next start. The lexical index keeps serving throughout; semantic and
 # hybrid search answer 503 with a plain reason while a catch-up is pending, because the collection
-# then holds both months. After a catch-up the program waits until Qdrant has indexed the
-# rewritten segments (the collection is `green` again, about two hours; at most six), and only
-# then exits, so the memory borrowed below is kept for as long as it is needed.
+# then holds both months. The run ends when the catch-up is applied and verified: it does not
+# wait for Qdrant's optimizer to index and vacuum the rewritten segments, which takes hours and
+# which serving does not wait for either (it pairs the semantic index once no significant
+# unindexed segment is left, docs/DECISIONS.md D17).
 #
 # **The one argument, `$EMBED_ARGS`, and what an automatic start may run.** The default, set
 # below, is `--catch-up-only`: do a catch-up if one is due, and otherwise start nothing and exit 0
@@ -32,22 +33,14 @@
 # next `embed-now`; the build unit clears a stale file when a build starts (its header). `--dry-run`
 # is never given here: `wiki-mirror embed-now --dry-run` runs it in the foreground.
 #
-# **Qdrant's memory cap is borrowed for the run.** After a catch-up Qdrant's anonymous memory
-# stays near 16 GB until its optimizer has indexed the rewritten segments (1 h 53 min on
-# 2026-11-29), and under the 24G cap every search, keyword search included, timed out. So
-# ExecStartPre raises wiki-mirror-qdrant.service's MemoryMax to QDRANT_MEMORY_MAX_DURING_EMBED
-# and ExecStopPost puts it back to QDRANT_MEMORY_MAX, on every stop (success, failure or refusal).
-# The two values are set once, by Environment= below, and systemd expands `${...}` in Exec lines
-# from them. It is safe because the extra 4G is borrowed from the build unit's 5G cap: a build and
-# an embedding run share the build lock and never run together, so the box's budget (the Qdrant
-# unit's header) still adds up; this unit's own 2G is headroom, its real use being a few windows
-# of vectors. The change is a runtime property (`set-property --runtime`), never written to disk,
-# so a reboot, which also ends any run, restores the unit file's value. QDRANT_MEMORY_MAX must
-# equal MemoryMax= in wiki-mirror-qdrant.service, and the difference may not exceed the build
-# unit's MemoryMax= (tests/deploy/test_deploy.py checks both). Both commands start with `+`: as
-# root and outside the sandbox, because changing a unit's properties is for root, not for this
-# unit's user. A failing command fails the start (or the stop) loudly rather than running a
-# catch-up under a cap that will time every search out.
+# **Qdrant's memory cap is not touched here.** After a catch-up Qdrant's anonymous memory stays
+# near 16-17 GB until its optimizer has indexed and vacuumed the rewritten segments, and under a
+# 24G cap every search, keyword search included, timed out (2026-11-29). Qdrant now runs at 28G
+# whenever no build does (wiki-mirror-qdrant.service; the build unit lowers it to 24G for its
+# own run), so this run starts under the larger cap and needs no command of its own. The sum of
+# the caps while it runs is Qdrant 28 + this unit 2 + API 1.5 + maintenance 0.25 + system about
+# 1.25 = 33 GB on a 32 GB box: an over-commit by design, as D15 accepted, because this process
+# really uses a few hundred MB (a few windows of vectors) and the 2G is headroom.
 #
 # Runs as `wikimirror-sync`, the identity that may reach the embedding server (nftables: the
 # server named in site.env). It reads the lexical collection's article store and writes only
@@ -103,16 +96,11 @@ User=wikimirror-sync
 Group=wikimirror
 WorkingDirectory=/var/lib/wiki-mirror
 EnvironmentFile=-/etc/wiki-mirror/embedding.env
-# What a start with no argument file runs: a catch-up or nothing (see the header). The same
-# two values, and only here, drive the cap borrowed from the build below.
+# What a start with no argument file runs: a catch-up or nothing (see the header).
 Environment=EMBED_ARGS=--catch-up-only
-Environment=QDRANT_MEMORY_MAX=24G QDRANT_MEMORY_MAX_DURING_EMBED=28G
 # `embed-now`'s argument, always written by it (`EMBED_ARGS=` or `EMBED_ARGS=--full`); it
 # overrides the default above. Absent means the default.
 EnvironmentFile=-/run/wiki-mirror/embed.args
-# `+`: as root and outside the sandbox. systemd expands `${VAR}` of the unit's own environment
-# in Exec lines (the header).
-ExecStartPre=+/usr/bin/systemctl set-property --runtime wiki-mirror-qdrant.service MemoryMax=${QDRANT_MEMORY_MAX_DURING_EMBED}
 ExecStart=/opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror embed $EMBED_ARGS
 # Forget the argument file once a run has succeeded, so the next start (the one after the next
 # build) is a catch-up only again, not another three days. `+`: as root and outside the sandbox
@@ -122,9 +110,6 @@ ExecStart=/opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror embed $EMBED_ARGS
 # runs with the same argument again), and so does a refusal (exit 2): the next `embed-now`
 # rewrites it, and the next build's start clears it (its header).
 ExecStopPost=+/bin/sh -c 'if [ "$$SERVICE_RESULT" = success ]; then rm -f /run/wiki-mirror/embed.args; fi'
-# Put Qdrant's cap back on every stop, whatever the result. Last, so that no earlier command's
-# failure can skip it.
-ExecStopPost=+/usr/bin/systemctl set-property --runtime wiki-mirror-qdrant.service MemoryMax=${QDRANT_MEMORY_MAX}
 # Group-readable output (the API user is in group wikimirror), nothing for anyone else.
 UMask=0027
 

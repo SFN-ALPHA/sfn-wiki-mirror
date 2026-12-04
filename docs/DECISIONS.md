@@ -24,8 +24,9 @@ only the conclusion, and say what was accepted as a cost.
 | [D12](#d12) | 2026-11-28 | Alerts are pulled: a monitor polls health, and `status` is the one signal; a bad code update, a long deferral and a stalled build now count |
 | [D13](#d13) | 2026-11-28 | The semantic index's store is kept: a build's prune also keeps the article store the semantic index is paired with |
 | [D14](#d14) | 2026-11-29 | The semantic index catches up in place, reusing vectors: a monthly run embeds only the text that is new |
-| [D15](#d15) | 2026-12-03 | The semantic catch-up runs by itself after each successful build: Qdrant's memory cap is borrowed for the run, and semantic search waits for `green` |
+| [D15](#d15) | 2026-12-03 | The semantic catch-up runs by itself after each successful build: Qdrant's memory cap is borrowed for the run, and semantic search waits for `green` (the borrow and the wait superseded by D17) |
 | [D16](#d16) | 2026-12-03 | The catch-up writes kept payloads by page, keeps legacy points legacy, and prepares pages in parallel |
+| [D17](#d17) | 2026-12-04 | Semantic search is ready when nothing significant is left to index; Qdrant keeps 28G outside builds; the optimizer gets 8 threads |
 
 <a id="d1"></a>
 ## D1 - 2026-10-16 - A local Wikipedia mirror
@@ -336,7 +337,8 @@ on purpose: the operator has looked. The 90% is a judgment, the line health alre
   the code**: a changed layout constant starts a rebuild of the semantic collection on each box's next maintenance run
   after the code update (hours of disk work, search unaffected). Unlike a change to `deploy/FORMAT`, nothing holds
   such an update back; a hold like that is a possible follow-up.
-* **Qdrant's memory cap is 24G, and the page cache counts against it.** Under cgroup v2 the cache that Qdrant's
+* **Qdrant's memory cap is 24G, and the page cache counts against it.** *(Amended 2026-12-04 by [D17](#d17): 24G
+  applies during a build only; outside builds the cap is 28G.)* Under cgroup v2 the cache that Qdrant's
   memory-mapped files bring in is charged to its cgroup, so `MemoryMax` is also its cache budget. Measured under a 26G
   runtime cap: `memory.current` 27.91 GB, equal to the cap (anonymous 7.52 GB plus file 19.93 GB, of which 16.06 GB
   mapped); `memory.events` showed `max` 13693 (the cgroup reached its cap and reclaimed cache that often), `oom` 0 and
@@ -396,14 +398,16 @@ top.
 merge_optimizer.rs`, `check_condition`, at tag v1.12.4): when a collection has more segments than
 `default_segment_number`, the optimizer merges its smallest segments, at least 3 at a time, as long as their
 cumulative vector size stays under `max_segment_size`. `default_segment_number` 0 means automatic: the CPU count
-clamped to 2..8, which is 6 on the reference box's six cores. With a 10 GB cap about 9 one-GB segments go into each
+clamped to 2..8, which was 6 on the reference box's six cores at the time (8 since it has 24). With a 10 GB cap about 9 one-GB segments go into each
 merge, and merging stops once the three smallest left exceed the cap, at about 10 or 11 segments in all. Each query
 then walks about 8 times fewer graphs and does about 8 times fewer rescoring reads, if the page faults scale with the
 segment count as measured above. **That is an expectation, to be measured after the merge, not asserted.**
 
 Each merge writes the new segment before it deletes the old ones, and builds the new segment's HNSW graph on the
 heap. The measured links file is about 251 bytes a point, so about 1.26 GB for a 5.0M-point segment.
-`SEMANTIC_OPTIMIZATION_THREADS` is 2, so two merges run at once.
+`SEMANTIC_OPTIMIZATION_THREADS` is 2, so two merges were expected to run at once. *(Corrected 2026-12-04, [D17](#d17):
+Qdrant's optimizer CPU budget admits one optimization job at a time across the node, so they never did. The
+figures below for two merges at once are an upper bound.)*
 
 **Alternatives considered.**
 
@@ -424,7 +428,8 @@ heap. The measured links file is about 251 bytes a point, so about 1.26 GB for a
   search graph") while it runs, and the job records an `applied_settings` action with the change text
   (`segment size cap: 1000000 KB -> 10000000 KB`) when it starts it. Every box that runs the code applies it on its
   next maintenance run after the update, as for any layout constant (D8).
-* **Transient disk of about 25 GB and heap of about 2.5 GB.** Two merges at once, each writing a segment of up to
+* **Transient disk of about 25 GB and heap of about 2.5 GB, as an upper bound.** *(The node runs one merge at a
+  time, see the correction above; the job's guard still reserves room for two.)* Two merges at once, each writing a segment of up to
   10,000,000 KiB x 1.27 (about 12.1 GB) before it deletes its inputs, is 2 x 10,000,000 KiB x 1.27 = 24.2 GB (of 1024
   cubed bytes, the unit the job's disk check uses), rounded up to 25. The job derives this from the constants
   (`SEMANTIC_OPTIMIZATION_THREADS` x `SEMANTIC_MAX_SEGMENT_KB` x 1024 x `SEGMENT_DISK_FACTOR`) and holds a rebuild
@@ -832,13 +837,15 @@ manual step in the month was the catch-up, and nothing showed when it was forgot
   not retried. `embed-now` now always writes `/run/wiki-mirror/embed.args` (`EMBED_ARGS=` for a plain run,
   `EMBED_ARGS=--full`), which overrides the default; the build unit's ExecStartPre removes a stale file so the start
   after a build does not inherit a failed manual `--full`.
-* **Qdrant's memory cap is borrowed for the run.** The embed unit's ExecStartPre raises
+* **Qdrant's memory cap is borrowed for the run.** *(Superseded 2026-12-04 by [D17](#d17): Qdrant keeps 28G outside
+  builds, the build lowers it to 24G, and the wait for green below is gone.)* The embed unit's ExecStartPre raises
   `wiki-mirror-qdrant.service` MemoryMax from 24G to 28G (runtime only), and its last ExecStopPost puts 24G back, on
   every stop. The 4G are the build unit's 5G, which cannot be in use: the build and the embed share the build lock.
   After a catch-up, `catchup.wait_for_green` waits (poll 60 s, a progress line every 10 minutes, at most 6 h) until
   the semantic collection is `green` before the process exits, so the borrowed cap and the lock are held for as long
   as Qdrant's optimizer needs; on timeout it logs a warning and exits 0.
-* **Serving and health follow the collection's status.** `serving.py` pairs the semantic index only when Qdrant
+* **Serving and health follow the collection's status.** *(The "only when green" rule was superseded 2026-12-04 by
+  [D17](#d17): it pairs when nothing significant is left to index; the reason text changed too.)* `serving.py` pairs the semantic index only when Qdrant
   reports its collection `green`; otherwise `semantic` and `hybrid` answer 503 `semantic_unavailable` with the reason
   that the semantic index is still being indexed (Qdrant status `<status>`), and it re-pairs by itself on a later
   look. Health gains a cause: a complete semantic index whose applied snapshot is older than the served one, with the
@@ -852,7 +859,7 @@ manual step in the month was the catch-up, and nothing showed when it was forgot
 * **A config switch to turn the automatic start on.** Rejected: a knob instead of a decision. `--catch-up-only`
   already makes it a no-op on a box without a semantic index.
 * **Raise Qdrant's cap to 28G permanently.** Rejected: the sum of the units' caps would no longer fit 32 GB during a
-  build.
+  build. *(Done in [D17](#d17) with the build unit lowering it to 24G for its own run.)*
 * **Warm the page cache after green.** Not built: the first 100 or so searches after green take 2 to 3 s, under the 5 s
   limit, and it is not worth the code. It stays on the [roadmap](ROADMAP.md#the-semantic-catch-up) as possible work.
 
@@ -955,4 +962,86 @@ was busy about 45 s of every minute, with the rest of the box about 85% idle. Th
   costs the per-point writes this decision exists to avoid.
 * **`build` in the progress line changed meaning:** it is now the wall seconds the apply loop waited for the next
   window, not the busy time of one builder.
-* **Not yet measured on the box:** the combined effect. The paused catch-up resumes on this code.
+* **Not yet measured on the box:** the combined effect. The paused catch-up resumes on this code. *(Measured the next
+  day: see [D17](#d17) and [OPERATIONS.md](OPERATIONS.md#the-monthly-catch-up).)*
+
+<a id="d17"></a>
+## D17 - 2026-12-04 - Semantic search is ready when nothing significant is left to index; Qdrant keeps 28G outside builds; the optimizer gets 8 threads
+
+**Context.** The resumed November to December catch-up ran on [D16](#d16)'s code (2026-12-03 23:11 to 2026-12-04
+01:18): apply and verify took about 2 hours at 1,470-1,660 passages/s, paced now by the embedding cluster at about 240
+passages/s embedded (its ceiling, measured in the 2026-12-01 load test). Then the collection stayed `yellow` for about 5
+hours more (01:18 to about 06:20) while Qdrant **vacuumed**: it rewrites a segment with more than 20% deleted points and
+rebuilds its HNSW graph, 34 to 77 minutes a segment, one at a time. Every point was already indexed, so a search would
+have been fast, but [D15](#d15) paired the semantic index only at `green`, so semantic and hybrid search were off the
+whole time for nothing. At the 6-hour wait limit the embed unit would also have restored Qdrant to 24G with its
+anonymous memory at 17.5 GB, the condition of 2026-11-29 in which every search timed out. Three findings, one change
+each.
+
+* **Where the deleted points came from.** In Qdrant 1.12.4 a set-payload on a point in an optimized (non-appendable)
+  segment is applied in place only if the payload touches no indexed field; otherwise the whole point, vector
+  included, is copied to an appendable segment and the old one deleted (`segment_holder.rs`
+  `apply_points_with_conditional_move`, v1.12.4 lines about 570-625; `segments_updater.rs` `set_payload`, about
+  181-204). The catch-up's old full-payload keep updates included the indexed `page_id`, so about 6 million kept points
+  in November and about 0.6 million at the start of this run were copied: the deleted points the vacuum then cleaned up.
+  D16's keep updates send only the changed keys, never `page_id`, so they are applied in place.
+* **What the optimizer's CPU budget does.** From Qdrant 1.12.4's source (cited in `deploy/qdrant.yaml`): an
+  optimization job asks for `min(8, cores)` threads, the budget admits a job only if it gets at least half of that, and
+  the permit is held for the whole job. So `optimizer_cpu_budget: 3` (sized for the 6 vCPUs the box had before
+  2026-11-27; it has 24 cores now) and a budget of 8 both admit **one job at a time across the node**, while one HNSW
+  build got 3 threads and now gets 8. Measured locally (Qdrant 1.12.4, 800,000 1,024-dimension float16 points, one
+  segment): 375 s down to 210 s (the HNSW phase about 325 s down to about 155 s, 2.1 times; a copy phase of about 50 s
+  is single-threaded and fixed).
+
+**Decision.** Three parts.
+
+1. **Readiness is "nothing significant left to index".** `serving.py` pairs the semantic index when Qdrant reports
+   `green`, or, when the collection is not green (`yellow`, `grey`), when the points in `plain` (unindexed) segments,
+   read from `GET /telemetry?details_level=3`, are at most 50,000 (`_UNINDEXED_POINTS_LIMIT`). Qdrant's
+   `indexing_threshold` of 20,000 KB is about 10,000 float16 1,024-dimension vectors, so small plain tails are normal at
+   `green`; 50,000 allows about five of them, about 100 MB scanned a question. `red` unpairs. The reasons are "the
+   semantic index is still being indexed (<n> passages not yet indexed); semantic and hybrid search come back when they
+   are", and, for `red`, "Qdrant reports the semantic index <name> failed (status red); semantic and hybrid search come
+   back when it recovers". The collection's `indexed_vectors_count` is not used: it counts points the vacuum has deleted
+   but not yet removed (45,262,580 against 41,848,746 points on 2026-12-04). The fixture is recorded from the box
+   (`tests/fixtures/qdrant/telemetry_semantic_green.json`).
+2. **The memory borrow is inverted and the catch-up's wait is gone.** Qdrant's `MemoryMax` is **28G**. The build unit
+   lowers it to 24G at runtime for its run and restores 28G on every stop; the build is the only job whose budget needs
+   it (Qdrant 24 + build 5 + API 1.5 + maintenance 0.25 + system about 1.25 on 32 GB). The embed unit no longer touches
+   the cap, and `catchup.wait_for_green` is deleted: the process exits when verify and settle are done and the lock is
+   free. Semantic search gets about 4 GB more page cache all month.
+3. **The optimizer's CPU budget goes from 3 to 8** (`deploy/qdrant.yaml`), so one HNSW build uses 8 threads; the
+   node still runs one optimization job at a time, which is the memory guard for the lexical merges.
+
+**Alternatives considered.**
+
+* **Keep waiting for green.** Rejected: hours of needless semantic downtime every month, measured above.
+* **Keep the embed-unit borrow, with a memory-aware restore.** Rejected: more moving parts (a restore that must read
+  Qdrant's memory and decide) for no benefit once Qdrant can keep 28G outside builds.
+* **Raise the CPU budget to 12, or to `0` (auto).** Rejected: 12 admits two jobs at once and auto three, which is the
+  2026-10-17 kill (parallel lexical merges ran Qdrant out of memory).
+* **Set `max_indexing_threads` per collection for 12 or more threads.** Rejected: poor scaling past 8 was measured, and
+  Qdrant advises 8 to 16.
+* **Wait for the optimizer to be idle, not for the plain points.** Rejected: that is `green`, with its hours.
+
+**Consequences.**
+
+* **Monthly churn should fall from about 19% to about 5% of the collection.** Predicted from the source above, to be
+  measured on the January run (2027-01-02); until then it is a prediction.
+* **[D15](#d15) is superseded in three parts:** the embed unit's borrow of 4G, the wait of up to 6 hours, and "pairs
+  only when green". The rest of D15 stands.
+* **[D9](#d9) is corrected:** `SEMANTIC_OPTIMIZATION_THREADS = 2` never ran two merges at once, because
+  the budget (3, now 8) admits one job; the transient disk and heap figures for two merges are an upper bound that was
+  never reached.
+* **Accepted: the sum of the caps is 33 GB during an embed run** (Qdrant 28 + embed 2 + API 1.5 + maintenance 0.25 +
+  system about 1.25) on a 32 GB box, as D15 accepted. The embed run's memory is small in practice and a cap is a limit,
+  not a use; Qdrant's anonymous memory was about 17 GB.
+* **A build that starts while an embed run holds the lock** lowers Qdrant to 24G for the seconds before it exits 1 and
+  restores 28G. Harmless at about 17 GB of anonymous memory.
+* **A runtime override left by D15's embed unit** on the box holds Qdrant at 24G until a reboot or the next build's
+  restore. The operator sets 28G once after deploying ([OPERATIONS.md](OPERATIONS.md#the-qdrant-memory-cap)).
+* **Deploying the budget needs a Qdrant restart** and an edit of the box's `/etc/wiki-mirror/qdrant.yaml`:
+  `install.sh` never overwrites an edited config, and `--adopt-config` would replace `mirror.yaml` too
+  ([OPERATIONS.md](OPERATIONS.md#changing-qdrants-configuration)).
+* **Known wording gap:** `wiki-mirror status` still words a `yellow` collection as "building its search graph", even
+  when search is on.

@@ -206,6 +206,10 @@ SEGMENT_DISK_FACTOR: Final = 1.27
 #: each graph build holds only its own segment's graph on the heap (about 120 MB for a
 #: 470,000-point segment), and they halve the time a rebuild takes. The 2026-10-23 out-of-memory
 #: kill happened with one thread, on the in-RAM graph layout this replaced. docs/DECISIONS.md D8.
+#: This is a ceiling per collection, and the node-wide CPU budget (`optimizer_cpu_budget` in
+#: `deploy/qdrant.yaml`) is lower: it admits one job at a time across all collections, measured
+#: on 2026-12-04, so in practice the semantic collection's jobs run one after another, each on
+#: eight threads (`SEMANTIC_HNSW` leaves `max_indexing_threads` unset on purpose).
 SEMANTIC_OPTIMIZATION_THREADS: Final = 2
 
 #: HNSW once the load is done: Qdrant's own defaults (`m=16`, `ef_construct=100`), the setting
@@ -215,6 +219,11 @@ SEMANTIC_OPTIMIZATION_THREADS: Final = 2
 #: RAM back under pressure (docs/DECISIONS.md D8). Semantic search latency on this layout was
 #: measured once the rebuild had finished (D8), and the cost that D9 attacks with the segment cap
 #: was measured on it. The maintenance job keeps the live collection equal to this value.
+#: `max_indexing_threads` is left unset (0) on purpose: Qdrant 1.12.4 then asks for
+#: `min(8, cores)` threads per build (`thread_count_for_hnsw`, `lib/common/common/src/defaults.rs`),
+#: which is 8 here, and `optimizer_cpu_budget` in `deploy/qdrant.yaml` is sized to that. Setting
+#: it would change how many jobs the budget admits at once, and the maintenance job does not
+#: compare it.
 SEMANTIC_HNSW: Final = models.HnswConfigDiff(m=16, ef_construct=100, on_disk=True)
 
 #: The binary-quantized copy of the vectors: held on disk too (`always_ram=False`), for the same

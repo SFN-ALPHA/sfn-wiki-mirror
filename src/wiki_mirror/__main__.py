@@ -9,8 +9,7 @@ after each successful build with `--catch-up-only`, or by hand with `wiki-mirror
 `catchup.choose_mode` decides: a catch-up of the existing collection in place, which is what
 every month after the first needs; a full embedding of every passage, for the first run or on
 `--full`; or nothing; `--catch-up-only` does the first and otherwise exits 0 having started
-nothing, so an automatic start can never begin a days-long full run, and after a catch-up it
-waits until Qdrant has indexed the rewritten segments, `catchup.wait_for_green`), `maintain`
+nothing, so an automatic start can never begin a days-long full run), `maintain`
 heals Qdrant (resumes paused collections, keeps the semantic collection's settings) and records
 what it saw, run every 15 minutes by `wiki-mirror-maintain.timer`, `status` shows where a build
 stands, and `key` manages the API keys of the other agents (reached as
@@ -96,7 +95,7 @@ from wiki_mirror.build import (
     run_parse,
     write_build_state,
 )
-from wiki_mirror.catchup import CatchUpReport, choose_mode, run_catch_up, wait_for_green
+from wiki_mirror.catchup import CatchUpReport, choose_mode, run_catch_up
 from wiki_mirror.config import (
     DEFAULT_CONFIG_PATH,
     MirrorConfig,
@@ -409,10 +408,11 @@ def _embed(
     (`catchup.run_catch_up`), or nothing. A catch-up prints one line of counts on `out` when it
     ends, so a foreground `--dry-run` shows its result; no title or text is ever printed.
 
-    After a catch-up that ran (not a dry run, not "nothing"), this waits until Qdrant reports the
-    collection `green` (`catchup.wait_for_green`, at most six hours, then a warning and the same
-    exit 0): the optimizer keeps Qdrant's memory high for about two hours after the rewrite, and
-    the unit that runs this holds the build lock and the memory it borrowed for Qdrant until then.
+    A catch-up ends when its points are written and verified; it does not wait for Qdrant's
+    optimizer to finish indexing and vacuuming the rewritten segments. Serving pairs the semantic
+    index as soon as no significant unindexed segment is left (`serving._unindexed_points`), and
+    Qdrant's own cap (28G outside a build, `wiki-mirror-qdrant.service`) absorbs the memory the
+    optimizer holds meanwhile.
 
     `catch_up_only` is what the automatic start after a build runs (the embed unit's default
     `$EMBED_ARGS`). It starts a catch-up if one is due and otherwise nothing: with no
@@ -471,9 +471,6 @@ def _embed(
                 return asyncio.run(_embed_async(config, store, client))
             report = asyncio.run(_catch_up_async(config, store, client, dry_run=dry_run))
             out.write(_catch_up_summary(report) + "\n")
-            if not dry_run and report.mode == "catch_up":
-                # The result is logged by the function; either way the catch-up is complete.
-                wait_for_green(client)
             return report.passages
         finally:
             store.close()

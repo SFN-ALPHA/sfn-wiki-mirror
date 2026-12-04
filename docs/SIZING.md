@@ -89,13 +89,14 @@ merge has finished (10 segments); the final on-disk figure is not yet recorded.
   of anonymous memory in the cgroup; the estimate had been 7.0 GB), and 0.14 GB for the API. The goal, a mirror whose
   pinned memory stays under 10 GB, is met. Before the change the pinned memory was 19.2 GB with the rebuild 62% done,
   and the full in-RAM layout was projected at about 22.7 GB.
-- Qdrant's cap is **24G**, and it is a cache budget as much as a safety limit: under cgroup v2 the page cache of
+- Qdrant's cap is **28G** (**24G** while a build runs, [D17](DECISIONS.md#d17)), and it is a cache budget as much as a safety limit: under cgroup v2 the page cache of
   Qdrant's memory-mapped files is charged to its cgroup. Measured under a 26G cap, the cgroup sat at the cap (7.52 GB
   anonymous plus 19.93 GB of file cache) and reclaimed cache 13,693 times without a kill. A smaller cap means a
   smaller cache and slower semantic search: a 14G cap would leave about 6.5 GB of cache, less than the graph (about
   10.4 GB) and the binary copy (about 5.3 GB) that a search walks. On a 32 GB host 24G is what the other units' caps
-  leave (API 1.5G, build 5G, maintenance job 256M, about 1.25 GB for the system; the 2G embedding run never runs beside
-  a build). A host with less RAM lowers the cap by the difference and pays in cache. Qdrant's pinned memory during a
+  leave while a build runs (API 1.5G, build 5G, maintenance job 256M, about 1.25 GB for the system; the 2G embedding
+  run never runs beside a build), so the build unit lowers the cap to 24G for its run and 28G applies the rest of the
+  month. A host with less RAM lowers the cap by the difference and pays in cache. Qdrant's pinned memory during a
   monthly build, when two keyword indexes exist side by side, measured 13.7 GB of anonymous memory on 2026-11-27 (the
   estimate was 12 GB), with a cgroup peak of 16.8 GB including page cache ([D11](DECISIONS.md#d11)).
 

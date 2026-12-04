@@ -13,8 +13,14 @@ The semantic index is paired with the served store in the same looks: real `run_
 no semantic alias, an unreadable or incomplete state, an index of another snapshot (the month
 after a build, until the catch-up), a catch-up still pending (unpaired even when the applied
 snapshot equals the served one, as after a keyword rollback), a collection Qdrant does not
-report `green` (yellow while it indexes after a catch-up, grey, red; paired again on a later look
-once green), one cut by another chunker, no
+report `red`, or one with more than `_UNINDEXED_POINTS_LIMIT` points in unindexed (`plain`)
+segments by Qdrant's telemetry (a real reply from the box, `tests/fixtures/qdrant/
+telemetry_semantic_green.json`, with variants derived from it by changing named segments;
+judged by its segments, not by `yellow` or `grey`: `yellow` with
+every large segment indexed is paired, as when the optimizer is vacuuming; `green` is paired
+without asking for segments; the count in the reason; paired again on a later look once the
+indexing is done; a telemetry that fails, or that does not describe the collection, keeps the
+earlier verdict), one cut by another chunker, no
 `embedding_url`, a key that is not ASCII, Qdrant not answering (logged once per kind of fault, by
 the exception's type name alone), and that pairing never calls the embedding server. That the key
 and the question reach no log line is qualified on the API route, in `test_api.py`, where the
@@ -29,18 +35,21 @@ See docs/DESIGN.md sections 5, 6 and 12 (docs/DECISIONS.md D2).
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import sqlite3
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
+import httpx
 import pytest
 from qdrant_client import QdrantClient, models
 
 from tests.fixtures.clock import FrozenClock
-from tests.fixtures.qdrant_fakes import semantic_info
+from tests.fixtures.qdrant_fakes import SEMANTIC, recorded_bytes, semantic_info
 from tests.fixtures.wiki_mirror_fakes import (
     EMBEDDING_URL,
     TOPIC_DIMS,
@@ -1075,89 +1084,363 @@ def test_semantic_look_failing_with_no_verdict_yet_says_semantic_is_unavailable(
     )
 
 
-# -- the semantic collection must be green ----------------------------------------------------
+# -- the semantic collection must have nothing significant left to index -----------------------
 
 
-def _report_status(
-    client: QdrantClient, monkeypatch: pytest.MonkeyPatch, statuses: dict[str, str]
-) -> None:
-    """Make Qdrant report the semantic collection's status from `statuses["semantic"]`.
+class _QdrantView:
+    """What the fake Qdrant says about the semantic collection now: a test changes it in place.
 
-    The reply is the recorded semantic collection (`qdrant_fakes.semantic_info`) with that status
-    word, read on every call, so a test changes the dict to let the collection turn `green`.
-    The in-memory client always says `green`, which is why the status is faked at all.
+    `status` is the collection's status word; `changes` maps a segment's position in the
+    recorded telemetry to the `(segment_type, num_points)` it has now, and `extra` lists
+    segments added after the recorded ones (`_telemetry_reply`); `telemetry_calls` counts the
+    telemetry requests, so a test can show that a `green` collection is not asked about its
+    segments.
     """
+
+    def __init__(
+        self,
+        status: str,
+        changes: Mapping[int, tuple[str, int]],
+        extra: Sequence[tuple[str, int]],
+    ) -> None:
+        self.status = status
+        self.changes = dict(changes)
+        self.extra = list(extra)
+        self.telemetry_calls = 0
+
+
+def _recorded_telemetry() -> dict[str, Any]:
+    """The recorded reply, parsed afresh (`tests/fixtures/qdrant/telemetry_semantic_green.json`)."""
+    return json.loads(recorded_bytes("telemetry_semantic_green.json"))  # type: ignore[no-any-return]
+
+
+def _telemetry_reply(
+    changes: Mapping[int, tuple[str, int]] | None = None,
+    extra: Sequence[tuple[str, int]] = (),
+    *,
+    with_lexical_plain: int = 0,
+) -> dict[str, Any]:
+    """The recorded `GET /telemetry?details_level=3` reply, with named segments changed.
+
+    The base is a real reply from the box's Qdrant 1.12.4 (2026-12-04 06:26, trimmed: the
+    README of `tests/fixtures/qdrant/` says how), whose semantic collection is `green` with one
+    empty `plain` segment and twelve `indexed` ones. A variant is derived from it, not
+    recorded: each `changes` entry sets the `segment_type` and `num_points` of the segment at
+    that position; each `extra` entry appends a copy of the recorded `plain` segment with that
+    type and count; `with_lexical_plain` adds a second collection (a lexical one, which must
+    never be counted) holding one `plain` segment of that many points. Nothing else changes.
+    """
+    reply = _recorded_telemetry()
+    collections = reply["result"]["collections"]["collections"]
+    segments = collections[0]["shards"][0]["local"]["segments"]
+    template = copy.deepcopy(segments[0])
+    for position, (kind, points) in (changes or {}).items():
+        segments[position]["info"]["segment_type"] = kind
+        segments[position]["info"]["num_points"] = points
+    for kind, points in extra:
+        added = copy.deepcopy(template)
+        added["info"]["segment_type"] = kind
+        added["info"]["num_points"] = points
+        segments.append(added)
+    if with_lexical_plain:
+        lexical = copy.deepcopy(collections[0])
+        lexical["id"] = "wikipedia_lexical_20261001"
+        lexical["shards"][0]["local"]["segments"] = [copy.deepcopy(template)]
+        lexical["shards"][0]["local"]["segments"][0]["info"]["num_points"] = with_lexical_plain
+        collections.append(lexical)
+    return reply
+
+
+def _report_qdrant(
+    client: QdrantClient,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    changes: Mapping[int, tuple[str, int]] | None = None,
+    extra: Sequence[tuple[str, int]] = (),
+) -> _QdrantView:
+    """Make Qdrant report the semantic collection's status and segments; return the live view.
+
+    The status reply is the recorded semantic collection (`qdrant_fakes.semantic_info`) with that
+    status word, read on every call; the telemetry is `_telemetry_reply` over the view's changes,
+    next to a lexical collection with a large unindexed segment of its own, which must never be
+    counted. A test changes the view to let the indexing finish. The in-memory client always says
+    `green` and has no telemetry, which is why both are faked at all.
+    """
+    view = _QdrantView(status, changes or {}, extra)
     real = client.get_collection
 
     def get_collection(name: str, **kwargs: object) -> models.CollectionInfo:
         if name.startswith("wikipedia_semantic_"):
-            return semantic_info(status=statuses["semantic"])
+            return semantic_info(status=view.status)
         return real(name, **kwargs)  # type: ignore[arg-type]
 
+    def telemetry(_: QdrantClient) -> dict[str, Any]:
+        view.telemetry_calls += 1
+        return _telemetry_reply(view.changes, view.extra, with_lexical_plain=9_000_000)
+
     monkeypatch.setattr(client, "get_collection", get_collection)
+    monkeypatch.setattr(serving, "_telemetry", telemetry)
+    return view
 
 
-def _yellow_reason(status: str) -> str:
-    """What `_semantic_for` says about a collection whose Qdrant status is `status`."""
+def _unindexed_reason(points: int) -> str:
+    """What `_semantic_for` says about a collection with `points` points not yet indexed."""
     return (
-        f"the semantic index is still being indexed (Qdrant status {status}); "
-        "semantic and hybrid search come back when it is green"
+        f"the semantic index is still being indexed ({points:,} passages not yet indexed); "
+        "semantic and hybrid search come back when they are"
     )
 
 
-def test_semantic_index_yellow_in_qdrant_is_unpaired_with_the_status_in_the_reason(
+#: The recorded reply (green, right after a vacuum) has segment 0 `plain` with no points and
+#: segments 1 to 12 `indexed`. These derive the states the tests need by changing named segments
+#: (`_telemetry_reply`): a small plain tail, and a large plain segment a rewrite would leave.
+_SMALL_TAIL = {0: ("plain", 8_000)}
+_LARGE_PLAIN = {5: ("plain", 1_203_442)}
+
+
+def test_the_recorded_green_reply_has_nothing_unindexed() -> None:
+    # The base every variant derives from, as the box answered it: one empty plain segment.
+    segments = _telemetry_reply()["result"]["collections"]["collections"][0]["shards"][0]["local"][
+        "segments"
+    ]
+    kinds = [segment["info"]["segment_type"] for segment in segments]
+    assert kinds == ["plain"] + ["indexed"] * 12
+    assert segments[0]["info"]["num_points"] == 0
+
+
+def test_semantic_index_yellow_with_every_large_segment_indexed_is_paired(
+    tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 2026-12-04: yellow for hours while the optimizer vacuumed, every point indexed, search fine.
+    served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
+    _semantic_built(config, client, "october")
+    view = _report_qdrant(client, monkeypatch, "yellow", _SMALL_TAIL)
+    assert _modes_and_reason(served) == (_ALL_MODES, None)
+    assert view.telemetry_calls == 1
+
+
+def test_semantic_index_with_a_large_plain_segment_is_unpaired_and_the_reason_counts_it(
     tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     served, client, config, server = _semantic_holder(tmp_path, frozen_clock)
     _semantic_built(config, client, "october")
-    _report_status(client, monkeypatch, {"semantic": "yellow"})
-    assert _modes_and_reason(served) == (("lexical",), _yellow_reason("yellow"))
+    _report_qdrant(client, monkeypatch, "yellow", _LARGE_PLAIN)
+    assert _modes_and_reason(served) == (("lexical",), _unindexed_reason(1_203_442))
     assert server.requests == []
 
 
-def test_semantic_index_green_in_qdrant_is_paired(
+def test_semantic_index_counts_only_plain_segments_and_pairs_at_exactly_the_limit(
     tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
     _semantic_built(config, client, "october")
-    _report_status(client, monkeypatch, {"semantic": "green"})
+    limit = serving._UNINDEXED_POINTS_LIMIT
+    # The recorded indexed segments hold millions of points and a special one is any size; the
+    # plain ones (segment 0 and the added ones) add up to the limit.
+    view = _report_qdrant(
+        client,
+        monkeypatch,
+        "yellow",
+        {0: ("plain", limit - 10_000), 3: ("special", 700_000)},
+        [("plain", 10_000)],
+    )
+    assert _modes_and_reason(served) == (_ALL_MODES, None)
+    view.extra = [*view.extra, ("plain", 1)]
+    frozen_clock.advance(ALIAS_RECHECK_SECONDS + 1)
+    assert _modes_and_reason(served) == (("lexical",), _unindexed_reason(limit + 1))
+
+
+def test_semantic_index_green_in_qdrant_is_paired_without_asking_for_its_segments(
+    tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
+    _semantic_built(config, client, "october")
+    view = _report_qdrant(client, monkeypatch, "green", _LARGE_PLAIN)
+    assert _modes_and_reason(served) == (_ALL_MODES, None)
+    assert view.telemetry_calls == 0
+
+
+def test_semantic_index_grey_with_nothing_left_to_index_is_paired(
+    tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `grey` is "optimizations pending, not started" after a restart; it is judged by what is
+    # unindexed like `yellow`, and what a search would scan is what counts.
+    served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
+    _semantic_built(config, client, "october")
+    _report_qdrant(client, monkeypatch, "grey", _SMALL_TAIL)
     assert _modes_and_reason(served) == (_ALL_MODES, None)
 
 
-def test_semantic_index_yellow_then_green_on_the_same_snapshot_is_paired_on_a_later_look(
+def test_semantic_index_red_in_qdrant_is_unpaired_whatever_its_segments_say(
     tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
     _semantic_built(config, client, "october")
-    statuses = {"semantic": "yellow"}
-    _report_status(client, monkeypatch, statuses)
+    view = _report_qdrant(client, monkeypatch, "red", _SMALL_TAIL)
+    assert _modes_and_reason(served) == (
+        ("lexical",),
+        "Qdrant reports the semantic index wikipedia_semantic_20261001 failed (status red); "
+        "semantic and hybrid search come back when it recovers",
+    )
+    assert view.telemetry_calls == 0
+
+
+def test_semantic_index_unindexed_then_indexed_on_the_same_snapshot_is_paired_on_a_later_look(
+    tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
+    _semantic_built(config, client, "october")
+    view = _report_qdrant(client, monkeypatch, "yellow", _LARGE_PLAIN)
     assert _modes_and_reason(served)[0] == ("lexical",)
-    statuses["semantic"] = "green"
+    view.changes = {}  # the segment is indexed; still yellow, as the optimizer vacuums
     frozen_clock.advance(ALIAS_RECHECK_SECONDS + 1)
     assert _modes_and_reason(served) == (_ALL_MODES, None)
 
 
-def test_semantic_index_green_then_yellow_is_unpaired_on_a_later_look(
+def test_semantic_index_paired_then_a_large_plain_segment_appears_is_unpaired_on_a_later_look(
     tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
     _semantic_built(config, client, "october")
-    statuses = {"semantic": "green"}
-    _report_status(client, monkeypatch, statuses)
+    view = _report_qdrant(client, monkeypatch, "yellow", _SMALL_TAIL)
     assert _modes_and_reason(served)[0] == _ALL_MODES
-    statuses["semantic"] = "yellow"
+    view.changes = {0: ("plain", 8_000), 7: ("plain", 400_000)}
     frozen_clock.advance(ALIAS_RECHECK_SECONDS + 1)
-    assert _modes_and_reason(served) == (("lexical",), _yellow_reason("yellow"))
+    assert _modes_and_reason(served) == (("lexical",), _unindexed_reason(408_000))
 
 
-@pytest.mark.parametrize("status", ["grey", "red"])
-def test_semantic_index_grey_or_red_in_qdrant_is_unpaired_and_names_the_status(
-    tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch, status: str
+def test_semantic_index_green_then_yellow_with_a_large_plain_segment_is_unpaired_later(
+    tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
     _semantic_built(config, client, "october")
-    _report_status(client, monkeypatch, {"semantic": status})
-    assert _modes_and_reason(served) == (("lexical",), _yellow_reason(status))
+    view = _report_qdrant(client, monkeypatch, "green")
+    assert _modes_and_reason(served)[0] == _ALL_MODES
+    view.status = "yellow"
+    view.changes = {5: ("plain", 120_000)}
+    frozen_clock.advance(ALIAS_RECHECK_SECONDS + 1)
+    assert _modes_and_reason(served) == (("lexical",), _unindexed_reason(120_000))
+
+
+def test_unchanged_unindexed_count_is_logged_once_not_on_every_look(
+    tmp_path: Path,
+    frozen_clock: FrozenClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
+    _semantic_built(config, client, "october")
+    _report_qdrant(client, monkeypatch, "yellow", {0: ("plain", 300_000)})
+    with caplog.at_level(logging.INFO, logger="wiki_mirror.serving"):
+        for _ in range(4):
+            _modes_and_reason(served)
+            frozen_clock.advance(ALIAS_RECHECK_SECONDS + 1)
+    unpaired = [r for r in caplog.records if "semantic and hybrid search are" in r.getMessage()]
+    assert len(unpaired) == 1
+    assert "300,000 passages" in unpaired[0].getMessage()
+
+
+def _telemetry_failing(
+    client: QdrantClient, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """Make the telemetry request raise `error`, with the collection status still answered."""
+
+    def down(_: QdrantClient) -> dict[str, object]:
+        raise error
+
+    monkeypatch.setattr(client, "get_collection", lambda name, **_: semantic_info(status="yellow"))
+    monkeypatch.setattr(serving, "_telemetry", down)
+
+
+def test_qdrant_failing_to_answer_the_telemetry_keeps_the_earlier_verdict(
+    tmp_path: Path, frozen_clock: FrozenClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
+    _semantic_built(config, client, "october")
+    assert _modes_and_reason(served)[0] == _ALL_MODES
+    _telemetry_failing(client, monkeypatch, ConnectionError("Qdrant is restarting"))
+    frozen_clock.advance(ALIAS_RECHECK_SECONDS + 1)
+    assert _modes_and_reason(served)[0] == _ALL_MODES
+
+
+def test_qdrant_failing_to_answer_the_telemetry_with_no_verdict_yet_leaves_semantic_off(
+    tmp_path: Path,
+    frozen_clock: FrozenClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
+    _semantic_built(config, client, "october")
+    _telemetry_failing(client, monkeypatch, TimeoutError("slow at SECRET-HOST"))
+    with caplog.at_level(logging.WARNING, logger="wiki_mirror.serving"):
+        modes, reason = _modes_and_reason(served)
+    assert modes == ("lexical",)
+    assert reason == "Qdrant could not be asked where the semantic alias points"
+    assert "could not be judged (TimeoutError)" in caplog.text
+    assert "SECRET-HOST" not in caplog.text
+
+
+def _not_listed(reply: dict[str, Any]) -> None:
+    """Derive from the recorded reply one that does not name the semantic collection."""
+    reply["result"]["collections"]["collections"][0]["id"] = "wikipedia_lexical_20261001"
+
+
+def _no_segments(reply: dict[str, Any]) -> None:
+    """Derive from the recorded reply one that lists the collection with no segments."""
+    reply["result"]["collections"]["collections"][0]["shards"][0]["local"]["segments"] = []
+
+
+@pytest.mark.parametrize("derive", [_not_listed, _no_segments])
+def test_telemetry_that_does_not_describe_the_collection_never_pairs_by_guessing(
+    tmp_path: Path,
+    frozen_clock: FrozenClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    derive: Callable[[dict[str, Any]], None],
+) -> None:
+    # Not listed, or listed with no segments (less detail than asked for): "nothing unindexed"
+    # must not be read out of either.
+    served, client, config, _ = _semantic_holder(tmp_path, frozen_clock)
+    _semantic_built(config, client, "october")
+    reply = _telemetry_reply()
+    derive(reply)
+    monkeypatch.setattr(client, "get_collection", lambda name, **_: semantic_info(status="yellow"))
+    monkeypatch.setattr(serving, "_telemetry", lambda _: reply)
+    with caplog.at_level(logging.WARNING, logger="wiki_mirror.serving"):
+        modes, reason = _modes_and_reason(served)
+    assert modes == ("lexical",)
+    assert reason == "Qdrant could not be asked where the semantic alias points"
+    assert "could not be judged (_TelemetryError)" in caplog.text
+
+
+def test_unindexed_points_reads_the_telemetry_over_the_real_client_with_details_level_3() -> None:
+    # The path and the query are what the box's Qdrant answers on; a client left to its default
+    # would get a reply that lists no collections.
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        reply = _telemetry_reply({0: ("plain", 25)}, with_lexical_plain=9_000_000)
+        return httpx.Response(200, json=reply)
+
+    client = QdrantClient(url="http://127.0.0.1:6333", transport=httpx.MockTransport(handler))
+    try:  # the real client class, over a transport that answers like the server
+        assert serving._unindexed_points(client, SEMANTIC) == 25
+    finally:
+        client.close()
+    (request,) = requests
+    assert (request.method, request.url.path) == ("GET", "/telemetry")
+    assert dict(request.url.params) == {"details_level": "3"}
+
+
+def test_segment_info_of_the_recorded_telemetry_is_valid_against_the_clients_own_model() -> None:
+    # The recorded reply is the box's, and the client's published model must accept every
+    # segment's `info` of it, with the type names the server uses (`plain`, `indexed`).
+    segments = _telemetry_reply()["result"]["collections"]["collections"][0]["shards"][0]["local"][
+        "segments"
+    ]
+    parsed = [models.SegmentInfo.model_validate(segment["info"]) for segment in segments]
+    assert {info.segment_type.value for info in parsed} == {"plain", "indexed"}
 
 
 def test_qdrant_failing_to_report_the_collection_status_keeps_the_earlier_verdict(

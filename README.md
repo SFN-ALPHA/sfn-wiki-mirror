@@ -134,7 +134,8 @@ ZIM sizes are from [Kiwix's download index](https://download.kiwix.org/zim/wikip
 
 * **A dedicated x86_64 Debian 12 or 13 container or VM.** A Proxmox LXC is the tested path. The installer owns the
   box's nftables firewall, which is default-drop, so do not use a shared host or a Docker host.
-* **CPU and RAM:** 6 cores and 32 GB of RAM (8 GB is enough for keyword search alone).
+* **CPU and RAM:** at least 6 cores and 32 GB of RAM (8 GB is enough for keyword search alone). The reference box has
+  24 cores and 32 GB; the settings sized for 6 cores (the parse workers) are unchanged.
 * **Disk:** about 250 GB of fast local disk (SSD or NVMe) for the article stores and the indexes, plus about 300 GB
   of bulk storage for the two retained snapshots, mounted at `/mnt/wikipedia` (NFS from a NAS is fine). On ZFS, put
   the article stores on their own dataset with `recordsize=16K`

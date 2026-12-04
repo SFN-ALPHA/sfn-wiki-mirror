@@ -29,6 +29,14 @@ the keyword index by default; semantic and hybrid search are now available as op
   `ExecStart`; an `ExecStopPost` removes the file after a successful run), and `embed-now` refuses while a build is running. `wiki-mirror update` copies the changed unit and
   reloads systemd. While a catch-up is pending, `semantic` and `hybrid`
   answer 503 with a reason that names the target, even if the keyword index is rolled back to the old snapshot.
+- **The catch-up runs by itself after each successful build** ([D15](docs/DECISIONS.md#d15),
+  [docs/OPERATIONS.md](docs/OPERATIONS.md#the-monthly-catch-up)). `wiki-mirror-build.service` has
+  `OnSuccess=wiki-mirror-embed.service`, and the embed unit's default is the new `wiki-mirror embed --catch-up-only`: a
+  catch-up if one is due, otherwise exit 0 having started nothing (no semantic index, an unfinished first run, nothing
+  to do, no `embedding_url`). It never starts a full run; `embed-now` writes `/run/wiki-mirror/embed.args` on every
+  start, and the build's ExecStartPre removes a stale one. Health turns `degraded` when a complete semantic index is
+  more than 2 days (`SEMANTIC_BEHIND_DAYS`) behind the served snapshot with the build in phase `serving`; a box with no
+  semantic index is never degraded by it. Untested on the box's systemd 252 until the build of 2027-01-02.
 - `ArticleStore.iter_signatures`: every article's page id, title, revision id, stored `text_hash` and disambiguation
   flag in page-id order, without reading or decompressing its text, for the coming semantic catch-up's diff.
 - **Search modes** ([D10](docs/DECISIONS.md#d10), [docs/API.md](docs/API.md#post-v1wikisearch)):
@@ -112,6 +120,33 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Changed
 
+- **Semantic search is ready when nothing significant is left to index** ([D17](docs/DECISIONS.md#d17)), not when
+  Qdrant reports `green`. After the November to December catch-up every point was indexed within the hour, but the
+  collection stayed `yellow` for about 5 more hours while Qdrant vacuumed old segments (rewriting those with over 20%
+  deleted points, 34 to 77 minutes each), and D15's rule kept semantic search off for all of it. Serving now pairs the
+  index at `green`, or at `yellow` or `grey` when at most 50,000 points are in unindexed (`plain`) segments, read from
+  `GET /telemetry?details_level=3`; `red` never pairs. The 503 reasons are new: "still being indexed (<n> passages not
+  yet indexed)" and "Qdrant reports the semantic index <name> failed (status red)".
+- **Qdrant keeps 28G outside builds, and the catch-up no longer waits** ([D17](docs/DECISIONS.md#d17)). `MemoryMax` of
+  `wiki-mirror-qdrant.service` is 28G, which gives semantic search about 4 GB more page cache all month; the build
+  unit lowers it to 24G at runtime for its own run and restores 28G on every stop. The embed unit no longer touches the
+  cap, and `catchup.wait_for_green` is gone (D15's borrow and its 6-hour wait are superseded). A box that ran D15's unit
+  needs `systemctl set-property --runtime wiki-mirror-qdrant.service MemoryMax=28G` once after the update.
+- **Qdrant's optimizer CPU budget goes from 3 to 8** ([D17](docs/DECISIONS.md#d17), `deploy/qdrant.yaml`): it was sized
+  for 6 cores and the box has 24. From Qdrant 1.12.4's source, both values admit one optimization job at a time across
+  the node (the memory guard for the keyword merges; 12 or auto would admit two or three, the 2026-10-17 kill), and one
+  HNSW build now gets 8 threads instead of 3: measured locally, 375 s down to 210 s for one segment of 800,000 vectors.
+  Reaching a box needs a hand edit of `/etc/wiki-mirror/qdrant.yaml` and a Qdrant restart
+  ([docs/OPERATIONS.md](docs/OPERATIONS.md#the-monthly-catch-up)). `SEMANTIC_OPTIMIZATION_THREADS = 2` never ran two
+  merges at once; the docs that said so are corrected.
+- **The catch-up writes less, and faster** ([D16](docs/DECISIONS.md#d16)). A kept point is written by the payload keys
+  that differ, one set-payload operation for the points of a page that need the same ones, and a point written by the
+  first full run (81% of the collection) stays without `embed_hash` and keeps deriving it; four threads prepare pages
+  ahead of the window being assembled, with commits still in window order. Not a `deploy/FORMAT` change. Measured on
+  the box (2026-12-03 to 2026-12-04): 1,470-1,660 passages/s written against 500-980 before, about 2.5 times, so the
+  embedding cluster (about 240 passages/s) now paces the run. Because the keep updates no longer touch the indexed
+  `page_id`, Qdrant applies them in place instead of copying the point; monthly churn should fall from about 19% to
+  about 5% of the collection (predicted from Qdrant's source, to be measured in January).
 - The catch-up's windows are bigger, and its progress line says where the time goes. The first catch-up (2026-11-29)
   took about 3.5 hours and was latency-bound: it used about half a core and built some 65,000 windows of at most 32
   vectors, about 0.2 s each, which kept at most 16 embedding requests open while the embedding cluster takes 20 at once
@@ -173,6 +208,8 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Fixed
 
+- The maintenance job's tests set their own free-disk floor instead of reading the machine's, so they no longer fail
+  on a host with little free disk.
 - Opening a file that is not a SQLite database as a read-only article store now fails with `StoreError` ("is not an
   article store") and closes its connection, instead of raising a raw SQLite error and leaking the handle.
 - **A monthly build survives a Qdrant crash, and a failed one is reported** (the 2026-11-02 build was lost and went

@@ -40,7 +40,7 @@ Memory, with the box at 32 GB:
 
 | Process | Cap | Notes |
 |---|---|---|
-| Qdrant | `MemoryMax=24G` | The first full keyword build peaked at 5.1 GB of anonymous memory during segment merges and rests at 4.3 GB. The semantic index (W2) keeps its float16 vectors, its HNSW graph and its binary-quantized copy on disk ([D8](DECISIONS.md#d8)); measured after the rebuild, Qdrant's pinned memory rests at 7.4-7.5 GB. The cap is 24G, not that number plus headroom, because under cgroup v2 the page cache of Qdrant's memory-mapped files is charged to its cgroup: a smaller cap means a smaller cache and slower semantic search. On a 32 GB box 24G is what the other units' caps leave (API 1.5G, build 5G, maintenance job 256M, about 1.25 GB for the system); a box with less RAM lowers it by the difference. Qdrant's pinned memory during a monthly build, when two keyword indexes exist side by side, was measured on 2026-11-27 at the end of the November build, with both keyword indexes and the semantic index loaded: 13.7 GB of anonymous memory, and a cgroup peak of 16.8 GB with page cache included, under the 24G cap with no OOM kill ([D11](DECISIONS.md#d11)). The earlier 20G was sized for the index held in RAM, which needed about 22.7 GB at rest and was killed at 20G on 2026-10-23. A box that set a cap at runtime with `systemctl set-property --runtime` keeps it until reboot; the unit's 24G applies after the next `install.sh` run or reboot. |
+| Qdrant | `MemoryMax=28G` (24G during a build) | The first full keyword build peaked at 5.1 GB of anonymous memory during segment merges and rests at 4.3 GB. The semantic index (W2) keeps its float16 vectors, its HNSW graph and its binary-quantized copy on disk ([D8](DECISIONS.md#d8)); measured after the rebuild, Qdrant's pinned memory rests at 7.4-7.5 GB. The cap is not that number plus headroom, because under cgroup v2 the page cache of Qdrant's memory-mapped files is charged to its cgroup: a smaller cap means a smaller cache and slower semantic search. On a 32 GB box the cap is 28G whenever no build runs, which also absorbs the 16-17 GB of anonymous memory Qdrant holds for hours after a catch-up. The build unit lowers it to 24G at runtime for its own run and puts 28G back on every stop, because 24G is what the other units' caps leave while a build runs (API 1.5G, build 5G, maintenance job 256M, about 1.25 GB for the system; [D17](DECISIONS.md#d17)). A box with less RAM lowers it by the difference. Qdrant's pinned memory during a monthly build, when two keyword indexes exist side by side, was measured on 2026-11-27 at the end of the November build, with both keyword indexes and the semantic index loaded: 13.7 GB of anonymous memory, and a cgroup peak of 16.8 GB with page cache included, under the 24G cap with no OOM kill ([D11](DECISIONS.md#d11)). The earlier 20G was sized for the index held in RAM, which needed about 22.7 GB at rest and was killed at 20G on 2026-10-23. A box that set a cap at runtime with `systemctl set-property --runtime` keeps it until reboot or the next build's stop; the unit's 28G applies after the next `install.sh` run or reboot ([below](#the-qdrant-memory-cap)). |
 | API | `MemoryMax=1500M` | About 0.2 GB at rest. |
 | Build | `MemoryMax=5G` | `Nice=10`, idle I/O priority: a build never makes search slow. |
 | Embed | `MemoryMax=2G` | Same priorities; holds only a few windows of vectors. |
@@ -573,8 +573,9 @@ LiteLLM and the like), and hosted embedding services.
    per-point bookkeeping (7.4-7.5 GB at rest, measured after the first rebuild); the files in use are
    cached in the RAM that is left, which is why 32 GB is still the size to give. Disk needs about 100 GB more than
    today (the float16 vectors about 85 GB, the binary copy 5.3 GB, the graph about 10 GB, plus payload); the run refuses to create the collection below `min_free_disk_gb`.
-   Qdrant's cap in the unit (`MemoryMax`) is 24G, which on a 32 GB box leaves the other units their caps and Qdrant
-   its cache ([the memory table](#memory-and-disk-guidance)); `wiki-mirror update` installs the unit as it is.
+   Qdrant's cap in the unit (`MemoryMax`) is 28G, lowered to 24G by the build unit for its own run, which on a 32 GB box
+   leaves the other units their caps and Qdrant its cache ([the memory table](#memory-and-disk-guidance));
+   `wiki-mirror update` installs the unit as it is.
 
 Then:
 
@@ -590,12 +591,14 @@ What it reads and writes:
 * **It writes** the collection `wikipedia_semantic_<born>` and its state file `state/index_semantic_<born>.json`
   (`<born>` is the date tag of that store's snapshot). When every passage is in, it switches HNSW on and moves the
   alias `wikipedia_semantic` to the collection, with the graph and the binary copy on disk. Qdrant then builds the
-  graphs in the background, on disk, `SEMANTIC_OPTIMIZATION_THREADS` (2) segments at a time, which takes hours
+  graphs in the background, on disk, one optimization job at a time across the node (Qdrant's CPU budget admits one;
+  `SEMANTIC_OPTIMIZATION_THREADS` is 2 but never ran two at once, [D17](DECISIONS.md#d17)), which takes hours
   after the run (a new collection is created with the 10 GB segment cap, `SEMANTIC_MAX_SEGMENT_KB`, [D9](DECISIONS.md#d9),
   so its segments are merged as they are built): on the maintainer's box about 4 h 38 min had built 62% of the graph before the 2026-10-23 incident
   ([D8](DECISIONS.md#d8)), at about 93,000 passages a minute. Watch it in `wiki-mirror status` (Semantic index:
   `building its search graph (N of M indexed)` until `ready`), or `curl -s localhost:6333/collections/wikipedia_semantic`
-  until its `status` is `green`. The build is Qdrant's own and survives a restart only with help: a restart in the
+  until its `status` is `green` (semantic search itself comes on sooner, once at most 50,000 points are unindexed,
+  [D17](DECISIONS.md#d17)). The build is Qdrant's own and survives a restart only with help: a restart in the
   middle leaves the collection `grey` (paused) and the maintenance job resumes it within 15 minutes ([The
   maintenance job](#the-maintenance-job)). Search uses the collection only for `semantic` and `hybrid` requests
   ([D10](DECISIONS.md#d10)).
@@ -735,7 +738,14 @@ build stage was busy about 45 s of every minute. Kept passages were about 76% of
 lossless) gave no speed-up for this write pattern, so the upgrade is deferred to a later maintenance job, not done for
 speed. The run was paused at 19:47 (page id 217,104, about 4% of the 770,646 listed pages) to change the write path
 instead ([D16](DECISIONS.md#d16): kept payloads written by page, legacy points kept legacy, pages prepared on four
-threads); it resumes from its checkpoint on that code. The combined effect is not yet measured on the box.
+threads); it resumed from its checkpoint on that code.
+
+**Measured 2026-12-03 to 2026-12-04, the resumed run on D16's code (23:11 to 01:18).** It wrote 1,470-1,660 passages/s,
+against 500-980 before. Busy seconds per minute: build 10-18 s, write 37-40 s, embed wait 20-29 s. About 240 passages/s
+were embedded, which is the embedding cluster's measured ceiling (the 2026-12-01 load test), so the cluster now paces
+the run. Final: 41,848,746 points (2 more than the keyword index: two passages with no keyword terms still have text to
+embed), 1,643,756 embedded, 296,058 moved, 5,870,172 kept, 65,623 deleted. Verify and settle followed, and then about 5
+hours of vacuum with every point already indexed (below, [D17](DECISIONS.md#d17)).
 
 **Interruptions.** A stop, a failure or a reboot resumes at the next `embed-now` (or the unit's own retry): the
 checkpoint is the last window written, and a window repeated costs at most a few embeddings, never a wrong vector.
@@ -767,55 +777,92 @@ the collection cannot be trusted, never to get past the valve of a change you ha
 `articles/enwiki_namespace_0_20261001.keep` under the data directory): it keeps that store's disk allocated after the
 next build's prune deletes the store itself.
 
+<a id="the-qdrant-memory-cap"></a>
 **After a catch-up, Qdrant needs more cache than usual until its optimizer finishes.** The rewritten points sit in new
-segments that Qdrant then indexes and merges, and meanwhile its anonymous memory stays high: about 16 GB after the
-first catch-up, against 7.5 GB at rest. Under the 24G cap that left about 7 GB of cache for every collection, Qdrant
-hit its cap hundreds of times a second, and every search, keyword included, timed out at the API's 5 s with
-`503 index_unavailable` (2026-11-29). Raising the cap at runtime fixed it at once (keyword 35-53 ms). Since
-2026-12-03 ([D15](DECISIONS.md#d15)) the embed unit does that itself: its ExecStartPre raises
-`wiki-mirror-qdrant.service` MemoryMax to 28G (runtime only, as root), and its last ExecStopPost puts 24G back on every
-stop, success or not. The 4G are borrowed from the build's 5G, which is safe because the build and the embed share the
-build lock. A run started outside the unit (the program in a shell) does not get the borrow: for that, raise it by
-hand with `systemctl set-property --runtime wiki-mirror-qdrant.service MemoryMax=28G` and put 24G back after the
-collection is green (a reboot also restores it). Check with
+segments that Qdrant then indexes and merges, and meanwhile its anonymous memory stays high: about 16-17 GB after a
+catch-up, against 7.5 GB at rest. Under a 24G cap that left about 7 GB of cache for every collection, Qdrant hit its
+cap hundreds of times a second, and every search, keyword included, timed out at the API's 5 s with
+`503 index_unavailable` (2026-11-29). Since 2026-12-04 ([D17](DECISIONS.md#d17)) Qdrant's unit has `MemoryMax=28G`
+all month, so nothing has to be borrowed for a catch-up; the **build** unit lowers it to 24G at runtime for its own
+run (its ExecStartPre, `systemctl set-property --runtime`, as root) and its last ExecStopPost puts 28G back on every
+stop, success or not. The build is the one job whose budget needs 24G (Qdrant 24 + build 5 + API 1.5 + maintenance
+0.25 + system about 1.25 on 32 GB). The embed unit does not touch the cap; during an embed run the caps sum to 33 GB
+on a 32 GB box, an over-commit accepted in [D15](DECISIONS.md#d15) and [D17](DECISIONS.md#d17) because the process
+uses a few hundred MB. A build that starts while an embed run holds the lock lowers the cap for the seconds before it
+exits 1 and restores 28G, which is harmless at about 17 GB of anonymous memory. Check with
 `grep '^anon ' /sys/fs/cgroup/system.slice/wiki-mirror-qdrant.service/memory.stat` and `max` in `memory.events` next to
-it. If the cap stays at 28G after a stop (`systemctl show -p MemoryMax wiki-mirror-qdrant.service`), the ExecStopPost
-failed: set 24G by hand before the next build.
+it, and with `systemctl show -p MemoryMax wiki-mirror-qdrant.service`: it reads 28G (`30064771072`) between builds and
+24G while one runs. **If it reads 24G with no build running**, a runtime override is left over (D15's embed unit set
+24G on its stop, or a build's ExecStopPost failed): set it with `systemctl set-property --runtime
+wiki-mirror-qdrant.service MemoryMax=28G`. After deploying D17 on a box that ran D15's unit, do this once; a reboot
+and the next build's stop also restore 28G.
 
 **A finished catch-up is not yet a ready semantic search.** Two stages follow it, measured after the first one:
 
 1. **Indexing, about 2 hours.** The catch-up finished at 21:06 on 2026-11-29, but the collection stayed `yellow` until
    22:59: two new segments of 2,426,319 and 879,579 points had no HNSW graph yet, so every semantic or hybrid search
-   scanned them in full and failed at the API's 5 s with `503`. Keyword search was unaffected (0.38 s). Wait for
-   `"status":"green"` in `curl -s localhost:6333/collections/<name>`. The reference box restored the 24G cap only then,
-   and only once `anon` had fallen under 14 GiB (it was 13.6 GiB at green).
+   scanned them in full and failed at the API's 5 s with `503`. Keyword search was unaffected (0.38 s). Search is ready
+   when at most 50,000 points are left in unindexed (`plain`) segments, which `serving.py` reads from Qdrant's
+   telemetry (below); `"status":"green"` in `curl -s localhost:6333/collections/<name>` is the stronger sign, and
+   later.
 2. **A cold cache, about a hundred searches.** Even green, a new question's first Qdrant search took 2.4 to 3.2 s
    (the same vector again, 0.012 s), because the rewritten segments' files were not in the page cache. A semantic
-   search needs the binary copy (5.7 GB) and the HNSW graph (12 GB) at hand, and under the 24G cap only about 10 GB of
+   search needs the binary copy (5.7 GB) and the HNSW graph (12 GB) at hand, and under the 24G cap of the time (28G since D17) only about 10 GB of
    cache is left beside Qdrant's own memory, so part of it is always read from disk. Fresh searches warmed to a 0.42 s
    median after about 90, and through the API new questions then took 0.43 to 0.54 s (semantic) and 0.63 to 0.71 s
    (hybrid), close to the half second measured cold before the catch-up ([API.md](API.md#performance-and-capacity)).
    Repeated questions take about 0.2 s.
 
-Since 2026-12-03 ([D15](DECISIONS.md#d15)) the first stage is handled by the software. After a catch-up,
-`catchup.wait_for_green` polls Qdrant every 60 s (a progress line every 10 minutes) until the collection is `green`,
-for at most 6 hours, and only then does the process exit, so the unit stays active, holding the build lock and the
-borrowed memory, for that long; on timeout it logs a warning and exits 0, the catch-up being complete. Meanwhile
-serving does not pair the semantic index: `semantic` and `hybrid` answer `503 semantic_unavailable` with `the semantic
-index is still being indexed (Qdrant status <status>); semantic and hybrid search come back when it is green`, and
-they pair by themselves on the first look after it turns green. `status` shows that reason. The second stage is not
-handled: the cache warm-up is not built, so the first ~100 searches after green take 2-3 s (under the 5 s limit);
-warm it with a few dozen searches if their latency matters.
+The first stage is handled by the software, by the rule of [D17](DECISIONS.md#d17) (2026-12-04; it replaced
+[D15](DECISIONS.md#d15)'s wait for `green`, which is gone: the catch-up process exits when verify and settle are done,
+and releases the build lock). Serving pairs the semantic index when Qdrant reports the collection `green`, or, when it
+is `yellow` or `grey`, when the points in `plain` (unindexed) segments, read from `GET /telemetry?details_level=3`, are
+at most 50,000 (`_UNINDEXED_POINTS_LIMIT`). Qdrant leaves a segment plain below its `indexing_threshold` (20,000 KB,
+about 10,000 float16 vectors of 1,024 dimensions), so a few small plain tails are normal at `green`; 50,000 allows about
+five, a search scanning about 100 MB. A `red` collection is never paired. Until then `semantic` and `hybrid` answer
+`503 semantic_unavailable` with `the semantic index is still being indexed (<n> passages not yet indexed); semantic and
+hybrid search come back when they are`, or `Qdrant reports the semantic index <name> failed (status red); semantic and
+hybrid search come back when it recovers`, and they pair by themselves on the first look after the rule holds. `status`
+shows that reason.
+
+**Why not wait for `green`: the vacuum (measured 2026-12-04).** The Nov to Dec catch-up's apply and verify took about 2
+hours (23:11 to 01:18); every point was indexed within the hour. The collection then stayed `yellow` until about 06:20,
+because the optimizer **vacuumed**: Qdrant rewrites a segment holding more than 20% deleted points and rebuilds its HNSW
+graph, 34 to 77 minutes a segment, one at a time. A search does not wait on that, so semantic search was off for about 5
+hours for no reason under the old rule. The collection's `indexed_vectors_count` is no guide here: it counts points the
+vacuum has not yet removed (45,262,580 against 41,848,746 points). The deleted points came from the old catch-up
+writing indexed payload keys, which makes Qdrant copy the whole point; D16's updates send only changed keys and are
+applied in place, so the vacuum work should fall from about 19% to about 5% of the collection a month (a prediction
+from Qdrant's source, to be measured on the January run). The second stage is not handled: the cache warm-up is not
+built, so the first ~100 searches after the index is on take 2-3 s (under the 5 s limit); warm it with a few dozen
+searches if their latency matters.
+
+Qdrant's optimizer gets a CPU budget of 8 (`optimizer_cpu_budget` in `deploy/qdrant.yaml`, [D17](DECISIONS.md#d17)): a
+job asks for `min(8, cores)` threads and is admitted only with at least half, so the budget admits **one job at a time
+across the node**, which is also the memory guard for the lexical merges (12 would admit two, `0` three, the 2026-10-17
+kill). One HNSW build now has 8 threads where it had 3: measured locally, one segment of 800,000 1,024-dimension float16
+points took 210 s against 375 s (the graph phase 155 s against 325 s; a single-threaded copy phase of about 50 s is
+fixed).
+
+<a id="changing-qdrants-configuration"></a>
+**Changing Qdrant's configuration (`/etc/wiki-mirror/qdrant.yaml`).** `install.sh` never overwrites an edited config,
+and `--adopt-config` would replace `mirror.yaml` too, so a change to `deploy/qdrant.yaml` (the optimizer budget of 8
+is the case now) reaches a box by hand: make a dated backup (`cp -p /etc/wiki-mirror/qdrant.yaml
+/etc/wiki-mirror/qdrant.yaml.<date>`), edit the file to match the repository's, then `systemctl restart
+wiki-mirror-qdrant`. **Keyword search is down while Qdrant loads** (minutes; do it between builds and runs), and the
+maintenance job resumes a `grey` collection afterwards, within 15 minutes. Check with `wiki-mirror status`. Also set the
+memory cap once if the box ran D15's unit ([above](#the-qdrant-memory-cap)).
 
 **Disk.** The catch-up checks the free-disk floor plus 25 GB of room before it writes anything (the optimizer vacuums
-the segments it rewrote, about 22% of the points a month, two at a time). The collection grows temporarily and
+the segments it rewrote, about 22% of the points a month before D16 and D17's in-place updates, one at a time). The collection grows temporarily and
 settles as the vacuum finishes; watch `wiki-mirror status`.
 
 ### What is not built yet
 
 * **The catch-up's cache warm-up is not built.** The catch-up itself is unattended since 2026-12-03
-  ([D15](DECISIONS.md#d15)): it starts after each successful build and waits for the collection to turn green. The
-  first ~100 searches after that are still slow (2-3 s, above).
+  ([D15](DECISIONS.md#d15)): it starts after each successful build, and semantic search comes back by itself when
+  nothing significant is left to index ([D17](DECISIONS.md#d17)). The first ~100 searches after that are still slow
+  (2-3 s, above).
 * **Hybrid search is not the default.** `semantic` and `hybrid` are opt-in modes of a search ([D10](DECISIONS.md#d10)):
   `lexical` stays the default until the golden set and the fusion-weight check have run on the full index. After each
   monthly build they answer `503 semantic_unavailable` until the catch-up above has run, because the semantic index is
@@ -908,7 +955,8 @@ them:
 | `the semantic index <name> is still being built (its embedding run is not done)` | Wait for the run: `wiki-mirror logs embed`. |
 | `the semantic catch-up to snapshot <T> is in progress; semantic and hybrid search come back when it finishes` | A catch-up is pending in the collection ([the monthly catch-up](#the-monthly-catch-up)): some points already hold the new month's text, so it is not served even if the keyword index is rolled back to the old snapshot. Follow it with `wiki-mirror logs embed`; if no run is going, `wiki-mirror embed-now` resumes it. Use `lexical` meanwhile. |
 | `the semantic index is of snapshot <A>, the articles served are of <B>; the semantic catch-up brings it up to date` | The intended state after each monthly build until the catch-up has run ([the monthly catch-up](#the-monthly-catch-up)), which starts by itself after a successful build. Nothing is wrong for the first hours; if the unit did not start or stopped (`systemctl status wiki-mirror-embed`), run `wiki-mirror embed-now --dry-run`, then `wiki-mirror embed-now`. After 2 days health says `degraded`. Use `lexical` meanwhile. |
-| `the semantic index is still being indexed (Qdrant status <status>); semantic and hybrid search come back when it is green` | The catch-up is done but Qdrant's optimizer has not yet indexed the rewritten segments (about 2 hours; the embed unit stays active until it is green). Nothing to do: the index pairs by itself on the first look after the collection turns `green`. Use `lexical` meanwhile. If it stays `yellow` for more than 6 hours, see `wiki-mirror logs qdrant`. |
+| `the semantic index is still being indexed (<n> passages not yet indexed); semantic and hybrid search come back when they are` | The catch-up is done but Qdrant's optimizer has not yet built the vector index of the rewritten segments: more than 50,000 points are still in unindexed segments (about 1 to 2 hours after a catch-up; [D17](DECISIONS.md#d17)). Nothing to do: the index pairs by itself on the first look after that falls to 50,000 or fewer, even while the collection is still `yellow` (the vacuum can take 5 more hours). Use `lexical` meanwhile. If `<n>` does not fall for hours, see `wiki-mirror logs qdrant`. |
+| `Qdrant reports the semantic index <name> failed (status red); semantic and hybrid search come back when it recovers` | The optimizer failed on the semantic collection. `wiki-mirror logs qdrant` has the cause (disk full and out-of-memory are the usual ones); fix it and the next look pairs it. The maintenance job reports the collection's status too. |
 | `the semantic index <name> was built with a different chunker than this code's, ...` | The code that cuts passages changed since the embedding run. Its passage numbers no longer line up, so it is refused. A catch-up refuses here too (the chunker is part of what it checks); `embed-now --full` starts a new full collection (about three days). |
 | `the embedding server is not configured (embedding_url in mirror.yaml)` | Set `embedding_url`, then `systemctl restart wiki-mirror`. |
 | `EMBEDDING_API_KEY holds a character that is not printable ASCII, so it cannot be sent; fix it in the API's mirror.env` | The key in `mirror.env` has a non-ASCII character (often a pasted smart quote or a stray byte), which an HTTP header cannot carry. Re-type the line, then `systemctl restart wiki-mirror`. The message never shows the character. |
@@ -1022,8 +1070,8 @@ when all of these hold, and otherwise leaves it and says why in the record, tryi
 * for a change that rebuilds (the graph's `m`, `ef_construct` or `on_disk`, the quantization, or the segment size
   cap): the restart count can be read and is at most 1 (the first two reasons for a hold, above), Qdrant holds no more
   than 90% of its memory cap, and free disk is at least `min_free_disk_gb` **plus 25 GB of room**, because a rebuild
-  writes whole segments before it deletes the old ones. The 25 GB is two merges at once (`SEMANTIC_OPTIMIZATION_THREADS`)
-  times the 10 GB cap (10,000,000 KB of 1024 bytes) times 1.27 (a segment is about 1.27 times its cap on disk), which
+  writes whole segments before it deletes the old ones. The 25 GB is reserved for two merges (`SEMANTIC_OPTIMIZATION_THREADS`; the
+  node runs one at a time, [D17](DECISIONS.md#d17), so it is an upper bound) times the 10 GB cap (10,000,000 KB of 1024 bytes) times 1.27 (a segment is about 1.27 times its cap on disk), which
   is 24.2 GB, rounded up; with the default floor that is 45 GB free. The problem sentence names both: `not enough
   free disk to create the rewritten segments of <name>: <N> GB free under <path>, it needs 25 GB of room for itself
   above the floor of 20 GB (min_free_disk_gb), 45 GB in all`. A floor of `0` turns the whole check off, room included.

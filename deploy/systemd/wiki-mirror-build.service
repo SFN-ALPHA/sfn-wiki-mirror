@@ -32,11 +32,32 @@
 # failure: a build that failed, or was stopped, starts nothing. The embed unit's automatic start
 # runs `embed --catch-up-only`: a catch-up if the semantic index exists and is behind, otherwise
 # nothing, so a build can never start a days-long full embedding run by itself (that, and the
-# first run, stay `wiki-mirror embed-now`). See that unit's header for the memory it borrows from
-# this one's cap while it runs. The build lock keeps the two apart.
+# first run, stay `wiki-mirror embed-now`). The build lock keeps the two apart.
 # ExecStartPre removes the embed unit's argument file (`wiki-mirror embed-now` writes it in /run):
 # a manual `--full` run that failed leaves it behind, and the start after this build must not
 # inherit it. As root (`+`), because /run is read-only to this unit; `-f`, so no file is no error.
+#
+# **A build lowers Qdrant's memory cap for its own run.** wiki-mirror-qdrant.service has
+# MemoryMax=28G, which is what Qdrant gets whenever no build runs: the 4G over 24G is page cache
+# for semantic search all month, and room for the optimizer after a catch-up (anonymous memory
+# near 16-17 GB for hours). A build is the one job whose memory budget needs Qdrant at 24G (32 GB
+# box: Qdrant 24 + build 5 + API 1.5 + maintenance 0.25 + system about 1.25). So ExecStartPre
+# sets wiki-mirror-qdrant.service's MemoryMax to QDRANT_MEMORY_MAX_DURING_BUILD and the last
+# ExecStopPost sets QDRANT_MEMORY_MAX back, on every stop (success, failure or refusal); the
+# OnSuccess= start of the embed unit comes after it. The two values are set once, by Environment=
+# below, and systemd expands `${...}` in Exec lines from them. The embed run that follows (or a
+# manual one) sums to Qdrant 28 + embed 2 + API 1.5 + 0.25 + about 1.25 = 33 GB of caps on a
+# 32 GB box: an over-commit by design, accepted in D15, because that process really uses a few
+# hundred MB. The change is a runtime property (`set-property --runtime`), never written to disk:
+# a reboot during a build puts the unit file's 28G back, and the build, resumed by hand or by
+# its retry, lowers it again as it starts. QDRANT_MEMORY_MAX must equal MemoryMax= in
+# wiki-mirror-qdrant.service, and the difference may not exceed this unit's own MemoryMax=
+# (tests/deploy/test_deploy.py checks both). Both commands start with `+`: as root and outside
+# the sandbox, because changing a unit's properties is for root, not for this unit's user. A
+# failing command fails the start (or the stop) loudly, rather than running a build beside a
+# Qdrant that may use more than the budget leaves. Lowering a cap below what Qdrant holds makes
+# the kernel reclaim its page cache at once, which is safe (cache is never what is killed) and
+# takes seconds.
 #
 # **Qdrant is Wants=, never Requires=.** With Requires=, every Qdrant stop or restart stops this
 # unit with it (SIGTERM) and starts it again at once, and that start bypasses RestartSec: on
@@ -77,8 +98,16 @@ Type=oneshot
 User=wikimirror-sync
 Group=wikimirror
 WorkingDirectory=/var/lib/wiki-mirror
+Environment=QDRANT_MEMORY_MAX=28G QDRANT_MEMORY_MAX_DURING_BUILD=24G
 ExecStartPre=+/bin/rm -f /run/wiki-mirror/embed.args
+# `+`: as root and outside the sandbox. systemd expands `${VAR}` of the unit's own environment
+# in Exec lines (the header).
+ExecStartPre=+/usr/bin/systemctl set-property --runtime wiki-mirror-qdrant.service MemoryMax=${QDRANT_MEMORY_MAX_DURING_BUILD}
 ExecStart=/opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror build
+# Put Qdrant's cap back on every stop, whatever the result: ExecStopPost runs after a failed
+# start, a failure, a stop and a success alike. The one stop command, so no earlier command's
+# failure can skip it.
+ExecStopPost=+/usr/bin/systemctl set-property --runtime wiki-mirror-qdrant.service MemoryMax=${QDRANT_MEMORY_MAX}
 # Group-readable output (the API user is in group wikimirror), nothing for anyone else.
 UMask=0027
 

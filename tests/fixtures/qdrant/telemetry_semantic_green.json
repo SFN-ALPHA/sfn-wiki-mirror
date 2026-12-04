@@ -1,0 +1,454 @@
+{
+ "result": {
+  "collections": {
+   "number_of_collections": 3,
+   "collections": [
+    {
+     "id": "wikipedia_semantic_20261001",
+     "shards": [
+      {
+       "id": 0,
+       "local": {
+        "variant_name": "local shard",
+        "status": "green",
+        "segments": [
+         {
+          "info": {
+           "segment_type": "plain",
+           "num_vectors": 0,
+           "num_points": 0,
+           "num_indexed_vectors": 0,
+           "num_deleted_vectors": 0,
+           "vectors_size_bytes": 0,
+           "ram_usage_bytes": 0,
+           "disk_usage_bytes": 0,
+           "is_appendable": true,
+           "index_schema": {
+            "page_id": {
+             "data_type": "integer",
+             "params": {
+              "type": "integer",
+              "lookup": null,
+              "range": null,
+              "is_principal": null,
+              "on_disk": true
+             },
+             "points": 0
+            }
+           },
+           "vector_data": {
+            "": {
+             "num_vectors": 0,
+             "num_indexed_vectors": 0,
+             "num_deleted_vectors": 0
+            }
+           }
+          }
+         },
+         {
+          "info": {
+           "segment_type": "indexed",
+           "num_vectors": 3305898,
+           "num_points": 3012716,
+           "num_indexed_vectors": 3305898,
+           "num_deleted_vectors": 293182,
+           "vectors_size_bytes": 6170042368,
+           "ram_usage_bytes": 0,
+           "disk_usage_bytes": 0,
+           "is_appendable": false,
+           "index_schema": {
+            "page_id": {
+             "data_type": "integer",
+             "params": {
+              "type": "integer",
+              "lookup": null,
+              "range": null,
+              "is_principal": null,
+              "on_disk": true
+             },
+             "points": 3012716
+            }
+           },
+           "vector_data": {
+            "": {
+             "num_vectors": 3305898,
+             "num_indexed_vectors": 3305898,
+             "num_deleted_vectors": 0
+            }
+           }
+          }
+         },
+         {
+          "info": {
+           "segment_type": "indexed",
+           "num_vectors": 3685902,
+           "num_points": 3385220,
+           "num_indexed_vectors": 3685902,
+           "num_deleted_vectors": 300682,
+           "vectors_size_bytes": 6932930560,
+           "ram_usage_bytes": 0,
+           "disk_usage_bytes": 0,
+           "is_appendable": false,
+           "index_schema": {
+            "page_id": {
+             "data_type": "integer",
+             "params": {
+              "type": "integer",
+              "lookup": null,
+              "range": null,
+              "is_principal": null,
+              "on_disk": true
+             },
+             "points": 3385220
+            }
+           },
+           "vector_data": {
+            "": {
+             "num_vectors": 3685902,
+             "num_indexed_vectors": 3685902,
+             "num_deleted_vectors": 0
+            }
+           }
+          }
+         },
+         {
+          "info": {
+           "segment_type": "indexed",
+           "num_vectors": 3855072,
+           "num_points": 3855072,
+           "num_indexed_vectors": 3855072,
+           "num_deleted_vectors": 0,
+           "vectors_size_bytes": 7895187456,
+           "ram_usage_bytes": 0,
+           "disk_usage_bytes": 0,
+           "is_appendable": false,
+           "index_schema": {
+            "page_id": {
+             "data_type": "integer",
+             "params": {
+              "type": "integer",
+              "lookup": null,
+              "range": null,
+              "is_principal": null,
+              "on_disk": true
+             },
+             "points": 3855072
+            }
+           },
+           "vector_data": {
+            "": {
+             "num_vectors": 3855072,
+             "num_indexed_vectors": 3855072,
+             "num_deleted_vectors": 0
+            }
+           }
+          }
+         },
+         {
+          "info": {
+           "segment_type": "indexed",
+           "num_vectors": 3763811,
+           "num_points": 3495530,
+           "num_indexed_vectors": 3763811,
+           "num_deleted_vectors": 268281,
+           "vectors_size_bytes": 7158845440,
+           "ram_usage_bytes": 0,
+           "disk_usage_bytes": 0,
+           "is_appendable": false,
+           "index_schema": {
+            "page_id": {
+             "data_type": "integer",
+             "params": {
+              "type": "integer",
+              "lookup": null,
+              "range": null,
+              "is_principal": null,
+              "on_disk": true
+             },
+             "points": 3495530
+            }
+           },
+           "vector_data": {
+            "": {
+             "num_vectors": 3763811,
+             "num_indexed_vectors": 3763811,
+             "num_deleted_vectors": 0
+            }
+           }
+          }
+         },
+         {
+          "info": {
+           "segment_type": "indexed",
+           "num_vectors": 4981356,
+           "num_points": 4098957,
+           "num_indexed_vectors": 4981356,
+           "num_deleted_vectors": 882399,
+           "vectors_size_bytes": 8394663936,
+           "ram_usage_bytes": 0,
+           "disk_usage_bytes": 0,
+           "is_appendable": false,
+           "index_schema": {
+            "page_id": {
+             "data_type": "integer",
+             "params": {
+              "type": "integer",
+              "lookup": null,
+              "range": null,
+              "is_principal": null,
+              "on_disk": true
+             },
+             "points": 4098957
+            }
+           },
+           "vector_data": {
+            "": {
+             "num_vectors": 4981356,
+             "num_indexed_vectors": 4981356,
+             "num_deleted_vectors": 0
+            }
+           }
+          }
+         },
+         {
+          "info": {
+           "segment_type": "indexed",
+           "num_vectors": 3937617,
+           "num_points": 3651114,
+           "num_indexed_vectors": 3937617,
+           "num_deleted_vectors": 286503,
+           "vectors_size_bytes": 7477481472,
+           "ram_usage_bytes": 0,
+           "disk_usage_bytes": 0,
+           "is_appendable": false,
+           "index_schema": {
+            "page_id": {
+             "data_type": "integer",
+             "params": {
+              "type": "integer",
+              "lookup": null,
+              "range": null,
+              "is_principal": null,
+              "on_disk": true
+             },
+             "points": 3651114
+            }
+           },
+           "vector_data": {
+            "": {
+             "num_vectors": 3937617,
+             "num_indexed_vectors": 3937617,
+             "num_deleted_vectors": 0
+            }
+           }
+          }
+         },
+         {
+          "info": {
+           "segment_type": "indexed",
+           "num_vectors": 3026598,
+           "num_points": 2843263,
+           "num_indexed_vectors": 3026598,
+           "num_deleted_vectors": 183335,
+           "vectors_size_bytes": 5823002624,
+           "ram_usage_bytes": 0,
+           "disk_usage_bytes": 0,
+           "is_appendable": false,
+           "index_schema": {
+            "page_id": {
+             "data_type": "integer",
+             "params": {
+              "type": "integer",
+              "lookup": null,
+              "range": null,
+              "is_principal": null,
+              "on_disk": true
+             },
+             "points": 2843263
+            }
+           },
+           "vector_data": {
+            "": {
+             "num_vectors": 3026598,
+             "num_indexed_vectors": 3026598,
+             "num_deleted_vectors": 0
+            }
+           }
+          }
+         },
+         {
+          "info": {
+           "segment_type": "indexed",
+           "num_vectors": 3890775,
+           "num_points": 3890775,
+           "num_indexed_vectors": 3890775,
+           "num_deleted_vectors": 0,
+           "vectors_size_bytes": 7968307200,
+           "ram_usage_bytes": 0,
+           "disk_usage_bytes": 0,
+           "is_appendable": false,
+           "index_schema": {
+            "page_id": {
+             "data_type": "integer",
+             "params": {
+              "type": "integer",
+              "lookup": null,
+              "range": null,
+              "is_principal": null,
+              "on_disk": true
+             },
+             "points": 3890775
+            }
+           },
+           "vector_data": {
+            "": {
+             "num_vectors": 3890775,
+             "num_indexed_vectors": 3890775,
+             "num_deleted_vectors": 0
+            }
+           }
+          }
+         },
+         {
+          "info": {
+           "segment_type": "indexed",
+           "num_vectors": 3831184,
+           "num_points": 3604910,
+           "num_indexed_vectors": 3831184,
+           "num_deleted_vectors": 226274,
+           "vectors_size_bytes": 7382855680,
+           "ram_usage_bytes": 0,
+           "disk_usage_bytes": 0,
+           "is_appendable": false,
+           "index_schema": {
+            "page_id": {
+             "data_type": "integer",
+             "params": {
+              "type": "integer",
+              "lookup": null,
+              "range": null,
+              "is_principal": null,
+              "on_disk": true
+             },
+             "points": 3604910
+            }
+           },
+           "vector_data": {
+            "": {
+             "num_vectors": 3831184,
+             "num_indexed_vectors": 3831184,
+             "num_deleted_vectors": 0
+            }
+           }
+          }
+         },
+         {
+          "info": {
+           "segment_type": "indexed",
+           "num_vectors": 2118111,
+           "num_points": 2118111,
+           "num_indexed_vectors": 2118111,
+           "num_deleted_vectors": 0,
+           "vectors_size_bytes": 4337891328,
+           "ram_usage_bytes": 0,
+           "disk_usage_bytes": 0,
+           "is_appendable": false,
+           "index_schema": {
+            "page_id": {
+             "data_type": "integer",
+             "params": {
+              "type": "integer",
+              "lookup": null,
+              "range": null,
+              "is_principal": null,
+              "on_disk": true
+             },
+             "points": 2118111
+            }
+           },
+           "vector_data": {
+            "": {
+             "num_vectors": 2118111,
+             "num_indexed_vectors": 2118111,
+             "num_deleted_vectors": 0
+            }
+           }
+          }
+         },
+         {
+          "info": {
+           "segment_type": "indexed",
+           "num_vectors": 3941730,
+           "num_points": 3941730,
+           "num_indexed_vectors": 3941730,
+           "num_deleted_vectors": 0,
+           "vectors_size_bytes": 8072663040,
+           "ram_usage_bytes": 0,
+           "disk_usage_bytes": 0,
+           "is_appendable": false,
+           "index_schema": {
+            "page_id": {
+             "data_type": "integer",
+             "params": {
+              "type": "integer",
+              "lookup": null,
+              "range": null,
+              "is_principal": null,
+              "on_disk": true
+             },
+             "points": 3941730
+            }
+           },
+           "vector_data": {
+            "": {
+             "num_vectors": 3941730,
+             "num_indexed_vectors": 3941730,
+             "num_deleted_vectors": 0
+            }
+           }
+          }
+         },
+         {
+          "info": {
+           "segment_type": "indexed",
+           "num_vectors": 3951348,
+           "num_points": 3951348,
+           "num_indexed_vectors": 3951348,
+           "num_deleted_vectors": 0,
+           "vectors_size_bytes": 8092360704,
+           "ram_usage_bytes": 0,
+           "disk_usage_bytes": 0,
+           "is_appendable": false,
+           "index_schema": {
+            "page_id": {
+             "data_type": "integer",
+             "params": {
+              "type": "integer",
+              "lookup": null,
+              "range": null,
+              "is_principal": null,
+              "on_disk": true
+             },
+             "points": 3951348
+            }
+           },
+           "vector_data": {
+            "": {
+             "num_vectors": 3951348,
+             "num_indexed_vectors": 3951348,
+             "num_deleted_vectors": 0
+            }
+           }
+          }
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "status": "ok",
+ "time": 0.011215677
+}
