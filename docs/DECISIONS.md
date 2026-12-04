@@ -25,6 +25,7 @@ only the conclusion, and say what was accepted as a cost.
 | [D13](#d13) | 2026-11-28 | The semantic index's store is kept: a build's prune also keeps the article store the semantic index is paired with |
 | [D14](#d14) | 2026-11-29 | The semantic index catches up in place, reusing vectors: a monthly run embeds only the text that is new |
 | [D15](#d15) | 2026-12-03 | The semantic catch-up runs by itself after each successful build: Qdrant's memory cap is borrowed for the run, and semantic search waits for `green` |
+| [D16](#d16) | 2026-12-03 | The catch-up writes kept payloads by page, keeps legacy points legacy, and prepares pages in parallel |
 
 <a id="d1"></a>
 ## D1 - 2026-10-16 - A local Wikipedia mirror
@@ -740,7 +741,9 @@ updates or re-aliases the collection (an HNSW parameter change rebuilds every se
   section shifts the overlapping spans after it, so chunk numbers say little. A new passage takes the vector of
   *any* point of its page that was embedded from the same text, under any id: **keep** (same id, same text: only
   the payload is written), **move** (the vector is read from the source point and upserted under the new id) or
-  **embed**. A rename changes the title in every passage, so every passage of a renamed page is embedded.
+  **embed**. A rename changes the title in every passage, so every passage of a renamed page is embedded. (Not quite:
+  a passage whose heading equals the title, ignoring case, is embedded without the title, so a case-only rename keeps
+  it; corrected in [D16](#d16).)
 * **A new payload field, `embed_hash`**: `records.text_hash` of the passage's embedding text, written by the
   catch-up on every point it writes and by the full run on every point from now on. It makes what a held point was
   embedded from explicit. A point without it was written by the full run before the field existed or by a completed
@@ -864,3 +867,92 @@ manual step in the month was the catch-up, and nothing showed when it was forgot
 * **Not yet proven on the box:** `OnSuccess=` and the empty `EMBED_ARGS=` override of the default are covered by the
   deploy tests but untested on a real systemd 252 until the build of 2027-01-02. If the catch-up does not start after
   that build, `wiki-mirror embed-now` is the fallback and health says so after 2 days.
+
+<a id="d16"></a>
+## D16 - 2026-12-03 - The catch-up writes kept payloads by page, keeps legacy points legacy, and prepares pages in parallel
+
+**Context.** The first run of the November to December catch-up (2026-12-03) ran at 900-980 passages/s, then 500-700
+once Qdrant's optimizer began building graphs. On the reference box (Qdrant 1.12.4) the kept passages were about 76% of
+the points written and the payload updates about 80% of the write time: `batch_update_points` of 256 single-point
+operations averaged 434 ms, against 264 ms per 128-point upsert. The build stage's scrolls averaged 713 ms and the stage
+was busy about 45 s of every minute, with the rest of the box about 85% idle. The run was paused at 19:47 (page id
+217,104 of 770,646 listed) to change the write path, after the measurements below.
+
+* **Benchmark (local, Qdrant 1.12.4, 5M points, 8-dimension vectors, the real payload shape).** 256 single-point
+  operations with the full payload took 242 ms; with only the 2 changed keys 218 ms; one operation on 256 points 4-5 ms;
+  4 operations of 64 points 7 ms; `wait=False` 7 ms. The cost is the server applying the operations of a request one
+  after another, about 1 ms each, whatever their size. `set_payload` with a subset of keys merges (verified on 100
+  points).
+* **Rehearsal of the staged Qdrant upgrade, 1.12.4 to 1.20.3** (9 hops, all lossless on up to 15M points): no speed-up
+  for this write pattern (`set_payload` of the main set 273 ms before, 267 ms after), and scrolls up to 75% slower when
+  warm. The 1.16.3 gnu tarball lacks RocksDB and cannot migrate (the `.deb`'s binary can). Payload storage grew by
+  about 260-300 bytes a point after migration, and the API is down during it (estimated 5-15 minutes on the box).
+* **Local simulation of preparing pages in parallel, with 50 ms scrolls:** 1.10 s, 0.64 s and 0.39 s of wall time for 1,
+  2 and 4 builders. `reconcile` is GIL-bound (about 1 ms a page, 1.04 ms on one thread and 1.20 ms on four), so the gain
+  is overlapped Qdrant and store waits, not CPU.
+
+**Decision.** Two changes to `catchup.py`, neither a format change (`deploy/FORMAT` is untouched).
+
+* **A kept point is written by the keys that differ, and the points that need the same keys are one operation.** A
+  kept point's vector is right; its payload differs from the new one only by page-level keys (`text_hash`,
+  `revision_id`, `disambiguation`), the same on every point of the page. So `reconcile` returns `KeepGroup`s, each the
+  differing keys and the points to write them to (at most 1,024 per operation), and a window sends one
+  `SetPayloadOperation` per group: about one per changed page instead of one per kept point. The counters still count
+  points.
+* **A legacy point stays legacy.** A point written by the first full run, before `embed_hash` existed, has none, and
+  81% of the reference box's collection is such points (sampled 2026-12-03). Storing the hash on a kept point would
+  make every update its own operation, which is the cost above, so a kept legacy point is written without it and goes on
+  deriving it: `_made_from` accepts the old article's or the target's `text_hash` and derives the text from the old
+  article either way. Moves and embeds still write the whole payload, `embed_hash` included. Verify (`_residue`)
+  therefore requires `embed_hash` only on the points of `renamed` pages (a lost rewrite there shows as its absence).
+* **Kept legacy points of a renamed page carry their `embed_hash`.** A rename leaves a passage's embedding text alone
+  where the title is not part of it: `compose_indexed_text` drops the title from a passage whose heading equals it,
+  ignoring case. That passage's point is kept, and on a legacy collection it has no hash, so a case-only rename of such
+  a page refused the whole catch-up (found in review, reproduced). When a page's title differs from the applied
+  snapshot's, `reconcile` writes the hash with the kept legacy point's update, so every point of a renamed page carries
+  one by construction: one operation a point on those pages, which are rare. Rejected: exempting renamed pages' legacy
+  points from the check, which would lose the way verify finds a lost rewrite on a renamed page.
+* **Pages are prepared by four threads.** `_ReadAhead` prepares blocks of 64 pages (the scroll, the store reads,
+  `reconcile`) on 4 threads, ahead of the window being assembled. A serial assembler packs the prepared pages into
+  windows by the same two caps as before, and the commits stay strictly in window order (`_Commits`, unchanged), so the
+  windows, their operations and the checkpoints are what one builder would make. At most 576 pages are prepared ahead,
+  and they hold no vectors.
+
+**Alternatives considered.**
+
+* **Upgrade Qdrant to 1.20.3 for its Gridstore payload storage.** Rejected for speed: measured no gain for this write
+  pattern (above), and it costs a nine-hop migration with the API down, a tarball that cannot migrate, more payload
+  storage and slower warm scrolls. Deferred to a later maintenance job if it is wanted for another reason.
+* **Skip the kept rewrites entirely and check per-passage hashes at query time.** Rejected: it changes search's
+  integrity check and the hybrid fusion key (the `text_hash` checks in `search.py`), the larger risk, for no more gain
+  than merging the operations. (The per-passage hash is the later change [D14](#d14) named.)
+* **Merge only the points that already have `embed_hash`, with no rule change.** Rejected: 81% of the points are legacy,
+  so it gains about 20% this month only.
+* **More write concurrency.** Rejected: Qdrant applies the operations of a collection serially, and four concurrent
+  callers measured no gain.
+* **A process pool for `reconcile`.** Not built: threads overlap the waits, which is where the time is, and the
+  pickling of pages would cost part of what a pool gains (reasoned, not measured). Revisit if a run shows the build
+  stage CPU-bound.
+
+**Consequences.**
+
+* **[D14](#d14)'s statement that a finished catch-up equals a full run is amended.** It read: "a finished catch-up leaves
+  exactly the points a full run over the new store would write". It now holds "except that a kept point written by an
+  earlier full run keeps deriving its `embed_hash` instead of storing it".
+* **A legacy point kept for an abandoned target is embedded again.** If the keyword index is rolled back to the applied
+  snapshot mid-catch-up, or the page changes again, a legacy point already kept carries a `text_hash` that is neither
+  the old article's nor the new target's, so it is no source and its passage is embedded again: a cost, never a wrong
+  vector.
+* **Accepted: a superseded target can leave a wrong vector that the next month keeps.** The earlier target kept a
+  legacy point under the applied snapshot's title; the later target has the same text under another title and the same
+  revision, so it embeds the passage over that point, and that write is lost after being acknowledged. Verify, which
+  reads payloads only, accepts the point, and the next month derives its text under the new title and keeps a vector
+  made under the old one. Before this change the earlier target wrote the point whole with the old title's
+  `embed_hash`, so the old code missed it in verify as well but healed it a month later; now it persists. Accepted
+  because it needs all four at once: a catch-up superseded before it finished, a page renamed only in the later target,
+  a rename that made no revision (MediaWiki records one on every page move, and the revision check catches every real
+  one), and a lost acknowledged write. The fix, if ever wanted, is storing the hash on every kept legacy point, which
+  costs the per-point writes this decision exists to avoid.
+* **`build` in the progress line changed meaning:** it is now the wall seconds the apply loop waited for the next
+  window, not the busy time of one builder.
+* **Not yet measured on the box:** the combined effect. The paused catch-up resumes on this code.

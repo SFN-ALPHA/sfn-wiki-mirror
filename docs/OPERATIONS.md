@@ -710,7 +710,7 @@ Four phases, all in the log, counts and page ids only (never a title or text):
 | Phase | What you see | How long (estimates from the 2026-11-29 measurements) |
 |---|---|---|
 | Plan | `catch-up plan: <n> pages compared`, then `catch-up <name>: <A> -> <T> lists <n> added, ...`. Nothing is written until the valve and the disk floor pass. | About 6 minutes (6 min 15 s measured). |
-| Apply | A line a minute: `applied <n> of <total> listed pages (<%>); <n> embedded, <n> moved, <n> kept, <n> deleted; <rate> passages/s over the last <s> s; about <time> left; busy: build <s> s, embed wait <s> s, write <s> s`. The busy seconds are per stage since the previous line; the stages overlap, so the largest one is what paces the run. | Measured for October to November (2026-11-29): about 3.5 hours, at 420-650 passages/s written; 1,719,115 embedded (about 136 a second), 294,610 moved, 6,005,866 kept, 81,570 deleted. Two limits met: the catch-up kept at most about 16 embedding requests open (windows of at most 32 vectors, about 65,000 of them, since raised to 1,024), and the three bge-m3 nodes then serving were near their capacity (30k tokens/s, real passages averaging 209 tokens). A load test on 2026-12-01 with five nodes measured 45-50k tokens/s, about 210-240 passages/s; set `embedding_concurrency` above the cluster's slots (the reference box: 32, with `embedding_batch` 16). Expect about 2 hours for a month like November on that cluster, longer for a two-month gap. |
+| Apply | A line a minute: `applied <n> of <total> listed pages (<%>); <n> embedded, <n> moved, <n> kept, <n> deleted; <rate> passages/s over the last <s> s; about <time> left; busy: build <s> s, embed wait <s> s, write <s> s`. The busy seconds are per stage since the previous line; the stages overlap, so the largest one is what paces the run. `build` is the wall seconds the apply loop waited for the next window to be assembled (pages are prepared by four threads ahead of it), so a small `build` means the write or the embedding is the limit ([D16](DECISIONS.md#d16)). A kept passage is written by the keys that differ, one Qdrant operation for the points of a page that need the same ones; `kept` still counts points. | Measured for October to November (2026-11-29): about 3.5 hours, at 420-650 passages/s written; 1,719,115 embedded (about 136 a second), 294,610 moved, 6,005,866 kept, 81,570 deleted. Two limits met: the catch-up kept at most about 16 embedding requests open (windows of at most 32 vectors, about 65,000 of them, since raised to 1,024), and the three bge-m3 nodes then serving were near their capacity (30k tokens/s, real passages averaging 209 tokens). A load test on 2026-12-01 with five nodes measured 45-50k tokens/s, about 210-240 passages/s; set `embedding_concurrency` above the cluster's slots (the reference box: 32, with `embedding_batch` 16). Expect about 2 hours for a month like November on that cluster, longer for a two-month gap. |
 | Verify | `verifying <n> listed pages`: every listed page's points are read back, then the exact point count. | About 5 minutes for 918,564 listed pages, then a 60 s settle (2026-11-29). |
 | Settle | `verified; waiting 60 s for what was written to reach the disk`, a second count, then `catch-up <name> complete: now reflects snapshot <T> with <N> points (...)`. | 60 seconds. |
 
@@ -728,8 +728,14 @@ in its Semantic index block. Health stays `ok`.
 (embedding wait 0 s, windows of 1,024 vectors), then 500-700 passages/s once Qdrant's optimizer began building graphs
 alongside. Qdrant's telemetry over the run showed payload updates (`batch_update_points`, the "kept" passages) at
 about 80% of the write time (434 ms on average per 256 operations), against 264 ms per 128-point upsert, with one
-RocksDB thread at 100% CPU and the rest of the box about 85% idle; the build stage's scrolls averaged 713 ms. The run
-was paused at 19:47 (page id 217,104, about 4% of the 770,646 listed pages) to upgrade Qdrant first.
+RocksDB thread at 100% CPU and the rest of the box about 85% idle; the build stage's scrolls averaged 713 ms, and the
+build stage was busy about 45 s of every minute. Kept passages were about 76% of the points written. A local benchmark
+(Qdrant 1.12.4, 5M points) showed that the cost is the number of operations, about 1 ms each: 256 single-point operations
+242 ms, one operation on the same 256 points 4-5 ms. A rehearsal of the staged upgrade to Qdrant 1.20.3 (nine hops, all
+lossless) gave no speed-up for this write pattern, so the upgrade is deferred to a later maintenance job, not done for
+speed. The run was paused at 19:47 (page id 217,104, about 4% of the 770,646 listed pages) to change the write path
+instead ([D16](DECISIONS.md#d16): kept payloads written by page, legacy points kept legacy, pages prepared on four
+threads); it resumes from its checkpoint on that code. The combined effect is not yet measured on the box.
 
 **Interruptions.** A stop, a failure or a reboot resumes at the next `embed-now` (or the unit's own retry): the
 checkpoint is the last window written, and a window repeated costs at most a few embeddings, never a wrong vector.

@@ -416,8 +416,9 @@ def embed_hash(article: Article, chunk: Chunk) -> int:
     `records.text_hash` of `passage_embedding_text`: title, heading and passage. It names the
     text a vector was embedded from, which is what the catch-up keys reuse on: a vector may stand
     for any passage with the same `embed_hash`, whatever article version or chunk number it was
-    cut for. Every point written by the catch-up, and by a full run since, carries it in its
-    payload (`semantic_payload`).
+    cut for. Every point a full run writes, and every point the catch-up moves or embeds, carries
+    it in its payload (`semantic_payload`). A point a full run wrote before the field existed
+    has none, and the catch-up leaves it so when it keeps it: `catchup._made_from` derives it.
 
     Args:
         article: The article the passage was cut from (only its title is used).
@@ -435,7 +436,8 @@ def semantic_payload(article: Article, chunk: Chunk) -> dict[str, Any]:
     The lexical collection's payload (`index.passage_payload`, untouched, so the two collections
     stay joinable) plus `embed_hash`. The full run and the catch-up both build payloads here, so
     the two paths cannot drift: a catch-up that has finished leaves exactly the points a full run
-    over the new store would write.
+    over the new store would write, except that a kept point written by an earlier full run keeps
+    deriving its `embed_hash` instead of storing it (`catchup`, module docstring).
 
     Args:
         article: The article the chunk was cut from.

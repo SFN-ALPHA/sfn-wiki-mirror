@@ -365,7 +365,7 @@ disambiguation-only pages, over a base of 41,590,915 points. The apply took abou
 of them) that kept at most about 16 embedding requests open, and by the three bge-m3 nodes then serving, which were
 near their capacity. Windows now hold 1,024 vectors (2026-12-01), and a load test of the five-node cluster measured
 45-50k tokens/s, about 210-240 passages/s: about 2 hours for a month like November, after which the cluster is the
-limit. The progress line now reports the busy time of each stage, to show what bounds the next run. (2) 76% of the writes only change the article's hash; a per-passage hash would skip them (D14). (3) Qdrant
+limit. The progress line now reports the busy time of each stage, to show what bounds the next run. (2) 76% of the writes only change the article's hash, and Qdrant's cost is the number of operations (about 1 ms each), not their size. **Built 2026-12-03 (D16):** a kept point is written by the keys that differ and the points of a page that need the same ones are one operation, and a legacy point (written before `embed_hash` existed, 81% of the collection) stays without it; a per-passage hash that skips the writes was rejected as the larger risk for no more gain. Building several windows at once is also **built (D16):** pages are prepared ahead by four threads, while windows are still committed in order. A Qdrant upgrade to 1.20.3 for payload speed was rehearsed and measured no gain; it is deferred. Not yet measured on the box: the combined effect. (3) Qdrant
 on a 16K dataset reads 3 to 3.5 times less from disk ([OPERATIONS.md](OPERATIONS.md#memory-and-disk-guidance)). (4)
 After the apply, Qdrant's memory stays high until its optimizer finishes, and under the 24G cap every search timed out
 until the cap was raised for a while ([OPERATIONS.md](OPERATIONS.md#the-monthly-catch-up)); **built 2026-12-03
@@ -471,8 +471,8 @@ page, 30,235 pages)** measured what that saves: of a changed page's new passages
 another point id and 20% need an embedding, so about **1.6 million embeddings and 2.6 hours** for one month, and
 about 2.5 to 3 million (4 to 5 hours) for October to December in one run, plus a plan of about 6 minutes (measured
 2026-11-29 with the four-thread scan) and the verify. The Qdrant side is dearer than the embedding: every point of a changed page is rewritten, about 9.4 million
-a month (22% of the collection), and 76% of those rewrites change only the article's hash; a per-passage hash would
-avoid them and is a later change (D14). The safety valve was set at 40% (point 5), above October to December's
+a month (22% of the collection), and 76% of those rewrites change only the article's hash. D16 (2026-12-03) cut their cost by
+writing only the keys that differ, one operation per page; a per-passage hash that avoids them was rejected there. The safety valve was set at 40% (point 5), above October to December's
 expected 20% to 25%.
 
 **What it relies on.** Annotation capture must leave the stored text byte-identical (Part 1 above). If it did not,

@@ -12,7 +12,14 @@ the operations alone would.
 Failure paths named there: a removed page, a page that shrank, ids that are not contiguous, a
 point of unknown text (a foreign `text_hash`, or no old article to name it), a source overwritten
 by an earlier part-applied run, a page that was reverted after the target moved on, and a
-reconcile repeated after every possible partial application.
+reconcile repeated after every possible partial application. A kept point is written by the
+keys that differ, in groups (`KeepGroup`), and a kept point of a collection that has no
+`embed_hash` stays without it: the tests name the groups, the legacy and hashed points that
+share one, the points that need different keys, a legacy point that carries the target's text
+hash (a window repeated after it was written) and so is still recognised, and one that carries a
+superseded target's, which is embedded again. A short group of tests on `_Window` and
+`_keep_operations` follows: pages with the same keys share an operation, which is split at
+`_KEEP_POINTS`, and `kept` counts points.
 
 The engine tests (`choose_mode`, `run_catch_up`) follow, from "the engine". They run against
 Qdrant's in-memory local mode, two real article stores under a test `data_dir` and a fake embedder
@@ -22,7 +29,15 @@ have the same ids, payloads and vectors. Faults are injected through `_Chaos`, a
 that crashes after a chosen write, loses a write silently, or fails in transport; and through a
 patched state writer for the crash just before (or just after) a checkpoint. The collection is
 seeded both as a full run now writes it and as the live one is (no point has `embed_hash`), and
-the tests that matter for resuming run on both. Failure paths named there: a crash after every
+the tests that matter for resuming run on both. In the legacy seed the oracle allows a point to
+lack `embed_hash` only where it is a kept point (its embedded text is October's at the same id),
+and the main legacy test requires exactly those points to lack it. A catch-up writes about one
+set-payload operation a page (`_Chaos.payload_operations` counts them), the next month's catch-up
+still keeps what this one kept, and a crash after the keep updates embeds none of them again.
+Verify is qualified on its own too (`_residue`, from payloads alone): it accepts kept legacy
+points, and finds a lost keep update (old text hash, revision or flag), a lost upsert over a
+legacy point on a changed page and on a renamed page, where the missing hash is what shows it.
+Failure paths named there: a crash after every
 step of a window's commit, a failed commit with later windows already built, a write lost after
 verify passed (a power cut) and the settling wait that guards it, a crash in the re-plan (before
 and after its state is written), in the whole-list re-apply and in the finish, a lost upsert of an
@@ -32,6 +47,16 @@ the old target touched, a damaged change list or one for another catch-up, a sec
 the middle of a page, the safety valve, the embed trip (and its refusal on a rerun), a collection
 whose count is not what its state says, a store of the applied snapshot that is gone, a transport
 failure, and a log that must carry no title or text.
+
+The pages of the list are prepared by several builder threads, ahead of the window being built
+(`catchup._ReadAhead`), and a wider world (`_wide_world`: ninety-eight pages, about forty listed)
+gives them blocks enough to run at once. The windows, their operations, the texts embedded and
+the end state must be those of one builder, and of a model that packs the pages one at a time
+(`_serial_windows`), under five ways of cutting the list; the commits stay in window order when a
+later block is ready first, and the checkpoints go with them; the first failure in list order is
+the one raised, from a builder or from a commit, and leaves no thread running and nothing written
+after it; the pages prepared ahead reach their bound and never pass it, and the builders run at the
+same time and never more than their number; a crash and a resume, and a repair, go as with one.
 
 The last group (`wait_for_green`, unit) runs the wait that follows a catch-up over a fake Qdrant
 and an injected clock and sleep that share one counter, so six hours pass in no time: it returns
@@ -56,8 +81,10 @@ import stat
 import threading
 from collections import Counter
 from collections.abc import Callable, Collection
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -78,6 +105,7 @@ from wiki_mirror.build import BuildError
 from wiki_mirror.catchup import (
     CatchUpReport,
     HeldPoint,
+    KeepGroup,
     PageOps,
     choose_mode,
     reconcile,
@@ -199,8 +227,10 @@ class _Collection:
             self.points[destination] = _Point(dict(payload), vector)
         if upserts is not None:
             return
-        for point_id, payload in ops.keep_updates:
-            self.points[point_id].payload.update(payload)
+        for group in ops.keep_updates:
+            for point_id in group.point_ids:
+                # A set-payload merges: the keys the group does not name stay as they are.
+                self.points[point_id].payload.update(group.payload)
         for point_id in ops.deletes:
             del self.points[point_id]
 
@@ -210,22 +240,43 @@ def _chunk(article: Article, index: int) -> Chunk:
     return next(chunk for chunk, _ in embeddable_passages(article)[0] if chunk.index == index)
 
 
+def _kept(ops: PageOps) -> list[int]:
+    """The ids of every point `ops` keeps (updates the payload of), ascending, across its groups."""
+    return sorted(point_id for group in ops.keep_updates for point_id in group.point_ids)
+
+
+def _assert_is_full_run(held: _Collection, target: Article) -> None:
+    """The points equal what a full run over `target` writes, but for a kept legacy point's hash.
+
+    A kept point of an earlier full run has no `embed_hash` (it keeps deriving it); every other
+    point, and every vector, is exactly the full run's.
+    """
+    expected = _Collection.full_run(target).points
+    assert held.points.keys() == expected.keys()
+    for point_id, point in held.points.items():
+        want = expected[point_id]
+        assert point.vector == want.vector
+        if "embed_hash" in point.payload:
+            assert point.payload == want.payload
+        else:
+            assert point.payload == {k: v for k, v in want.payload.items() if k != "embed_hash"}
+
+
 # -- the page keeps its text ---------------------------------------------------------------------
 
 
 @pytest.mark.unit
-def test_reconcile_unchanged_text_keeps_every_point_and_updates_payload() -> None:
+def test_reconcile_unchanged_text_keeps_every_legacy_point_and_updates_only_the_revision() -> None:
     old = _page()
     target = _page(revision_id=72)
     held = _Collection.full_run(old, legacy=True)
     ops = reconcile(_PAGE, target, old, held.held())
-    assert [point_id for point_id, _ in ops.keep_updates] == [_id(n) for n in range(5)]
+    # One group for the page, naming the one key that differs; a legacy point is not given a hash.
+    assert ops.keep_updates == (KeepGroup({"revision_id": 72}, tuple(_id(n) for n in range(5))),)
     assert (ops.moves, ops.embeds, ops.deletes, ops.delta) == ((), (), (), 0)
-    for number, (_, payload) in enumerate(ops.keep_updates):
-        assert payload["revision_id"] == 72
-        assert payload["embed_hash"] == embed.embed_hash(target, _chunk(target, number))
     held.apply(ops)
-    assert held.points == _Collection.full_run(target).points
+    _assert_is_full_run(held, target)
+    assert all("embed_hash" not in point.payload for point in held.points.values())
 
 
 @pytest.mark.unit
@@ -234,8 +285,9 @@ def test_reconcile_disambiguation_only_updates_payload_without_vectors() -> None
     target = _page(is_disambiguation=True)
     held = _Collection.full_run(old)
     ops = reconcile(_PAGE, target, old, held.held())
-    assert [point_id for point_id, _ in ops.keep_updates] == [_id(n) for n in range(5)]
-    assert all(payload["disambiguation"] is True for _, payload in ops.keep_updates)
+    assert ops.keep_updates == (
+        KeepGroup({"disambiguation": True}, tuple(_id(n) for n in range(5))),
+    )
     assert (ops.moves, ops.embeds, ops.deletes, ops.delta) == ((), (), (), 0)
     held.apply(ops)
     assert held.points == _Collection.full_run(target).points
@@ -278,25 +330,78 @@ def test_reconcile_inserted_section_moves_shifted_chunks() -> None:
     assert [(dst, text) for dst, text, _ in ops.embeds] == [
         (_id(1), passage_embedding_text(target, _chunk(target, 1)))
     ]
-    assert [point_id for point_id, _ in ops.keep_updates] == [_id(0)]
+    assert _kept(ops) == [_id(0)]
     assert (ops.deletes, ops.delta) == ((), 1)
     held.apply(ops)
-    assert held.points == _Collection.full_run(target).points
+    _assert_is_full_run(held, target)
 
 
 @pytest.mark.unit
-def test_reconcile_edited_chunk_is_embedded_and_neighbours_kept() -> None:
+def test_reconcile_edited_chunk_is_embedded_and_neighbours_kept_by_one_group() -> None:
     old = _page()
     target = _page({**_SECTIONS, "Geography": _para("Geography, as revised")})
     held = _Collection.full_run(old, legacy=True)
     ops = reconcile(_PAGE, target, old, held.held())
     assert [dst for dst, _, _ in ops.embeds] == [_id(2)]
-    assert [point_id for point_id, _ in ops.keep_updates] == [_id(0), _id(1), _id(3), _id(4)]
     assert (ops.moves, ops.deletes, ops.delta) == ((), (), 0)
-    # The kept points carry the page's new text hash, which is the only thing that changed.
-    assert {payload["text_hash"] for _, payload in ops.keep_updates} == {target.text_hash}
+    # The kept points carry the page's new text hash, which is the only thing that changed, so
+    # one operation writes it to all four; the embedded point gets its whole payload instead.
+    assert ops.keep_updates == (
+        KeepGroup({"text_hash": target.text_hash}, (_id(0), _id(1), _id(3), _id(4))),
+    )
+    held.apply(ops)
+    _assert_is_full_run(held, target)
+    hashed = {number for number in range(5) if "embed_hash" in held.points[_id(number)].payload}
+    assert hashed == {2}  # only the embedded point has one, as only it was written whole
+
+
+@pytest.mark.unit
+def test_reconcile_kept_hashed_points_are_updated_without_an_embed_hash_key() -> None:
+    old = _page()
+    target = _page({**_SECTIONS, "Geography": _para("Geography, as revised")}, revision_id=72)
+    held = _Collection.full_run(old)
+    ops = reconcile(_PAGE, target, old, held.held())
+    # A hashed point's `embed_hash` is the new one already (it is kept because it is).
+    assert ops.keep_updates == (
+        KeepGroup(
+            {"revision_id": 72, "text_hash": target.text_hash},
+            (_id(0), _id(1), _id(3), _id(4)),
+        ),
+    )
     held.apply(ops)
     assert held.points == _Collection.full_run(target).points
+
+
+@pytest.mark.unit
+def test_reconcile_legacy_and_hashed_points_of_one_page_share_a_group() -> None:
+    old = _page()
+    target = _page({**_SECTIONS, "Geography": _para("Geography, as revised")})
+    held = _Collection.full_run(old, legacy=True)
+    # A page the first catch-up (which gave a kept point its hash) left half-and-half.
+    for number in (1, 3):
+        held.points[_id(number)].payload["embed_hash"] = embed_hash(old, _chunk(old, number))
+    ops = reconcile(_PAGE, target, old, held.held())
+    assert ops.keep_updates == (
+        KeepGroup({"text_hash": target.text_hash}, (_id(0), _id(1), _id(3), _id(4))),
+    )
+
+
+@pytest.mark.unit
+def test_reconcile_points_that_need_different_keys_are_different_groups() -> None:
+    old = _page()
+    target = _page({**_SECTIONS, "Geography": _para("Geography, as revised")}, revision_id=72)
+    held = _Collection.full_run(old, legacy=True)
+    # Chunk 1 already has the new revision (say a repair wrote it), and chunk 4 already has the
+    # whole new payload: it needs nothing.
+    held.points[_id(1)].payload["revision_id"] = 72
+    held.points[_id(4)].payload.update(revision_id=72, text_hash=target.text_hash)
+    ops = reconcile(_PAGE, target, old, held.held())
+    assert ops.keep_updates == (
+        KeepGroup({"revision_id": 72, "text_hash": target.text_hash}, (_id(0), _id(3))),
+        KeepGroup({"text_hash": target.text_hash}, (_id(1),)),
+    )
+    held.apply(ops)
+    _assert_is_full_run(held, target)
 
 
 @pytest.mark.unit
@@ -310,6 +415,48 @@ def test_reconcile_rename_embeds_every_passage() -> None:
     assert (ops.keep_updates, ops.moves, ops.deletes, ops.delta) == ((), (), (), 0)
     held.apply(ops)
     assert held.points == _Collection.full_run(target).points
+
+
+#: Four sections, the second headed by the page's own title: `compose_indexed_text` leaves the
+#: title out of that passage (it equals the heading, ignoring case), so a rename to another case
+#: of the title leaves that passage's embedding text as it was, and changes the other three's.
+_TITLED_SECTIONS = {
+    "": _para("The lead"),
+    "Atlantis": _para("Atlantis"),
+    "History": _para("History"),
+    "Economy": _para("Economy"),
+}
+
+
+def _case_renamed_pages() -> tuple[Article, Article]:
+    """A page with a section headed by its title, before and after a rename to ALL CAPS."""
+    return _page(_TITLED_SECTIONS), _page(_TITLED_SECTIONS, title="ATLANTIS", revision_id=72)
+
+
+@pytest.mark.unit
+def test_reconcile_case_only_rename_gives_the_kept_legacy_point_its_embed_hash() -> None:
+    old, target = _case_renamed_pages()
+    held = _Collection.full_run(old, legacy=True)
+    ops = reconcile(_PAGE, target, old, held.held())
+    # The passage whose text did not change is kept, and the others, which carry the title, are
+    # embedded again. A legacy point is written with its `embed_hash` on a renamed page, so that
+    # every point of one has it.
+    assert [dst for dst, _, _ in ops.embeds] == [_id(0), _id(2), _id(3)]
+    hashed = {"embed_hash": embed_hash(target, _chunk(target, 1)), "revision_id": 72}
+    assert ops.keep_updates == (KeepGroup(hashed, (_id(1),)),)
+    held.apply(ops)
+    _assert_is_full_run(held, target)
+    assert all("embed_hash" in point.payload for point in held.points.values())
+    # Reconciled again, the page needs nothing.
+    again = reconcile(_PAGE, target, old, held.held())
+    assert (again.keep_updates, again.moves, again.embeds, again.deletes) == ((), (), (), ())
+
+
+@pytest.mark.unit
+def test_reconcile_case_only_rename_of_a_hashed_page_writes_no_hash() -> None:
+    old, target = _case_renamed_pages()
+    ops = reconcile(_PAGE, target, old, _Collection.full_run(old).held())
+    assert ops.keep_updates == (KeepGroup({"revision_id": 72}, (_id(1),)),)
 
 
 @pytest.mark.unit
@@ -343,10 +490,10 @@ def test_reconcile_shrunk_page_deletes_held_minus_new_ids() -> None:
     held = _Collection.full_run(old, legacy=True)
     ops = reconcile(_PAGE, target, old, held.held())
     assert ops.deletes == (_id(4),)
-    assert [point_id for point_id, _ in ops.keep_updates] == [_id(n) for n in range(4)]
+    assert _kept(ops) == [_id(n) for n in range(4)]
     assert (ops.moves, ops.embeds, ops.delta) == ((), (), -1)
     held.apply(ops)
-    assert held.points == _Collection.full_run(target).points
+    _assert_is_full_run(held, target)
 
 
 @pytest.mark.unit
@@ -370,7 +517,8 @@ def test_reconcile_noncontiguous_ids_are_not_deleted_wrongly(
     stray = replace(held.held()[0], point_id=_id(4), chunk=4)
     ops = reconcile(_PAGE, target, target, [*held.held(), stray])
     assert ops.deletes == (_id(4),)
-    assert [point_id for point_id, _ in ops.keep_updates] == [_id(0), _id(2), _id(3)]
+    # Already the target's page: the legacy points need nothing written.
+    assert ops.keep_updates == ()
     assert (ops.moves, ops.embeds, ops.delta) == ((), (), 0)
 
 
@@ -460,7 +608,7 @@ def test_reconcile_partially_applied_page_is_idempotent(upserts: int) -> None:
     again = reconcile(_PAGE, target, old, held.held())
     held.apply(again)
     # Every point has the right payload and a vector made from the right text: no wrong source.
-    assert held.points == _Collection.full_run(target).points
+    _assert_is_full_run(held, target)
     assert again.delta == first.delta == 1
     assert reconcile(_PAGE, target, old, held.held()) == PageOps((), (), (), (), 1)
 
@@ -489,7 +637,11 @@ def test_reconcile_reverted_page_is_repaired_from_what_the_collection_holds() ->
     held = _Collection.full_run(original, legacy=True)
     held.apply(reconcile(_PAGE, changed, original, held.held()))
     ops = reconcile(_PAGE, original, original, held.held())
-    assert ops.embeds == ()
+    # The lead was kept, so its point carries `changed`'s text hash and no embed hash: for a target
+    # that is neither text it knows, nothing says what its vector is, and the lead is embedded
+    # again (the cost of a superseded target; the vector is never guessed). Every other passage
+    # comes back by a move from a point that names its own text.
+    assert [dst for dst, _, _ in ops.embeds] == [_id(0)]
     assert ops.deletes == (_id(5),)
     assert [(src, dst) for src, dst, _ in ops.moves] == [
         (_id(2), _id(1)),
@@ -500,6 +652,69 @@ def test_reconcile_reverted_page_is_repaired_from_what_the_collection_holds() ->
     assert ops.delta == 0
     held.apply(ops)
     assert held.points == _Collection.full_run(original).points
+
+
+@pytest.mark.unit
+def test_reconcile_legacy_point_kept_for_a_superseded_target_is_embedded_again() -> None:
+    old = _page()
+    first = _page({**_SECTIONS, "Geography": _para("Geography, as revised")})
+    second = _page({**_SECTIONS, "Geography": _para("Geography, revised again")})
+    held = _Collection.full_run(old, legacy=True)
+    held.apply(reconcile(_PAGE, first, old, held.held()))
+    # The first target kept four points, which now carry its text hash and no embed hash. The
+    # second target is neither that text nor the old one, so they are not trusted: embedded again.
+    ops = reconcile(_PAGE, second, old, held.held())
+    assert [dst for dst, _, _ in ops.embeds] == [_id(n) for n in range(5)]
+    assert (ops.keep_updates, ops.moves, ops.deletes, ops.delta) == ((), (), (), 0)
+    held.apply(ops)
+    assert held.points == _Collection.full_run(second).points
+
+
+@pytest.mark.unit
+def test_reconcile_legacy_point_with_the_target_text_hash_is_read_under_the_old_title() -> None:
+    old = _page()
+    target = _page({**_SECTIONS, "Geography": _para("Geography, as revised")}, title="Poseidonis")
+    held = _Collection.full_run(old, legacy=True)
+    # As if a target with this very text and the old title had kept every point: they carry
+    # the target's text hash, and their vectors are the old title's. Read under the target's title
+    # they would be kept, with the wrong vectors; they are read under the old one, so nothing is.
+    for point in held.points.values():
+        point.payload["text_hash"] = target.text_hash
+    ops = reconcile(_PAGE, target, old, held.held())
+    assert (ops.keep_updates, ops.moves) == ((), ())
+    assert [dst for dst, _, _ in ops.embeds] == [_id(n) for n in range(5)]
+    assert all("Poseidonis" in text for _, text, _ in ops.embeds)
+
+
+@pytest.mark.unit
+def test_reconcile_kept_legacy_points_are_recognised_once_their_update_was_applied() -> None:
+    old = _page()
+    target = _page({**_SECTIONS, "Geography": _para("Geography, as revised")}, revision_id=72)
+    held = _Collection.full_run(old, legacy=True)
+    held.apply(reconcile(_PAGE, target, old, held.held()))
+    # The window repeated after a crash that came after it was written: the kept points carry the
+    # target's text hash and no embed hash, and still nothing is to be done, nor embedded again.
+    assert reconcile(_PAGE, target, old, held.held()) == PageOps((), (), (), (), 0)
+
+
+@pytest.mark.unit
+def test_reconcile_next_month_derives_the_text_of_points_kept_by_the_last_one() -> None:
+    october = _page()
+    december = _page({**_SECTIONS, "Geography": _para("Geography, as revised")}, revision_id=72)
+    january = _page(
+        {**_SECTIONS, "Geography": _para("Geography, as revised"), "History": _para("History 2")},
+        revision_id=73,
+    )
+    held = _Collection.full_run(october, legacy=True)
+    held.apply(reconcile(_PAGE, december, october, held.held()))
+    # December's catch-up left chunks 0, 1, 3 and 4 legacy, with December's text hash. January's
+    # old article is December, so their text is derived from it, and only History is embedded.
+    ops = reconcile(_PAGE, january, december, held.held())
+    assert [dst for dst, _, _ in ops.embeds] == [_id(1)]
+    assert (ops.moves, ops.deletes, ops.delta) == ((), (), 0)
+    assert _kept(ops) == [_id(0), _id(2), _id(3), _id(4)]
+    held.apply(ops)
+    _assert_is_full_run(held, january)
 
 
 # -- the point count ----------------------------------------------------------------------------
@@ -524,6 +739,63 @@ def test_reconcile_delta_is_computed_from_text_not_held_points() -> None:
 def test_reconcile_page_that_is_not_the_one_asked_for_raises() -> None:
     with pytest.raises(ValueError, match="page 7 given for page 8"):
         reconcile(8, _page(), None, [])
+
+
+# -- a window's payload updates -----------------------------------------------------------------
+
+
+def _keeping(*groups: KeepGroup) -> PageOps:
+    """The operations of a page that only keeps points."""
+    return PageOps(groups, (), (), (), 0)
+
+
+def _written(window: catchup._Window) -> list[tuple[dict[str, Any], list[int]]]:
+    """What a window's payload updates write: each operation's keys and the points it names."""
+    return [
+        (operation.set_payload.payload, [int(point) for point in operation.set_payload.points])
+        for operation in catchup._keep_operations(window)
+    ]
+
+
+@pytest.mark.unit
+def test_window_pages_that_need_the_same_keys_written_share_one_operation() -> None:
+    window = catchup._Window()
+    flag = {"disambiguation": True}
+    window.add(
+        catchup._Entry(2, "disambiguation", 1, 2, True),
+        _keeping(KeepGroup(dict(flag), (_id(0), _id(1)))),
+    )
+    window.add(
+        catchup._Entry(3, "changed", 3, 4, True),
+        _keeping(
+            KeepGroup({"revision_id": 5, "text_hash": 3}, (30_000,)),
+            KeepGroup(dict(flag), (30_001,)),
+        ),
+    )
+    # Operations come in the order their keys first appeared, and a group's points in page order.
+    assert _written(window) == [
+        (flag, [_id(0), _id(1), 30_001]),
+        ({"revision_id": 5, "text_hash": 3}, [30_000]),
+    ]
+    assert window.kept == 4  # points, not operations: what the state's `catchup_kept` counts
+
+
+@pytest.mark.unit
+def test_window_group_of_more_points_than_the_bound_is_split_into_operations_of_the_same_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(catchup, "_KEEP_POINTS", 3)
+    window = catchup._Window()
+    window.add(
+        catchup._Entry(2, "changed", 1, 2, False),
+        _keeping(KeepGroup({"text_hash": 1}, tuple(range(20_000, 20_007)))),
+    )
+    assert _written(window) == [
+        ({"text_hash": 1}, [20_000, 20_001, 20_002]),
+        ({"text_hash": 1}, [20_003, 20_004, 20_005]),
+        ({"text_hash": 1}, [20_006]),
+    ]
+    assert window.kept == 7
 
 
 # -- the change list ----------------------------------------------------------------------------
@@ -677,6 +949,9 @@ class _Chaos:
         self.lose: set[int] = set()
         self.lose_limit: int | None = 1
         self.lost = 0
+        #: Every set-payload operation that reached the client, in order: the keys it writes and
+        #: the points it names (the ones it was asked for, before `silence` takes any out).
+        self.payload_operations: list[tuple[dict[str, Any], list[int]]] = []
         #: Point ids whose payload updates are silently dropped, and how many (None: every one).
         self.silence: set[int] = set()
         self.silence_limit: int | None = 1
@@ -740,19 +1015,30 @@ class _Chaos:
             return result
 
     def batch_update_points(self, **kwargs: Any) -> Any:
-        """Apply payload updates, minus the ones to silence."""
+        """Apply payload updates, minus the points to silence (an operation may name many)."""
         with self._lock:
             self._enter("batch_update_points")
             operations = []
             for operation in kwargs.pop("update_operations"):
-                [point_id] = operation.set_payload.points
-                self._record("batch_update_points", [int(point_id)])
-                if point_id in self.silence and (
-                    self.silence_limit is None or self.silenced < self.silence_limit
-                ):
-                    self.silenced += 1
-                else:
-                    operations.append(operation)
+                point_ids = [int(point_id) for point_id in operation.set_payload.points]
+                self.payload_operations.append((dict(operation.set_payload.payload), point_ids))
+                self._record("batch_update_points", point_ids)
+                applied = []
+                for point_id in point_ids:
+                    if point_id in self.silence and (
+                        self.silence_limit is None or self.silenced < self.silence_limit
+                    ):
+                        self.silenced += 1
+                    else:
+                        applied.append(point_id)
+                if applied:
+                    operations.append(
+                        models.SetPayloadOperation(
+                            set_payload=models.SetPayload(
+                                payload=operation.set_payload.payload, points=applied
+                            )
+                        )
+                    )
             result = (
                 self._client.batch_update_points(update_operations=operations, **kwargs)
                 if operations
@@ -884,19 +1170,9 @@ _LISTED = {
 }
 
 
-#: The pages `_new_articles()` lists, and every page of either store (the ones it does not list
-#: are unchanged, and the audit looks at them).
-_LISTED_PAGES = frozenset({2, 3, 4, 5, 6, 8, 9, 10})
+#: Every page of either store (the ones `_new_articles()` does not list are unchanged, and the
+#: audit looks at them).
 _ALL_PAGES = frozenset(range(1, 25))
-
-
-def _unhashed(legacy: bool, listed: Collection[int] = _LISTED_PAGES) -> set[int]:
-    """The pages that still have no `embed_hash` after a catch-up of a legacy collection.
-
-    Only the pages the catch-up listed are rewritten, and so gain it; the others stay as the full
-    run before the field existed left them.
-    """
-    return set(_ALL_PAGES - set(listed)) if legacy else set()
 
 
 #: Seed the collection as the live one is (no point has `embed_hash`) or as a full run now does.
@@ -1072,13 +1348,18 @@ def _assert_full_run(
     *,
     new: list[Article] | None = None,
     date: str = "2026-12-01",
-    unhashed: Collection[int] = (),
-) -> None:
+    legacy: bool = False,
+) -> set[int]:
     """The collection equals what a full run over the new store writes into a fresh one.
 
     Ids, payloads (`embed_hash` included) and vectors, and the point count the state records.
-    `unhashed` pages are compared without `embed_hash` (the legacy points of an unlisted page
-    stay as they were).
+    With `legacy` (the collection was seeded as the live one is, with no `embed_hash`) a point may
+    still have none, as a kept point of the full run does; it is then compared without it. A
+    point that has none must be one whose embedded text is what the full run's October gave the
+    same id: a point that merely lost its hash, or was rewritten wrongly, cannot pass.
+
+    Returns:
+        The ids of the points without `embed_hash`, so a test can say which they are.
     """
     reference = memory_client()
     snapshot = make_snapshot(date)
@@ -1090,11 +1371,63 @@ def _assert_full_run(
             _Embedder(),
         )
     )
-    want = _dump(reference, embed.collection_name(snapshot.tag), unhashed)
-    _assert_same_points(_dump(world.client, _COLLECTION, unhashed), want)
+    want = _dump(reference, embed.collection_name(snapshot.tag))
+    got = _dump(world.client, _COLLECTION)
+    unhashed = {point_id for point_id, payload, _ in got if "embed_hash" not in payload}
+    if legacy:
+        assert unhashed <= _same_text_as_october(world, want)
+        want = [
+            (point_id, _without_embed_hash_key(payload) if point_id in unhashed else payload, vec)
+            for point_id, payload, vec in want
+        ]
+    else:
+        assert unhashed == set()
+    _assert_same_points(got, want)
     state = _state(world)
     assert state["passages"] == len(want)
     assert state["applied_snapshot"] == snapshot.tag
+    return unhashed
+
+
+def _without_embed_hash_key(payload: dict[str, Any]) -> dict[str, Any]:
+    """A payload without its `embed_hash`."""
+    return {key: value for key, value in payload.items() if key != "embed_hash"}
+
+
+def _same_text_as_october(
+    world: _World, want: list[tuple[int, dict[str, Any], list[float]]]
+) -> set[int]:
+    """The ids whose passage is embedded from the very text the October store's passage had.
+
+    `want` is what the full run writes. A point of a legacy collection keeps its October vector
+    for as long as it has no `embed_hash`, so these are the only points that may still lack one.
+    """
+    october = _embed_hashes(world.old)
+    return {
+        point_id for point_id, payload, _ in want if october.get(point_id) == payload["embed_hash"]
+    }
+
+
+def _embed_hashes(articles: list[Article]) -> dict[int, int]:
+    """The `embed_hash` of every passage of the articles, by point id: an oracle for what is kept.
+
+    Independent of `reconcile`: what a passage is embedded from is a function of the article.
+    """
+    return {
+        passage_point_id(article.page_id, chunk.index): embed_hash(article, chunk)
+        for article in articles
+        for chunk, _ in embeddable_passages(article)[0]
+    }
+
+
+def _unchanged_ids(old: list[Article], new: list[Article]) -> set[int]:
+    """The ids whose passage is embedded from the very same text in both stores.
+
+    A catch-up keeps these points where they are; reconcile takes no part in this answer.
+    """
+    before = _embed_hashes(old)
+    after = _embed_hashes(new)
+    return {point_id for point_id, digest in after.items() if before.get(point_id) == digest}
 
 
 def _texts_to_embed(old: list[Article], new: list[Article]) -> list[str]:
@@ -1151,24 +1484,133 @@ def test_catch_up_embeds_only_texts_absent_from_the_old_page(tmp_path: Path) -> 
 
 
 @pytest.mark.contract
-def test_catch_up_legacy_points_without_embed_hash_are_reused_and_gain_it(tmp_path: Path) -> None:
-    world = _world(tmp_path)
+def test_catch_up_kept_legacy_points_are_reused_and_stay_without_embed_hash(tmp_path: Path) -> None:
     # As written before the field existed: no point carries embed_hash.
-    ids = [point_id for point_id, _, _ in _dump(world.client, _COLLECTION)]
-    world.client.delete_payload(_COLLECTION, keys=["embed_hash"], points=ids)
+    world = _world(tmp_path, legacy=True)
+    before = {point_id: vector for point_id, _, vector in _dump(world.client, _COLLECTION)}
     embedder = _Embedder()
-    _run(world, embedder, window_pages=2)
+    report = _run(world, embedder, window_pages=2)
     # Just as many embeddings as with hashes: the old text is known by the invariant, not by a
     # field, so shifted and untouched passages are reused.
     assert sorted(embedder.texts) == sorted(_texts_to_embed(world.old, world.new))
-    listed = {2, 3, 4, 5, 6, 8, 9, 10}
-    final = _dump(world.client, _COLLECTION)
+    assert report.kept == 10
+    # What a full run writes, but for the hash of the points that were kept: exactly the points
+    # whose passage has the same embedded text at the same id, listed pages' (2, 3, 5 and 8) and
+    # unlisted pages' alike. Everything the catch-up wrote whole has it.
+    unhashed = _assert_full_run(world, tmp_path, legacy=True)
+    assert unhashed == _unchanged_ids(world.old, world.new)
+    assert {point_id // PASSAGE_STRIDE for point_id in unhashed} >= {2, 3, 5, 8}
+    # And a kept point still holds the vector it had: nothing was embedded or copied onto it.
+    after = {point_id: vector for point_id, _, vector in _dump(world.client, _COLLECTION)}
+    assert all(after[point_id] == before[point_id] for point_id in unhashed)
+
+
+@pytest.mark.contract
+@_SEEDS
+def test_catch_up_writes_one_payload_operation_for_the_kept_points_of_a_page(
+    tmp_path: Path, legacy: bool
+) -> None:
+    world = _world(tmp_path, legacy=legacy)
+    chaos = _Chaos(world.client)
+    report = _run(world, client=chaos, window_pages=256)
+    assert report.kept == 10
+    # Page 2 keeps three points, page 3 one, 5 three and 8 three: four operations, not ten.
+    operations = chaos.payload_operations
+    assert [sorted(point_ids) for _, point_ids in operations] == [
+        [passage_point_id(2, n) for n in (0, 1, 3)],
+        [passage_point_id(3, 0)],
+        [passage_point_id(5, n) for n in range(3)],
+        [passage_point_id(8, n) for n in range(3)],
+    ]
+    # Only the keys that differ, whichever way the collection was seeded: a kept point keeps its
+    # `embed_hash` as it is, written or derived, so it is never among the keys.
+    assert [set(keys) for keys, _ in operations] == [
+        {"revision_id", "text_hash"},
+        {"revision_id", "text_hash"},
+        {"revision_id", "disambiguation"},
+        {"revision_id", "text_hash"},
+    ]
+    assert chaos.calls["batch_update_points"] == 1
+    _assert_full_run(world, tmp_path, legacy=legacy)
+
+
+def _third_month_articles() -> list[Article]:
+    """December with one more edit on two pages whose points December's catch-up kept.
+
+    Page 2 rewrites its History, and page 5 (a disambiguation page since December) its Geography:
+    what is kept of them is what December kept, which carries December's text hash and, in a
+    legacy collection, no `embed_hash`.
+    """
+    pages = {article.page_id: article for article in _new_articles()}
+    beta = _sections("Beta", "lead", "History", "Geography", "Economy")
+    beta["Geography"] = _para("Beta Geography, revised")
+    beta["History"] = _para("Beta History, rewritten in January")
+    pages[2] = make_article(2, "Beta", beta, revision_id=23)
+    epsilon = _sections("Epsilon", "lead", "History", "Geography")
+    epsilon["Geography"] = _para("Epsilon Geography, rewritten in January")
+    pages[5] = make_article(5, "Epsilon", epsilon, is_disambiguation=True, revision_id=53)
+    return sorted(pages.values(), key=lambda article: article.page_id)
+
+
+@pytest.mark.contract
+def test_catch_up_next_month_still_keeps_the_legacy_points_the_last_one_kept(
+    tmp_path: Path,
+) -> None:
+    world = _world(tmp_path, legacy=True)
+    _run(world, window_pages=2)
+    december = _dump(world.client, _COLLECTION)
+    third = _third_month_articles()
+    write_store(world.config, third, make_snapshot("2027-01-01"))
+    embedder = _Embedder()
+    report = _run(world, embedder, tag="20270101", window_pages=2)
+    # December's kept points have December's text hash and no `embed_hash`; January's old article
+    # is December's, so their text is known and only the two rewritten passages are embedded.
+    assert report.listed == {**dict.fromkeys(_LISTED, 0), "changed": 2}
+    assert sorted(embedder.texts) == sorted(_texts_to_embed(world.new, third))
+    assert len(embedder.texts) == 2
+    unhashed = _assert_full_run(world, tmp_path, new=third, date="2027-01-01", legacy=True)
+    # Page 2's lead and Economy, and page 5's lead and History, kept twice, are legacy still, with
+    # the vectors October gave them (page 2's Geography was embedded in December).
+    kept = {passage_point_id(2, n) for n in (0, 3)} | {passage_point_id(5, n) for n in (0, 1)}
+    assert kept <= unhashed
+    january = _dump(world.client, _COLLECTION)
     assert all(
-        ("embed_hash" in payload) == (point_id // PASSAGE_STRIDE in listed)
-        for point_id, payload, _ in final
+        vector == before
+        for (point_id, _, vector), (_, _, before) in zip(january, december, strict=True)
+        if point_id in kept
     )
-    # The unlisted pages are as the full run left them, legacy; the rest equals a full run.
-    _assert_full_run(world, tmp_path, unhashed=set(range(1, 25)) - listed)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("step", ["set-payload", "checkpoint"])
+def test_catch_up_resumed_after_keep_updates_reached_legacy_points_embeds_none_of_them_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    world = _world(tmp_path, legacy=True)
+    chaos = _Chaos(world.client)
+    with monkeypatch.context() as patched:
+        if step == "checkpoint":
+            _kill_before_state_write(patched, 2)  # the first window ([2, 3]) is written whole
+        else:
+            chaos.kill_after = ("batch_update_points", 1)  # and here its deletes are not
+        with pytest.raises(_KilledError):
+            _run(world, client=chaos, window_pages=2)
+    assert _state(world)["catchup_last_page_id"] == -1
+    # Page 2's kept points already carry the target's text hash and still no `embed_hash`.
+    edited = passage_point_id(2, 2)
+    kept = [payload for point_id, payload, _ in _page_points(world, 2) if point_id != edited]
+    assert {payload["text_hash"] for payload in kept} == {world.new[1].text_hash}
+    assert all("embed_hash" not in payload for payload in kept)
+    embedder = _Embedder()
+    _run(world, embedder, window_pages=2)
+    # The first window is built again, from what Qdrant holds: its kept points are recognised by
+    # the target's text hash, so nothing of pages 2 and 3 is embedded again, and everything later
+    # is embedded as it would have been.
+    later_old = [article for article in world.old if article.page_id >= 4]
+    later_new = [article for article in world.new if article.page_id >= 4]
+    assert sorted(embedder.texts) == sorted(_texts_to_embed(later_old, later_new))
+    unhashed = _assert_full_run(world, tmp_path, legacy=True)
+    assert unhashed == _unchanged_ids(world.old, world.new)
 
 
 @pytest.mark.contract
@@ -1220,11 +1662,11 @@ def test_catch_up_section_removed_from_the_middle_and_doubled_texts_equal_a_full
             _run(world, client=chaos, window_pages=1)
     report = _run(world, window_pages=1)
     assert report.listed == {**dict.fromkeys(_LISTED, 0), "changed": 2}
-    _assert_full_run(world, tmp_path, new=new, unhashed=_unhashed(legacy, {1, 2}))
+    _assert_full_run(world, tmp_path, new=new, legacy=legacy)
 
 
 @pytest.mark.contract
-def test_catch_up_windows_close_at_the_vector_cap_and_hand_back_the_pages_they_did_not_use(
+def test_catch_up_windows_close_at_the_vector_cap_and_leave_unused_pages_for_the_next(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world = _world(tmp_path, embedding_batch=1)
@@ -1239,7 +1681,7 @@ def test_catch_up_windows_close_at_the_vector_cap_and_hand_back_the_pages_they_d
     _run(world, window_pages=100, window_vectors=4)
     # The cap is 4 vectors, embeds and moves together. Page 3 alone brings
     # the first window to 5 (one embed, three moves; 2 texts), 4 and 9 the second to 6, and the
-    # block's other pages were read for the first window and given back for the next.
+    # block's other pages were prepared with the first window's and wait for the next.
     assert sizes == [2, 6, 2]
     _assert_full_run(world, tmp_path)
 
@@ -1247,15 +1689,13 @@ def test_catch_up_windows_close_at_the_vector_cap_and_hand_back_the_pages_they_d
 def _spy_windows(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
     """Record `(pages, vectors)` of every window built: texts to embed plus moves."""
     windows: list[tuple[int, int]] = []
-    real = catchup._build_window
+    real = catchup._Commits.add
 
-    def spy(ctx: Any, entries: Any) -> Any:
-        window = real(ctx, entries)
-        if window is not None:
-            windows.append((window.pages, len(window.texts) + len(window.moves)))
-        return window
+    def spy(self: Any, window: Any) -> None:
+        windows.append((window.pages, len(window.embed_ids) + len(window.moves)))
+        real(self, window)
 
-    monkeypatch.setattr(catchup, "_build_window", spy)
+    monkeypatch.setattr(catchup._Commits, "add", spy)
     return windows
 
 
@@ -1364,7 +1804,7 @@ def test_catch_up_apply_fills_every_stage_timing_from_the_injected_clock(
 
 
 @pytest.mark.contract
-def test_catch_up_pages_given_back_to_the_next_window_are_read_from_qdrant_once(
+def test_catch_up_pages_left_for_the_next_window_are_read_from_qdrant_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world = _world(tmp_path)
@@ -1377,10 +1817,10 @@ def test_catch_up_pages_given_back_to_the_next_window_are_read_from_qdrant_once(
         return real(client, name, page_ids, fields)
 
     monkeypatch.setattr(catchup, "_scroll_pages", spy)
-    # One block of eight pages, three windows (the cap of the test above): the pages the first
-    # window did not use are given back with the points already read, and so are the added pages,
-    # which have none.
-    _run(world, window_pages=100)
+    # Blocks of three pages ([2, 3, 4], [5, 6, 8], [9, 10]) and windows that close at four vectors
+    # (the cap of the test above), so a window ends inside a block: the pages it leaves are
+    # prepared already, with the points read for them, and so are the added pages, which have none.
+    _run(world, window_pages=100, window_vectors=4, scroll_pages=3)
     assert sorted(scrolled) == [2, 3, 4, 5, 6, 8, 9, 10]
     _assert_full_run(world, tmp_path)
 
@@ -1422,6 +1862,665 @@ def test_catch_up_failed_commit_leaves_the_checkpoint_at_the_last_committed_wind
     assert chaos.calls["delete"] == 0
     _run(world, window_pages=2)
     _assert_full_run(world, tmp_path)
+
+
+# -- the engine: pages prepared by several builders ----------------------------------------------
+#
+# The pages of the list are prepared (articles, scroll, `reconcile`) by several threads, ahead of
+# the window being built (`catchup._ReadAhead`), on a world of ninety-eight pages with about forty
+# listed (`_wide_world`): enough blocks to keep four builders busy. What is qualified is that
+# nothing the engine writes depends on how many there are: the windows, their operations, the
+# texts embedded and the end state are those of one builder, and of a model that packs the pages
+# one at a time; the commits stay in window order when a later block is ready first; the first
+# failure in list order is the one raised, from a builder or from a commit, and either leaves no
+# thread running and writes nothing after it; the pages prepared ahead never pass their bound and
+# reach it, and the builders really run at the same time; a crash, a resume and a repair go as
+# with one.
+
+
+def _wide_old() -> list[Article]:
+    """October with seventy-six more fillers than `_old_articles`: ninety-eight pages."""
+    fillers = (
+        make_article(page, f"Filler{page}", _sections(f"Filler{page}", "lead", "History"))
+        for page in range(25, 101)
+    )
+    return [*_old_articles(), *fillers]
+
+
+def _wide_new() -> list[Article]:
+    """December: `_new_articles`' changes, and one more on a spread of the fillers (11 to 100).
+
+    A filler is removed (page % 17 == 3), else has its History edited (% 7 == 0), else is renamed
+    (% 11 == 1), else becomes a disambiguation page (% 13 == 2); the rest are as in October. That
+    is about forty listed pages in all, under the valve's 40% of ninety-eight.
+    """
+    pages = {article.page_id: article for article in _new_articles()}
+    pages.update({article.page_id: article for article in _wide_old() if article.page_id > 24})
+    for page in range(11, 101):
+        sections = _sections(f"Filler{page}", "lead", "History")
+        revision = page * 10 + 2
+        if page % 17 == 3:
+            del pages[page]
+        elif page % 7 == 0:
+            edited = {**sections, "History": _para(f"Filler{page} History, revised")}
+            pages[page] = make_article(page, f"Filler{page}", edited, revision_id=revision)
+        elif page % 11 == 1:
+            pages[page] = make_article(
+                page, f"Filler{page} renamed", sections, revision_id=revision
+            )
+        elif page % 13 == 2:
+            pages[page] = make_article(
+                page, f"Filler{page}", sections, is_disambiguation=True, revision_id=revision
+            )
+    return sorted(pages.values(), key=lambda article: article.page_id)
+
+
+def _wide_world(root: Path, *, legacy: bool = False) -> _World:
+    """A world of `_wide_old` and `_wide_new`, seeded as the live collection is, or not."""
+    return _world(root, old=_wide_old(), new=_wide_new(), legacy=legacy)
+
+
+def _window_signature(window: catchup._Window) -> tuple[Any, ...]:
+    """Everything a window is going to write, as the commits receive it: moves' vectors included."""
+    return (
+        window.last_page_id,
+        window.pages,
+        window.delta,
+        list(window.keep_groups.items()),
+        list(window.moves),
+        list(window.embed_ids),
+        list(window.embed_payloads),
+        list(window.deletes),
+    )
+
+
+@dataclass
+class _Built:
+    """What a run built, as `_record_build` saw it."""
+
+    #: Every window, in the order the commits received them (`_window_signature`).
+    windows: list[tuple[Any, ...]] = field(default_factory=list)
+    #: The texts of every window's embedding requests, in the same order.
+    texts: list[list[str]] = field(default_factory=list)
+    #: Each page's operations, as `reconcile` returned them, by page id.
+    ops: dict[int, PageOps] = field(default_factory=dict)
+
+
+def _record_build(patched: pytest.MonkeyPatch) -> _Built:
+    """Record the windows, the texts and the pages' operations of the runs that follow."""
+    built = _Built()
+    real_add = catchup._Commits.add
+    real_requests = catchup._start_requests
+    real_reconcile = catchup.reconcile
+
+    def add(self: Any, window: Any) -> None:
+        built.windows.append(_window_signature(window))
+        real_add(self, window)
+
+    def requests(texts: Any, *args: Any) -> Any:
+        built.texts.append(list(texts))
+        return real_requests(texts, *args)
+
+    def recording_reconcile(page_id: int, target: Any, old: Any, held: Any) -> PageOps:
+        ops = real_reconcile(page_id, target, old, held)
+        built.ops[page_id] = ops
+        return ops
+
+    patched.setattr(catchup._Commits, "add", add)
+    patched.setattr(catchup, "_start_requests", requests)
+    patched.setattr(catchup, "reconcile", recording_reconcile)
+    return built
+
+
+def _record_checkpoints(patched: pytest.MonkeyPatch) -> list[int]:
+    """The checkpoints the apply writes, in the order they were written."""
+    real = catchup._write_state
+    checkpoints: list[int] = []
+
+    def write(path: Path, state: Any) -> None:
+        if state.catchup_phase == "apply" and state.catchup_last_page_id >= 0:
+            checkpoints.append(state.catchup_last_page_id)
+        real(path, state)
+
+    patched.setattr(catchup, "_write_state", write)
+    return checkpoints
+
+
+def _serial_windows(
+    ops: dict[int, PageOps], window_pages: int, window_vectors: int
+) -> list[tuple[int, int]]:
+    """`(last page, pages)` of the windows that packing the pages one at a time, in order, closes.
+
+    A model, apart from the engine: a window closes after the page that brings it to
+    `window_pages` pages or `window_vectors` vectors (embeds and moves), and the rest is left for
+    the next.
+    """
+    windows: list[tuple[int, int]] = []
+    pages: list[int] = []
+    vectors = 0
+    for page_id in sorted(ops):
+        pages.append(page_id)
+        vectors += len(ops[page_id].embeds) + len(ops[page_id].moves)
+        if len(pages) == window_pages or vectors >= window_vectors:
+            windows.append((pages[-1], len(pages)))
+            pages, vectors = [], 0
+    if pages:
+        windows.append((pages[-1], len(pages)))
+    return windows
+
+
+def _run_recorded(
+    root: Path, *, legacy: bool, **options: Any
+) -> tuple[_World, CatchUpReport, _Built]:
+    """A catch-up over a wide world with its windows and operations recorded."""
+    world = _wide_world(root, legacy=legacy)
+    with pytest.MonkeyPatch.context() as patched:
+        built = _record_build(patched)
+        report = _run(world, **options)
+    return world, report, built
+
+
+def _builders_left() -> list[str]:
+    """The names of the builder threads that are still alive."""
+    return [
+        thread.name
+        for thread in threading.enumerate()
+        if thread.name.startswith(catchup._BUILD_THREAD_PREFIX)
+    ]
+
+
+#: How the pages are cut into blocks and windows: the page cap, the vector cap, the block size.
+_PACKINGS = pytest.mark.parametrize(
+    ("window_pages", "window_vectors", "scroll_pages"),
+    [(1, 1_000, 1), (3, 1_000, 2), (1_000, 4, 3), (5, 6, 7), (1_000, 1_000, 64)],
+    ids=["a-page-a-window", "page-cap", "vector-cap-inside-a-block", "both-caps", "one-block"],
+)
+
+
+@pytest.mark.contract
+@_SEEDS
+@_PACKINGS
+def test_catch_up_windows_are_the_same_with_one_builder_as_with_four(
+    tmp_path: Path, legacy: bool, window_pages: int, window_vectors: int, scroll_pages: int
+) -> None:
+    options = {
+        "window_pages": window_pages,
+        "window_vectors": window_vectors,
+        "scroll_pages": scroll_pages,
+    }
+    world_one, report_one, one = _run_recorded(
+        tmp_path / "one", legacy=legacy, builders=1, **options
+    )
+    world_many, report_many, many = _run_recorded(
+        tmp_path / "many", legacy=legacy, builders=4, **options
+    )
+    assert many.windows == one.windows
+    assert many.texts == one.texts
+    assert replace(report_many, seconds=0.0) == replace(report_one, seconds=0.0)
+    # The same writes leave the same points...
+    _assert_same_points(_dump(world_many.client, _COLLECTION), _dump(world_one.client, _COLLECTION))
+    # ...which are a full run's, and the windows are what a model packing one page at a time cuts.
+    _assert_full_run(world_many, tmp_path / "many", legacy=legacy)
+    assert many.ops == one.ops
+    assert len(many.ops) > 30
+    assert [(window[0], window[1]) for window in many.windows] == _serial_windows(
+        many.ops, window_pages, window_vectors
+    )
+
+
+def _slow_block(patched: pytest.MonkeyPatch, *, first_page: int, later: int) -> list[int]:
+    """Make the block that starts at `first_page` finish only after `later` other blocks have.
+
+    Returns the first page of each block, in the order the blocks finished (it fills as the run
+    goes). The slow block's thread waits for the others, which need other threads to do it.
+    """
+    real = catchup._prepare_block
+    finished: list[int] = []
+    others_done = 0
+    lock = threading.Lock()
+    enough = threading.Event()
+
+    def prepare(ctx: Any, entries: Any) -> Any:
+        nonlocal others_done
+        slow = entries[0].page_id == first_page
+        if slow:
+            assert enough.wait(timeout=30), "the blocks after the slow one were never prepared"
+        try:
+            return real(ctx, entries)
+        finally:
+            with lock:
+                finished.append(entries[0].page_id)
+                if not slow:
+                    others_done += 1
+                    if others_done >= later:
+                        enough.set()
+
+    patched.setattr(catchup, "_prepare_block", prepare)
+    return finished
+
+
+@pytest.mark.contract
+@_SEEDS
+def test_catch_up_commits_stay_in_window_order_though_a_later_block_is_ready_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    world = _wide_world(tmp_path, legacy=legacy)
+    chaos = _Chaos(world.client)
+    built = _record_build(monkeypatch)
+    checkpoints = _record_checkpoints(monkeypatch)
+    # The first block (pages 2 and 3) is the last of the first four to be ready.
+    finished = _slow_block(monkeypatch, first_page=2, later=3)
+    _run(world, client=chaos, window_pages=2, scroll_pages=2, builders=4)
+    assert finished.index(2) >= 3
+    # Windows of two listed pages, whichever block was ready first: every write names the pages of
+    # one window, and none comes after a write of a later one.
+    window_of = {page: position // 2 for position, page in enumerate(sorted(built.ops))}
+    order = [window_of[page] for _, pages in chaos.writes for page in sorted(pages)]
+    assert order == sorted(order)
+    assert len(set(order)) > 10
+    # And the checkpoints are the windows' last pages, one after another.
+    assert checkpoints == [window[0] for window in built.windows]
+    assert checkpoints == sorted(checkpoints)
+    _assert_full_run(world, tmp_path, legacy=legacy)
+
+
+@pytest.mark.contract
+@_SEEDS
+def test_catch_up_page_that_fails_to_prepare_stops_the_run_with_the_checkpoint_before_its_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    world = _wide_world(tmp_path, legacy=legacy)
+    chaos = _Chaos(world.client)
+    options = {"window_pages": 2, "windows_queued": 1, "scroll_pages": 2, "builders": 4}
+    real = catchup._reconcile_entry
+
+    def reconcile_entry(ctx: Any, entry: Any, held: Any) -> Any:
+        if entry.page_id == 28:  # an edited filler, in the eighth of the blocks of two pages
+            msg = "page 28 is not as the change list recorded it"
+            raise EmbedRefused(msg)
+        return real(ctx, entry, held)
+
+    with monkeypatch.context() as patched:
+        built = _record_build(patched)
+        patched.setattr(catchup, "_reconcile_entry", reconcile_entry)
+        with pytest.raises(EmbedRefused, match=r"page 28 is not as the change list recorded it"):
+            _run(world, client=chaos, **options)
+    # One window is written whole before the next is built (`windows_queued` is 1), so the
+    # windows before the failing page's are written and its own was never built: the pages before
+    # it, two to a window, and the last of them that closes a window is the checkpoint.
+    before = sorted(page for page in built.ops if page < 28)
+    closed = before[: len(before) // 2 * 2]
+    assert len(closed) >= 10
+    pending = _state(world)
+    assert (pending["catchup_phase"], pending["applied_snapshot"]) == ("apply", _OLD_TAG)
+    assert pending["catchup_last_page_id"] == closed[-1]
+    assert all(page <= closed[-1] for _, pages in chaos.writes for page in pages)
+    assert _builders_left() == []
+    _run(world, **options)
+    _assert_full_run(world, tmp_path, legacy=legacy)
+
+
+@pytest.mark.contract
+def test_catch_up_the_first_failure_in_list_order_is_the_one_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _wide_world(tmp_path)
+    real = catchup._reconcile_entry
+    later_failed = threading.Event()
+
+    def reconcile_entry(ctx: Any, entry: Any, held: Any) -> Any:
+        if entry.page_id == 28:
+            later_failed.set()
+            msg = "page 28 is not as the change list recorded it"
+            raise EmbedRefused(msg)
+        if entry.page_id == 14:
+            # The earlier page fails after the later one has, in another thread.
+            assert later_failed.wait(timeout=30), "the later page was never prepared"
+            msg = "page 14 is not as the change list recorded it"
+            raise EmbedRefused(msg)
+        return real(ctx, entry, held)
+
+    monkeypatch.setattr(catchup, "_reconcile_entry", reconcile_entry)
+    with pytest.raises(EmbedRefused, match=r"page 14 is not as the change list recorded it"):
+        _run(world, window_pages=2, scroll_pages=2, builders=4)
+    assert _builders_left() == []
+
+
+class _FailsOnceABuilderIsBusy(_Chaos):
+    """A client whose upserts wait until a builder thread is in the middle of a block."""
+
+    def __init__(self, client: QdrantClient, busy: threading.Event) -> None:
+        """Wrap `client`; `busy` is set by the test when a builder is in a block."""
+        super().__init__(client)
+        self._busy = busy
+
+    def upsert(self, collection_name: str, points: list[Any], **kwargs: Any) -> Any:
+        """Wait for a busy builder, then upsert as `_Chaos` does."""
+        assert self._busy.wait(timeout=30), "no builder was ever busy"
+        return super().upsert(collection_name, points, **kwargs)
+
+
+@pytest.mark.contract
+def test_catch_up_failed_commit_stops_the_builders_and_none_starts_a_block_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _wide_world(tmp_path)
+    busy = threading.Event()
+    release = threading.Event()
+    started: list[int] = []
+    real_prepare = catchup._prepare_block
+    real_abort = catchup._Commits.abort
+
+    def prepare(ctx: Any, entries: Any) -> Any:
+        started.append(entries[0].page_id)
+        if entries[0].page_id > 10:  # after the first four blocks: [2, 3], [4, 5], [6, 8], [9, 10]
+            busy.set()
+            assert release.wait(timeout=30), "the builders were never let go"
+        return real_prepare(ctx, entries)
+
+    async def abort(self: Any) -> None:
+        # The run has failed and told the builders to stop; only now may the ones waiting go on.
+        release.set()
+        await real_abort(self)
+
+    chaos = _FailsOnceABuilderIsBusy(world.client, busy)
+    chaos.fail_at = ("upsert", 2)  # the second window's, with every thread of the pool taken
+    monkeypatch.setattr(catchup, "_prepare_block", prepare)
+    monkeypatch.setattr(catchup._Commits, "abort", abort)
+    with pytest.raises(_KilledError):
+        _run(world, client=chaos, window_pages=2, windows_queued=1, scroll_pages=2, builders=4)
+    assert _state(world)["catchup_last_page_id"] == 3
+    assert chaos.calls["upsert"] == 2
+    # Eight blocks are cut at the start, and as many more as the windows consumed: two. The first
+    # four ran; those that went on to wait for the failure were let go, and the others, queued
+    # behind them, were cancelled and never started.
+    assert 5 <= len(started) <= 8
+    assert _builders_left() == []
+
+
+@pytest.mark.contract
+def test_catch_up_builders_prepare_blocks_at_the_same_time_and_never_more_than_their_number(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _wide_world(tmp_path)
+    builders = 3
+    meeting = threading.Barrier(builders, timeout=30)
+    real = catchup._prepare_block
+    lock = threading.Lock()
+    entered = active = peak = 0
+
+    def prepare(ctx: Any, entries: Any) -> Any:
+        nonlocal entered, active, peak
+        with lock:
+            entered += 1
+            first = entered <= builders
+            active += 1
+            peak = max(peak, active)
+        try:
+            if first:
+                # The first blocks wait for each other: a pool that ran them one at a time would
+                # never get all three here, and the barrier would break.
+                meeting.wait()
+            return real(ctx, entries)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(catchup, "_prepare_block", prepare)
+    _run(world, window_pages=2, scroll_pages=2, builders=builders)
+    assert peak == builders
+    assert _builders_left() == []
+    _assert_full_run(world, tmp_path)
+
+
+def _cancel_mid_apply(
+    world: _World, patched: pytest.MonkeyPatch, *, twice: bool
+) -> SimpleNamespace:
+    """Cancel a catch-up while the loop waits for the first block, which a builder holds.
+
+    The first block's thread waits for the test to let it go, and the test does so from the event
+    loop, once the cancelled run is joining its builders: a run that stopped the loop to wait for
+    the builder would never let the test get to it, and the thread would give up (`late`). With
+    `twice`, the run is cancelled again while it aborts its commits, and must still join.
+
+    Returns:
+        `late`: blocks that gave up waiting for the loop; `closed_with`: the builders alive each
+        time a store was closed; `joined`: runs of `_ReadAhead.join` that completed; `cancelled`:
+        the run ended cancelled.
+    """
+    busy = threading.Event()
+    release = threading.Event()
+    joining = threading.Event()
+    seen = SimpleNamespace(late=0, closed_with=[], joined=0, cancelled=False)
+    real_prepare = catchup._prepare_block
+    real_close = ArticleStore.close
+    real_join = catchup._ReadAhead.join
+    real_shutdown = ThreadPoolExecutor.shutdown
+
+    def prepare(ctx: Any, entries: Any) -> Any:
+        if entries[0].page_id == 2:
+            busy.set()
+            if not release.wait(timeout=30):
+                seen.late += 1
+        return real_prepare(ctx, entries)
+
+    def close(self: Any) -> None:
+        seen.closed_with.append(_builders_left())
+        real_close(self)
+
+    async def join(self: Any) -> None:
+        await real_join(self)
+        seen.joined += 1
+
+    def shutdown(self: Any, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        if wait:
+            joining.set()  # a pool is being joined: the builders are what the run waits for
+        real_shutdown(self, wait=wait, cancel_futures=cancel_futures)
+
+    patched.setattr(catchup, "_prepare_block", prepare)
+    patched.setattr(ArticleStore, "close", close)
+    patched.setattr(catchup._ReadAhead, "join", join)
+    patched.setattr(ThreadPoolExecutor, "shutdown", shutdown)
+
+    async def main() -> None:
+        in_abort = asyncio.Event()
+        never = asyncio.Event()
+
+        async def abort(self: Any) -> None:
+            in_abort.set()
+            await never.wait()
+
+        if twice:
+            patched.setattr(catchup._Commits, "abort", abort)
+        store = open_store_for_snapshot(world.config, _NEW_TAG)
+        task = asyncio.create_task(
+            run_catch_up(
+                world.config,
+                _Chaos(world.client),
+                store,
+                _Embedder(),
+                window_pages=2,
+                scroll_pages=2,
+                builders=4,
+                sleep=world.sleeps,
+            )
+        )
+        assert await asyncio.to_thread(busy.wait, 30), "no builder was ever in the first block"
+        joining.clear()  # the plan's scan of the stores joined a pool of its own
+        task.cancel()
+        if twice:
+            await in_abort.wait()
+            task.cancel()
+        try:
+            # Not before the run is joining its builders, which wait for this very loop to go on.
+            assert await asyncio.to_thread(joining.wait, 30), "the run never joined its builders"
+        finally:
+            release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        seen.cancelled = task.cancelled()
+        store.close()
+
+    asyncio.run(main())
+    return seen
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("twice", [False, True], ids=["cancelled", "cancelled-again-in-the-abort"])
+def test_catch_up_cancelled_run_joins_its_builders_before_its_stores_are_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, twice: bool
+) -> None:
+    world = _wide_world(tmp_path, legacy=True)
+    with monkeypatch.context() as patched:
+        seen = _cancel_mid_apply(world, patched, twice=twice)
+    assert seen.cancelled
+    # The loop was free while a builder was still in a scroll, and the builders were joined, even
+    # when the abort itself was cancelled, before either store was closed.
+    assert seen.late == 0
+    assert seen.joined == 1
+    assert _builders_left() == []
+    assert len(seen.closed_with) >= 2  # the run's store of the old snapshot, and the test's own
+    assert all(alive == [] for alive in seen.closed_with)
+    # Nothing was written for the page that was held, and the next run goes on from the start.
+    assert _state(world)["catchup_last_page_id"] == -1
+    _run(world, window_pages=2)
+    _assert_full_run(world, tmp_path, new=world.new, legacy=True)
+
+
+@pytest.mark.contract
+def test_catch_up_damaged_change_list_far_ahead_refuses_with_no_builder_left(
+    tmp_path: Path,
+) -> None:
+    world = _wide_world(tmp_path, legacy=True)
+    chaos = _Chaos(world.client)
+    chaos.kill_after = ("upsert", 1)
+    options = {"window_pages": 2, "scroll_pages": 2, "builders": 4}
+    with pytest.raises(_KilledError):
+        _run(world, client=chaos, **options)
+    [path] = _lists(world)
+    original = path.read_text(encoding="utf-8")
+    lines = original.splitlines()
+    # A line thirty pages in, with the builders reading the blocks before it: the list is met
+    # ahead of the pages whose preparation is awaited, and is refused, the same either way.
+    path.write_text("\n".join([*lines[:30], "not a line", *lines[31:]]) + "\n", encoding="utf-8")
+    refused = _Chaos(world.client)
+    with pytest.raises(EmbedRefused, match=r"is damaged; run `embed --full`"):
+        _run(world, client=refused, **options)
+    assert _builders_left() == []
+    assert _state(world)["applied_snapshot"] == _OLD_TAG
+    path.write_text(original, encoding="utf-8")
+    _run(world, **options)
+    _assert_full_run(world, tmp_path, legacy=True)
+
+
+@pytest.mark.contract
+def test_catch_up_pages_prepared_ahead_never_pass_their_bound_and_reach_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _wide_world(tmp_path)
+    builders, scroll_pages = 2, 2
+    # Four blocks cut and not yet taken, and the pages of the one taken that no window has packed.
+    bound = (builders * catchup._BLOCKS_PER_BUILDER + 1) * scroll_pages
+    instances: list[Any] = []
+    prepared: list[int] = []
+    real_init = catchup._ReadAhead.__init__
+    real_add = catchup._Window.add
+
+    def init(self: Any, ctx: Any, entries: Any) -> None:
+        real_init(self, ctx, entries)
+        instances.append(self)
+
+    def add(self: Any, entry: Any, ops: Any) -> None:
+        # The page being packed has just left the queue of ready ones.
+        read_ahead = instances[-1]
+        prepared.append(len(read_ahead._blocks) * scroll_pages + len(read_ahead._ready) + 1)
+        real_add(self, entry, ops)
+
+    monkeypatch.setattr(catchup._ReadAhead, "__init__", init)
+    monkeypatch.setattr(catchup._Window, "add", add)
+    _run(world, window_pages=3, scroll_pages=scroll_pages, builders=builders)
+    assert len(prepared) > 30
+    assert max(prepared) == bound == 10
+    _assert_full_run(world, tmp_path)
+
+
+@pytest.mark.contract
+@_SEEDS
+@pytest.mark.parametrize(
+    ("step", "nth"),
+    [("upsert", 2), ("upsert", 5), ("batch_update_points", 3), ("delete", 1)],
+    ids=["early-upsert", "late-upsert", "set-payload", "delete"],
+)
+def test_catch_up_killed_with_four_builders_and_resumed_equals_a_full_run(
+    tmp_path: Path, legacy: bool, step: str, nth: int
+) -> None:
+    world = _wide_world(tmp_path, legacy=legacy)
+    chaos = _Chaos(world.client)
+    chaos.kill_after = (step, nth)
+    options = {"window_pages": 3, "scroll_pages": 2, "builders": 4}
+    with pytest.raises(_KilledError):
+        _run(world, client=chaos, **options)
+    pending = _state(world)
+    assert (pending["catchup_phase"], pending["applied_snapshot"]) == ("apply", _OLD_TAG)
+    assert _builders_left() == []
+    # From the checkpoint, the pages after it are prepared again and the window that was cut short
+    # is written whole.
+    report = _run(world, **options)
+    assert report.mode == "catch_up"
+    assert _lists(world) == []
+    _assert_full_run(world, tmp_path, legacy=legacy)
+
+
+@pytest.mark.contract
+@_SEEDS
+def test_catch_up_repair_with_four_builders_prepares_the_pages_again_and_embeds_nothing_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    world = _wide_world(tmp_path, legacy=legacy)
+    chaos = _Chaos(world.client)
+    # A passage of each of four pages, far apart in the list: their upserts are lost, and only a
+    # look at the points, in verify, finds them. Verify reads the listed pages in blocks of
+    # `window_pages`, here all of them in one, so the repair is one more run of the windows over
+    # those four pages, a block of its own each, with the checkpoint left alone.
+    lost = {passage_point_id(2, 2), passage_point_id(4, 1), passage_point_id(14, 1)}
+    lost.add(passage_point_id(21, 1))
+    chaos.lose = lost
+    chaos.lose_limit = len(lost)
+    runs: list[bool] = []
+    real_run_windows = catchup._run_windows
+
+    async def run_windows(ctx: Any, entries: Any, *, advance: bool) -> None:
+        runs.append(advance)
+        await real_run_windows(ctx, entries, advance=advance)
+
+    monkeypatch.setattr(catchup, "_run_windows", run_windows)
+    embedder = _Embedder()
+    _run(
+        world,
+        embedder,
+        client=chaos,
+        window_pages=1_000,
+        window_vectors=8,
+        scroll_pages=1,
+        builders=4,
+    )
+    assert chaos.lost == len(lost)
+    assert runs == [True, False]  # the apply, and the repair that leaves the checkpoint alone
+    # The four passages were embedded in the apply, and again in the repair; nothing else was.
+    twice = [text for text, count in Counter(embedder.texts).items() if count == 2]
+    assert len(twice) == len(lost)
+    assert _builders_left() == []
+    _assert_full_run(world, tmp_path, legacy=legacy)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("option", ["builders", "scroll_pages"])
+def test_catch_up_a_number_of_builders_or_a_block_size_below_one_is_refused(
+    tmp_path: Path, option: str
+) -> None:
+    world = _world(tmp_path)
+    with pytest.raises(ValueError, match=r"must be positive"):
+        _run(world, **{option: 0})
+    assert _lists(world) == []
 
 
 # -- the engine: crashes, resumes and lost writes -----------------------------------------------
@@ -1478,7 +2577,7 @@ def test_catch_up_killed_at_a_commit_step_and_resumed_equals_a_full_run(
     report = _run(world, window_pages=2)
     assert report.passages == 57
     assert _lists(world) == []
-    _assert_full_run(world, tmp_path, unhashed=_unhashed(legacy))
+    _assert_full_run(world, tmp_path, legacy=legacy)
 
 
 @pytest.mark.contract
@@ -1559,7 +2658,7 @@ def test_catch_up_write_lost_after_verify_passed_is_found_by_the_verify_that_res
     _run(world, embedder, window_pages=2)
     # Page 2's edited passage had to be embedded again, nothing else; and applied moved only now.
     assert len(embedder.texts) == 1
-    _assert_full_run(world, tmp_path, unhashed=_unhashed(legacy))
+    _assert_full_run(world, tmp_path, legacy=legacy)
 
 
 @pytest.mark.contract
@@ -1578,14 +2677,12 @@ def test_catch_up_rename_lost_after_verify_passed_does_not_poison_the_next_month
         _run(world, client=chaos, window_pages=2)
     _power_cut(world, october)
     _run(world, window_pages=2)
-    _assert_full_run(world, tmp_path, unhashed=_unhashed(legacy=True))
+    _assert_full_run(world, tmp_path, legacy=True)
     # Next month page 4 changes one section; the catch-up December to January reuses the rest.
     january = _january_articles()
     write_store(world.config, january, make_snapshot("2027-01-01"))
     _run(world, tag="20270101", window_pages=2)
-    _assert_full_run(
-        world, tmp_path, new=january, date="2027-01-01", unhashed=_unhashed(legacy=True)
-    )
+    _assert_full_run(world, tmp_path, new=january, date="2027-01-01", legacy=True)
 
 
 def _january_articles() -> list[Article]:
@@ -1675,7 +2772,7 @@ def test_catch_up_killed_after_finish_wrote_the_state_is_swept_by_the_next_run(
     assert (report.mode, report.passages) == ("nothing", 57)
     assert embedder.requests == []
     assert _lists(world) == []
-    _assert_full_run(world, tmp_path, unhashed=_unhashed(legacy))
+    _assert_full_run(world, tmp_path, legacy=legacy)
 
 
 @pytest.mark.contract
@@ -1757,7 +2854,7 @@ def test_catch_up_lost_upsert_found_by_verify_and_repaired(tmp_path: Path, legac
         beta, next(chunk for chunk, _ in embeddable_passages(beta)[0] if chunk.index == 2)
     )
     assert embedder.texts.count(revised) == 2  # once in the window, once in the repair
-    _assert_full_run(world, tmp_path, unhashed=_unhashed(legacy))
+    _assert_full_run(world, tmp_path, legacy=legacy)
 
 
 @pytest.mark.contract
@@ -1782,7 +2879,7 @@ def test_catch_up_lost_new_id_found_by_count_and_whole_list_reapplied(
     # The vector was copied from a point the same window then overwrote, so it is embedded again,
     # and nothing else is.
     assert sorted(embedder.texts) == sorted([*_texts_to_embed(world.old, world.new), economy])
-    _assert_full_run(world, tmp_path, unhashed=_unhashed(legacy))
+    _assert_full_run(world, tmp_path, legacy=legacy)
 
 
 @pytest.mark.contract
@@ -1806,7 +2903,7 @@ def test_catch_up_killed_during_the_whole_list_reapply_starts_it_again_from_the_
     report = _run(world, embedder, window_pages=2)
     assert report.passages == 57
     assert embedder.requests == []  # the killed pass had written the missing point
-    _assert_full_run(world, tmp_path, unhashed=_unhashed(legacy))
+    _assert_full_run(world, tmp_path, legacy=legacy)
 
 
 @pytest.mark.contract
@@ -1824,10 +2921,11 @@ def test_catch_up_verify_residue_twice_raises_and_keeps_applied(tmp_path: Path) 
 
 
 @pytest.mark.contract
+@_SEEDS
 def test_catch_up_lost_upsert_on_a_renamed_page_is_found_by_its_revision_and_repaired(
-    tmp_path: Path,
+    tmp_path: Path, legacy: bool
 ) -> None:
-    world = _world(tmp_path)
+    world = _world(tmp_path, legacy=legacy)
     chaos = _Chaos(world.client)
     # Page 4 is renamed: its text hash does not change, so only the new revision gives away a
     # point that kept its old title's vector.
@@ -1836,20 +2934,209 @@ def test_catch_up_lost_upsert_on_a_renamed_page_is_found_by_its_revision_and_rep
     _run(world, embedder, client=chaos, window_pages=2)
     assert chaos.lost == 1
     assert len(embedder.texts) == len(_texts_to_embed(world.old, world.new)) + 1
-    _assert_full_run(world, tmp_path)
+    _assert_full_run(world, tmp_path, legacy=legacy)
+
+
+def _renamed_without_a_new_revision() -> list[Article]:
+    """December, except that page 4's rename left its revision as it was (Wikipedia does not)."""
+    revision = _old_articles()[3].revision_id
+    return [
+        replace(article, revision_id=revision) if article.page_id == 4 else article
+        for article in _new_articles()
+    ]
 
 
 @pytest.mark.contract
-def test_catch_up_lost_payload_update_on_a_flag_only_page_is_found_and_repaired(
+def test_catch_up_lost_upsert_on_a_renamed_page_that_kept_its_revision_is_found_by_the_hash(
     tmp_path: Path,
 ) -> None:
-    world = _world(tmp_path)
+    world = _world(tmp_path, new=_renamed_without_a_new_revision(), legacy=True)
     chaos = _Chaos(world.client)
-    # Page 5 becomes a disambiguation page: nothing but the flag and the revision change.
+    # Nothing but the missing `embed_hash` tells the point that kept its old title's vector from
+    # a rewritten one: its text hash, revision and flag are the target's.
+    chaos.lose = {passage_point_id(4, 1)}
+    embedder = _Embedder()
+    _run(world, embedder, client=chaos, window_pages=2)
+    assert chaos.lost == 1
+    assert len(embedder.texts) == len(_texts_to_embed(world.old, world.new)) + 1
+    _assert_full_run(world, tmp_path, legacy=True)
+
+
+def _delta_renamed_in_case(revision_id: int) -> tuple[list[Article], list[Article]]:
+    """October, and a December that renames page 4 from `Delta` to `DELTA`, text as it was.
+
+    One of its sections is headed `Delta`, so `compose_indexed_text` leaves the title out of that
+    passage, under either title: its embedding text does not change with the rename.
+    """
+    sections = {
+        "": _para("Delta lead"),
+        "Delta": _para("Delta body"),
+        "History": _para("Delta History"),
+    }
+    others = [article for article in _old_articles() if article.page_id != 4]
+    old = [*others, make_article(4, "Delta", sections, revision_id=41)]
+    new = [*others, make_article(4, "DELTA", sections, revision_id=revision_id)]
+    return (
+        sorted(old, key=lambda article: article.page_id),
+        sorted(new, key=lambda article: article.page_id),
+    )
+
+
+@pytest.mark.contract
+@_SEEDS
+def test_catch_up_case_only_rename_of_a_page_with_a_section_named_for_it_finishes(
+    tmp_path: Path, legacy: bool
+) -> None:
+    old, new = _delta_renamed_in_case(42)
+    world = _world(tmp_path, old=old, new=new, legacy=legacy)
+    report = _run(world)
+    # The titled section's point is kept and the two that carry the title are embedded again. On
+    # a legacy collection the kept point was written without a hash, and verify wants one on every
+    # point of a renamed page, so it is given one.
+    assert report.listed == {**dict.fromkeys(_LISTED, 0), "renamed": 1}
+    assert (report.embedded, report.kept) == (2, 1)
+    page = {point_id: payload for point_id, payload, _ in _page_points(world, 4)}
+    assert all("embed_hash" in payload for payload in page.values())
+    assert page[passage_point_id(4, 1)]["revision_id"] == 42
+    unhashed = _assert_full_run(world, tmp_path, legacy=legacy)
+    assert all(point_id // PASSAGE_STRIDE != 4 for point_id in unhashed)
+
+
+@pytest.mark.contract
+def test_catch_up_lost_hash_update_on_a_case_renamed_page_without_a_new_revision_is_repaired(
+    tmp_path: Path,
+) -> None:
+    old, new = _delta_renamed_in_case(41)
+    world = _world(tmp_path, old=old, new=new, legacy=True)
+    chaos = _Chaos(world.client)
+    # The rename left the revision as it was, so the kept point's update is only its hash, and
+    # nothing but that missing hash tells a point that lost it from one that was right.
+    chaos.silence = {passage_point_id(4, 1)}
+    _run(world, client=chaos)
+    assert chaos.silenced == 1
+    unhashed = _assert_full_run(world, tmp_path, legacy=True)
+    assert all(point_id // PASSAGE_STRIDE != 4 for point_id in unhashed)
+
+
+@pytest.mark.contract
+@_SEEDS
+def test_catch_up_lost_payload_update_on_a_flag_only_page_is_found_and_repaired(
+    tmp_path: Path, legacy: bool
+) -> None:
+    world = _world(tmp_path, legacy=legacy)
+    chaos = _Chaos(world.client)
+    # Page 5 becomes a disambiguation page: nothing but the flag and the revision change. One
+    # operation names its three points; the one that is lost is a point of it, not the operation.
     chaos.silence = {passage_point_id(5, 2)}
     _run(world, client=chaos, window_pages=2)
     assert chaos.silenced == 1
-    _assert_full_run(world, tmp_path)
+    _assert_full_run(world, tmp_path, legacy=legacy)
+
+
+@pytest.mark.contract
+@_SEEDS
+def test_catch_up_lost_payload_update_on_a_changed_page_is_found_and_repaired(
+    tmp_path: Path, legacy: bool
+) -> None:
+    world = _world(tmp_path, legacy=legacy)
+    chaos = _Chaos(world.client)
+    # Page 2's Economy point keeps the old text hash and revision: a kept point that was not
+    # updated, among three that were, in one operation.
+    chaos.silence = {passage_point_id(2, 3)}
+    embedder = _Embedder()
+    _run(world, embedder, client=chaos, window_pages=2)
+    assert chaos.silenced == 1
+    # The repair only writes the keys again; it embeds nothing the first pass did not.
+    assert sorted(embedder.texts) == sorted(_texts_to_embed(world.old, world.new))
+    _assert_full_run(world, tmp_path, legacy=legacy)
+
+
+# What verify (`_residue`) accepts and what it finds, on a collection a catch-up just finished, with
+# nothing but payloads read. A kept legacy point has no `embed_hash`, and must not be a finding.
+
+
+def _entry(world: _World, page_id: int, kind: str) -> catchup._Entry:
+    """The change-list entry the plan writes for a page of the new store."""
+    article = next(article for article in world.new if article.page_id == page_id)
+    return catchup._Entry(
+        page_id, kind, article.text_hash, article.revision_id, article.is_disambiguation
+    )
+
+
+def _findings(world: _World, *entries: catchup._Entry) -> list[int]:
+    """The pages verify's payload read finds wrong among these entries."""
+    ctx = SimpleNamespace(client=world.client, name=_COLLECTION)
+    return [entry.page_id for entry in catchup._residue(ctx, entries)]  # type: ignore[arg-type]
+
+
+@pytest.mark.contract
+def test_verify_accepts_the_legacy_points_a_catch_up_kept(tmp_path: Path) -> None:
+    world = _world(tmp_path, legacy=True)
+    _run(world, window_pages=2)
+    assert any("embed_hash" not in payload for _, payload, _ in _page_points(world, 2))
+    entries = [
+        _entry(world, 2, "changed"),
+        _entry(world, 3, "changed"),
+        _entry(world, 5, "disambiguation"),
+        _entry(world, 8, "changed"),
+    ]
+    assert _findings(world, *entries) == []
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize(
+    ("page", "kind", "chunk", "stale"),
+    [
+        (2, "changed", 0, {"text_hash": 12345}),
+        (2, "changed", 0, {"revision_id": 1}),
+        (5, "disambiguation", 1, {"disambiguation": False}),
+        (5, "disambiguation", 1, {"revision_id": 1}),
+    ],
+    ids=["old-text-hash", "old-revision", "old-flag", "old-flag-page-revision"],
+)
+def test_verify_finds_a_legacy_point_that_lost_its_keep_update(
+    tmp_path: Path, page: int, kind: str, chunk: int, stale: dict[str, Any]
+) -> None:
+    world = _world(tmp_path, legacy=True)
+    _run(world, window_pages=2)
+    # The point as it was before its update, as a power cut would leave it; it has no hash either.
+    world.client.set_payload(_COLLECTION, payload=stale, points=[passage_point_id(page, chunk)])
+    assert _findings(world, _entry(world, page, kind)) == [page]
+
+
+@pytest.mark.contract
+def test_verify_finds_a_legacy_point_that_was_to_be_overwritten_on_a_changed_page(
+    tmp_path: Path,
+) -> None:
+    world = _world(tmp_path, legacy=True)
+    october = _page_points(world, 2)
+    _run(world, window_pages=2)
+    # Page 2's edited passage was embedded again; its upsert is lost, and the legacy point of
+    # October (the old text hash, no embed hash) is what is left.
+    _power_cut(world, [point for point in october if point[0] == passage_point_id(2, 2)])
+    assert _findings(world, _entry(world, 2, "changed")) == [2]
+
+
+@pytest.mark.contract
+def test_verify_finds_a_legacy_point_on_a_renamed_page_though_all_else_is_the_targets(
+    tmp_path: Path,
+) -> None:
+    world = _world(tmp_path, new=_renamed_without_a_new_revision(), legacy=True)
+    october = _page_points(world, 4)
+    _run(world, window_pages=2)
+    _power_cut(world, [point for point in october if point[0] == passage_point_id(4, 1)])
+    [(_, payload, _)] = [
+        point for point in _page_points(world, 4) if point[0] == passage_point_id(4, 1)
+    ]
+    # A rename does not touch the text hash, and here not the revision: the point is the
+    # target's in everything verify reads but the hash a rewritten point of a renamed page has.
+    article = next(article for article in world.new if article.page_id == 4)
+    assert payload["text_hash"] == article.text_hash
+    assert payload["revision_id"] == article.revision_id
+    assert "embed_hash" not in payload
+    assert _findings(world, _entry(world, 4, "renamed")) == [4]
+    # The same point on a page that was not renamed is no finding: a kept legacy point is such.
+    assert _findings(world, _entry(world, 4, "changed")) == []
 
 
 @pytest.mark.contract
@@ -2072,7 +3359,7 @@ def test_catch_up_target_changed_while_pending_replans_with_the_union(
     assert (report.applied, report.target) == (_OLD_TAG, "20270101")
     assert (report.listed["recheck"], report.passages) == (2, 55)
     assert _lists(world) == []
-    _assert_full_run(world, tmp_path, new=second, date="2027-01-01", unhashed=_unhashed(legacy))
+    _assert_full_run(world, tmp_path, new=second, date="2027-01-01", legacy=legacy)
 
 
 def _without_embed_hash(
@@ -2099,17 +3386,13 @@ def test_catch_up_reverted_page_in_old_list_is_repaired(tmp_path: Path, legacy: 
     assert _page_points(world, 2) != october
     report = _run(world, tag="20270101", window_pages=2)
     assert report.listed["recheck"] == 1
-    # ...and the second target, which is October's text for it, puts October's points back (a
-    # legacy page gains its `embed_hash` on the way, which October's points did not have).
+    # ...and the second target, which is October's text for it, puts October's points back (the
+    # one passage it had to write again gains an `embed_hash`, which October's did not have).
     _assert_same_points(
         _without_embed_hash(_page_points(world, 2)), _without_embed_hash(october)
     )
     _assert_full_run(
-        world,
-        tmp_path,
-        new=_second_target(drop_kappa=False),
-        date="2027-01-01",
-        unhashed=_unhashed(legacy),
+        world, tmp_path, new=_second_target(drop_kappa=False), date="2027-01-01", legacy=legacy
     )
 
 
@@ -2145,11 +3428,11 @@ def test_catch_up_killed_in_the_replan_after_the_new_list_is_published_loses_not
     if goes_on_with == "second":
         report = _run(world, tag="20270101", window_pages=2)
         assert report.listed["recheck"] == 2
-        _assert_full_run(world, tmp_path, new=second, date="2027-01-01", unhashed=_unhashed(legacy))
+        _assert_full_run(world, tmp_path, new=second, date="2027-01-01", legacy=legacy)
     else:
         # The keyword index went back to the first target: its catch-up resumes, and the stray goes.
         _run(world, window_pages=2)
-        _assert_full_run(world, tmp_path, unhashed=_unhashed(legacy))
+        _assert_full_run(world, tmp_path, legacy=legacy)
     assert _lists(world) == []
 
 
@@ -2174,7 +3457,7 @@ def test_catch_up_killed_in_the_replan_after_its_state_is_written_resumes_the_ne
     report = _run(world, tag="20270101", window_pages=2)
     assert (report.target, report.listed["recheck"]) == ("20270101", 2)
     assert _lists(world) == []  # the finish swept the first target's list as well
-    _assert_full_run(world, tmp_path, new=second, date="2027-01-01", unhashed=_unhashed(legacy))
+    _assert_full_run(world, tmp_path, new=second, date="2027-01-01", legacy=legacy)
 
 
 @pytest.mark.contract
@@ -2183,8 +3466,10 @@ def test_catch_up_back_to_the_applied_snapshot_while_pending_restores_it(
     tmp_path: Path, legacy: bool
 ) -> None:
     world = _world(tmp_path, legacy=legacy)
-    # A rewritten page of a legacy collection gains `embed_hash`, so a legacy October is compared
-    # without it; a hashed one is compared whole.
+    # A point of a legacy collection that was kept for December and is embedded again for October
+    # (its December text hash is not October's, so nothing says what its vector is) gains an
+    # `embed_hash` that October's did not have, so a legacy October is compared without it; a
+    # hashed one is compared whole.
     stripped = _ALL_PAGES if legacy else frozenset[int]()
     october = _dump(world.client, _COLLECTION, stripped)
     chaos = _Chaos(world.client)

@@ -15,12 +15,17 @@ engine around it does the I/O in four phases, each resumable from the state file
    needs work), after the safety valve, the disk floor and the base point count have passed.
    Nothing is written before then. A target that changes while a catch-up is pending is planned
    again, and its list is united with every page of the old one.
-2. **Apply.** Windows of consecutive listed pages are built (articles from both stores, the
-   points Qdrant holds, `reconcile`, the vectors of the moves) and their texts sent for embedding
+2. **Apply.** Windows of consecutive listed pages are built and their texts sent for embedding
    while earlier windows are written, strictly in window order: upsert, payload updates, deletes,
-   then the checkpoint. The next window is built while the previous one is written.
+   then the checkpoint. Building is two steps: the pages are prepared (articles from both
+   stores, the points Qdrant holds, `reconcile`) in blocks, by several threads at once and ahead
+   of the window being assembled, and a window then takes the prepared pages in list order and
+   reads the vectors of its moves (`_ReadAhead`). So the next windows are built while the
+   previous one is written. A payload update writes only the keys that differ, and the points
+   that need the same ones are one operation (see the next section).
 3. **Verify.** Qdrant is asked what it holds for every listed page (payloads only: a lost write
-   leaves a point with the old text hash, revision or flag), for a sample of unlisted pages, and
+   leaves a point with the old text hash, revision or flag, and on a renamed page one with no
+   `embed_hash`; `_residue` says why that is enough), for a sample of unlisted pages, and
    for the exact point count. A block of pages that disagrees is reconciled again at once and read
    again; a second disagreement refuses. A count that is off with every page right (a lost upsert
    of a brand-new point id, which no payload read can find) applies the whole list once more, and
@@ -50,14 +55,44 @@ Non-obvious constraints of the engine:
   write returned, every write is idempotent (point ids and contents are functions of the text),
   and `reconcile` works from what is held, so a window repeated after a crash costs reads and, at
   most, a few embeddings that were already done.
+* **A kept point is written by the keys that differ, and the points that need the same keys are
+  one operation.** A page whose text changed leaves most passages kept (vector right, payload
+  stale), and a kept point differs from the new payload only by page-level keys (`text_hash`,
+  `revision_id`, `disambiguation`), the same on every point of the page. Qdrant applies the
+  operations of a request one after another at about a millisecond each, whatever their size
+  (1.12.4, 5M points: 256 one-point operations 242 ms, one operation on the same 256 points
+  5 ms), so the number of operations is the cost, and the catch-up used one per kept point: on
+  the reference box (2026-12-03) kept points were 76% of the points written and 80% of Qdrant's
+  write time. A kept point's update is therefore the keys whose stored value differs from the
+  new payload (`set_payload` merges, so the rest stays), and the points of a window with the same
+  update are one `SetPayloadOperation` of at most `_KEEP_POINTS` points (`KeepGroup`,
+  `_Window.add`, `_keep_operations`). The counters still count points, not operations.
+* **A kept point written by a full run before `embed_hash` existed stays without it, unless its
+  page was renamed.** The hash is a per-point value, so storing it would make every update its own
+  operation, which is the cost above. Such a point keeps deriving its hash (the invariant below),
+  which stays true after its update, so a finished catch-up leaves exactly the points a full run
+  over the new store would write, except that a kept point written by an earlier full run keeps
+  deriving its `embed_hash` instead of storing it. Moves and embeds write the whole payload,
+  `embed_hash` included. The exception is a page whose title differs from the old store's: there
+  the update of a kept legacy point carries its `embed_hash` too (one operation a point, on pages
+  that are rare), so that every point of a renamed page carries the hash by construction, which
+  is what verify requires of one (`_residue`).
 * **The valve counts pages that need real work**: text changed, renamed, added or removed, not
   payload-only changes (a disambiguation flip). A systematic change (parser, sanitizer, title
   rule) touches nearly every page and shows as changed or renamed; a truncated target store shows
   as removed pages, and applying it would delete half the collection.
+* **Pages are prepared by several threads, and the windows are still the serial ones.** What a
+  page needs is a function of the two stores and of the points Qdrant holds for that page, and
+  only its own window's commit changes those, so preparing pages ahead and in parallel changes
+  when each page's operations are computed, not what they are. A window takes them one at a
+  time in list order and closes at the same two caps as ever, so the windows, their operations
+  and so the checkpoints are exactly what one thread building one window at a time would make
+  (`_ReadAhead` says why reading several windows ahead is safe).
 * **Memory is bounded** (the embed unit has `MemoryMax=2G`): the list is streamed, a window holds
   at most about `_WINDOW_VECTORS` (1,024) vectors (texts to embed plus moves, a few pages over),
   and `windows_queued` windows exist at once: 4 x 1,024 vectors of 1,024 floats held as Python
-  lists (about 32 KB each) is about 130 MB.
+  lists (about 32 KB each) is about 130 MB. Pages prepared ahead hold texts and payloads but no
+  vectors, and there are at most `(2 * builders + 1) * _SCROLL_PAGES` (576) of them.
 * **A revision-only change is not listed.** A page whose text, title and disambiguation flag are
   unchanged needs no vector or payload work for search; its points keep the old `revision_id`,
   which no search path reads (the revision shown comes from the article store).
@@ -76,25 +111,39 @@ Non-obvious constraints of `reconcile`:
   later chunk when one chunk is inserted, and inside a long section an edit shifts the overlapping
   spans after it, so the chunk number says little about the vector. A new passage therefore takes
   the vector of any point of its page that was embedded from the same text, under any point id.
-  A rename changes the title in every passage, so nothing matches and every passage is embedded; a
-  disambiguation-only change leaves every text alone, so only payloads change.
+  A rename changes the title in the text of every passage but one kind, so nothing matches and
+  every other passage is embedded. The exception is a passage whose heading is the title ignoring
+  case ("Delta" renamed "DELTA", with a section "Delta"): `text.indexed_text.compose_indexed_text`
+  leaves the title out there, so the text is the same under both titles and the point is kept
+  like any other. A disambiguation-only change leaves every text alone, so only payloads change.
 * **The invariant that makes a held point's text known.** A point whose payload has no
-  `embed_hash` was written by the full run (before the field existed) or by a completed catch-up,
-  and holds chunk `chunk` of the text named by its `text_hash`, under the title of the store of
-  the collection's `applied_snapshot` (the `old` article here). That stays true while a catch-up is
-  pending, even across a change of target, because the catch-up only ever writes points that carry
-  `embed_hash`. A point that carries it names its own text, whatever its `text_hash` says. A point
-  that fits neither (a foreign `text_hash` with no `embed_hash`) is not a source: nothing about
-  its vector is known, so it is never copied.
+  `embed_hash` is a legacy point: the full run wrote it before the field existed, and no catch-up
+  ever changes its vector or gives it the hash (a keep update writes payload keys only; an
+  overwrite writes a point that carries the hash). It holds chunk `chunk` of the `old` article
+  (the store of the collection's `applied_snapshot`), under `old`'s title, and its `text_hash` is
+  `old`'s or, once a keep update of the pending catch-up reached it, the target's: a point is kept
+  only when its embedded text is the new passage's, so the same vector is right for the new text.
+  `_made_from` accepts those two `text_hash` values and derives the text from `old` either way.
+  When the catch-up finishes, `applied_snapshot` becomes the target and the invariant holds for
+  its store: a legacy point of a listed page was kept (so it carries the target's `text_hash`, and
+  the target's chunk is what it was made from), and a legacy point of an unlisted page is of a
+  page whose text, title and flag are the same in both stores. A point that carries `embed_hash`
+  names its own text, whatever its `text_hash` says. A point that fits neither (a legacy point
+  with a foreign `text_hash`) is not a source: nothing about its vector is known, so it is never
+  copied. That includes one kept for a target that was superseded when its page changed again,
+  or when the target went back to the applied snapshot: it is embedded again (a cost, bounded by
+  the pages already applied, and never a wrong vector).
 * **What Qdrant holds decides every write.** `reconcile` works from the points really held, not
   from a diff of the stores, so it is correct for a page in any intermediate state: untouched,
   partly applied, fully applied, or reverted to the old text after the target moved on.
 * **A page that was partly applied is safe to reconcile again.** A point already overwritten
   carries `embed_hash`, so it is either already right (no operation) or a valid source under its
-  true text. A point whose old content was lost to an overwrite stops being a source, and whatever
-  needed it is embedded again: that costs a few embeddings and never puts a wrong vector on a
-  point. Every operation is idempotent for the same reason: the destination is a point id, the
-  content is a function of the text, and a repeat writes the same bytes.
+  true text; a legacy point that was kept already carries the target's `text_hash`, so it is
+  recognised as made from that text and, with its payload already right, needs nothing. A point
+  whose old content was lost to an overwrite stops being a source, and whatever needed it is
+  embedded again: that costs a few embeddings and never puts a wrong vector on a point. Every
+  operation is idempotent for the same reason: the destination is a point id, the content is a
+  function of the text, and a repeat writes the same bytes.
 * **`delta` comes from text, never from what is held.** It is the same on every call for the same
   `(target, old)`, however far the page was applied before, so the engine's running point-count
   total survives a crash and a resume. Point ids are not contiguous (a passage with no text is
@@ -119,6 +168,7 @@ import shutil
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Generator, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -167,6 +217,7 @@ from wiki_mirror.text.sanitize import Chunk
 __all__ = [
     "CatchUpReport",
     "HeldPoint",
+    "KeepGroup",
     "Mode",
     "PageOps",
     "choose_mode",
@@ -246,9 +297,30 @@ _WINDOW_PAGES: Final = 1_024
 #: embed unit's `MemoryMax=2G`.
 _WINDOW_VECTORS: Final = 1_024
 
-#: Listed pages whose held points are read by one scroll while a window is built: small enough
-#: that the pages read past the point where a window closes (and read again for the next) stay few.
+#: Listed pages in a block: the unit one builder thread prepares (`_prepare_block`), whose held
+#: points one scroll reads. A window takes pages from the front of the prepared ones and leaves
+#: the rest for the next, so the size is no part of what a window holds; it trades the number of
+#: scrolls (713 ms each on the reference box, 2026-12-03) against how much is prepared ahead.
 _SCROLL_PAGES: Final = 64
+
+#: Builder threads that prepare blocks of pages at once (`_ReadAhead`). Measured on the reference
+#: box (2026-12-03, before the keep updates cut the write stage), building took 45 s of every
+#: minute, 28 s of it waiting on Qdrant's scrolls (about 40 a minute at 713 ms) and the rest on
+#: the store reads, `reconcile` and the moves' retrieve. Qdrant serves reads in parallel and the
+#: box has 24 cores, about 85% idle. `reconcile` is pure Python and threads share one interpreter
+#: lock: a local probe (2026-12-03, 1,500 articles of 34 KB, warm cache) took 1.04 ms a page on
+#: one thread and 1.20 ms on four, so threads overlap the waits and add no CPU. With about 17 s of
+#: every 45 that is computing, 45 / 17 = 3 threads keep the interpreter busy; the fourth covers a
+#: scroll that is slower than average. More would add memory, not speed.
+_BUILDERS: Final = 4
+
+#: Blocks cut and not yet taken by a window, per builder thread: a thread that has finished a
+#: block starts the next while the assembler is still on an earlier one. This bounds the pages
+#: prepared ahead: `(builders * _BLOCKS_PER_BUILDER + 1) * _SCROLL_PAGES`, 576 pages.
+_BLOCKS_PER_BUILDER: Final = 2
+
+#: Name prefix of the builder threads, so a test (or a thread dump) can tell them from the rest.
+_BUILD_THREAD_PREFIX: Final = "catchup-build"
 
 #: Points per scroll request. A payload is some 150 bytes, so a request stays a few hundred KB.
 _SCROLL_POINTS: Final = 1_000
@@ -256,9 +328,15 @@ _SCROLL_POINTS: Final = 1_000
 #: Points per retrieve request: a vector is about 10 KB as JSON, as in `embed._UPSERT_POINTS`.
 _RETRIEVE_POINTS: Final = 128
 
-#: Payload updates per `batch_update_points` request, and point ids per delete request.
+#: Payload operations per `batch_update_points` request, and point ids per delete request.
 _PAYLOAD_OPERATIONS: Final = 256
 _DELETE_POINTS: Final = 1_000
+
+#: Most points one set-payload operation names. Qdrant's cost is per operation, not per point
+#: (module docstring), so the bound is not for speed: it keeps one operation's id list, about
+#: 10 KB at 1,024 ids, and so a request of `_PAYLOAD_OPERATIONS` of them, a few MB at worst, from
+#: growing with a page of thousands of kept passages (`records.PASSAGE_STRIDE` allows 10,000).
+_KEEP_POINTS: Final = 1_024
 
 #: Bytes in the "KB" of Qdrant's `max_segment_size` (1024), and in the "GB" of
 #: `build.ensure_free_space` (1024 cubed), as in `maintain._REBUILD_ROOM_GB`.
@@ -322,18 +400,34 @@ class HeldPoint:
     disambiguation: bool
 
 
+class KeepGroup(NamedTuple):
+    """Kept points that need the same payload keys written: one set-payload operation does them.
+
+    A kept point's vector is right and its payload is not; only the keys whose stored value
+    differs are named (`set_payload` merges, so the rest stays), and `embed_hash` for a legacy
+    point only on a page whose title changed (module docstring).
+    """
+
+    #: The keys to write and their new values, the same for every point of the group.
+    payload: dict[str, Any]
+    #: The points to write them to, ascending.
+    point_ids: tuple[int, ...]
+
+
 @dataclass(frozen=True, slots=True)
 class PageOps:
     """What one page needs written to bring the collection to the target, and no more.
 
-    Every tuple is in ascending destination point id order, so a page's operations are the same
-    on every call and a window's batches are reproducible. Nothing here holds a vector: moves name
-    the source point whose vector is to be read, and embeds name the text to be sent for one.
+    Every tuple is in ascending destination point id order (a group of `keep_updates` by its first
+    point), so a page's operations are the same on every call and a window's batches are
+    reproducible. Nothing here holds a vector: moves name the source point whose vector is to be
+    read, and embeds name the text to be sent for one.
     """
 
-    #: `(point id, full new payload)`: the point's vector is right, its payload is not. No vector
-    #: is read or written.
-    keep_updates: tuple[tuple[int, dict[str, Any]], ...]
+    #: The points whose vector is right and whose payload is not, grouped by the keys they need:
+    #: a page whose text changed usually has one group (`text_hash`, `revision_id`), a
+    #: disambiguation flip one (`revision_id`, `disambiguation`). No vector is read or written.
+    keep_updates: tuple[KeepGroup, ...]
     #: `(source point id, destination point id, payload)`: upsert the destination with the vector
     #: of the source point (a vector made from the same text), and the new payload.
     moves: tuple[tuple[int, int, dict[str, Any]], ...]
@@ -360,25 +454,32 @@ def reconcile(
     For each new passage `n` with destination id `d` and embedded-text hash `e(n)`
     (`embed.embed_hash`):
 
-    * `d` is held and was made from the text `e(n)`: no operation if the held payload already
-      equals the new one in every field (what makes a resume cheap and idempotent), else a keep
-      update.
+    * `d` is held and was made from the text `e(n)`: a keep update of the keys whose stored value
+      differs from the new payload, and no operation at all when none does (what makes a resume
+      cheap and idempotent). A point with no `embed_hash` is compared without that key and is not
+      given it: it stays legacy, and `_made_from` goes on deriving its text. The exception is a
+      page whose title differs from `old`'s (a passage whose text a rename leaves alone is kept,
+      for instance one whose heading is the title in another case): its legacy points are
+      given the `embed_hash` with their update, which `_residue` requires of a renamed page.
+      The kept points that need the same keys are one `KeepGroup`.
     * else some held point (the source) was made from the text `e(n)`: a move, the destination
       taking the source's vector. Two held points made from one text are equally good sources; the
       lowest id is taken so the result does not depend on the order of `held`.
     * else an embed.
 
-    Held ids that are not new ids are deleted. A removed page (`target` None) deletes every held
-    point and does nothing else.
+    Moves and embeds write the whole payload, `embed_hash` included, over whatever the destination
+    held. Held ids that are not new ids are deleted. A removed page (`target` None) deletes every
+    held point and does nothing else.
 
     The text a held point was made from is its `embed_hash` when it has one; otherwise, when
-    `old` exists, the point carries `old`'s `text_hash` and `chunk` is one of `old`'s passages, it
-    is `embed.embed_hash(old, that chunk)` (the invariant in the module docstring); otherwise it is
-    unknown, and the point is neither kept nor used as a source. A point of unknown text sitting
-    on a new id is simply overwritten.
+    `old` exists, the point carries `old`'s or `target`'s `text_hash` and `chunk` is one of `old`'s
+    passages, it is `embed.embed_hash(old, that chunk)` (the invariant in the module docstring);
+    otherwise it is unknown, and the point is neither kept nor used as a source. A point of unknown
+    text sitting on a new id is simply overwritten.
 
     Why running this again after a partly applied page is safe: see the module docstring. In
-    short, an overwritten point names its new text through `embed_hash`, and a point whose old
+    short, an overwritten point names its new text through `embed_hash`, a legacy point that was
+    kept carries the target's `text_hash` and so is still recognised, and a point whose old
     content was overwritten is no longer a source, so a vector is never copied from a point that
     no longer holds the text it is believed to.
 
@@ -411,17 +512,22 @@ def reconcile(
         return PageOps((), (), (), tuple(sorted(held_by_id)), delta)
 
     old_chunks = {chunk.index: chunk for chunk, _ in old_passages}
+    # A rename leaves a passage's text alone where the title is not part of it (a heading equal to
+    # the title, ignoring case), so such a point is kept; it is then given its `embed_hash`, so
+    # that every point of a renamed page carries one (`_residue` requires it).
+    renamed = old is not None and old.title != target.title
     # The text each held point was made from, where it is known.
     made_from: dict[int, int] = {}
     # Embedded-text hash -> the lowest id of a held point made from it.
     sources: dict[int, int] = {}
     for point_id in sorted(held_by_id):
-        known = _made_from(held_by_id[point_id], old, old_chunks)
+        known = _made_from(held_by_id[point_id], old, old_chunks, target.text_hash)
         if known is not None:
             made_from[point_id] = known
             sources.setdefault(known, point_id)
 
-    keep_updates: list[tuple[int, dict[str, Any]]] = []
+    # The keys a keep update writes -> the points that need exactly those.
+    keeps: dict[_GroupKey, list[int]] = {}
     moves: list[tuple[int, int, dict[str, Any]]] = []
     embeds: list[tuple[int, str, dict[str, Any]]] = []
     new_ids: set[int] = set()
@@ -432,33 +538,44 @@ def reconcile(
         wanted = payload["embed_hash"]
         new_ids.add(destination)
         if made_from.get(destination) == wanted:
-            if _stored_payload(page_id, held_by_id[destination]) != payload:
-                keep_updates.append((destination, payload))
+            if update := _keep_update(
+                page_id, held_by_id[destination], payload, store_hash=renamed
+            ):
+                keeps.setdefault(_group_key(update), []).append(destination)
         elif wanted in sources:
             moves.append((sources[wanted], destination, payload))
         else:
             embeds.append((destination, text, payload))
 
     deletes = tuple(sorted(point_id for point_id in held_by_id if point_id not in new_ids))
-    return PageOps(tuple(keep_updates), tuple(moves), tuple(embeds), deletes, delta)
+    keep_updates = tuple(KeepGroup(dict(key), tuple(ids)) for key, ids in keeps.items())
+    return PageOps(keep_updates, tuple(moves), tuple(embeds), deletes, delta)
 
 
-def _made_from(point: HeldPoint, old: Article | None, old_chunks: dict[int, Chunk]) -> int | None:
+def _made_from(
+    point: HeldPoint, old: Article | None, old_chunks: dict[int, Chunk], target_hash: int
+) -> int | None:
     """The `embed_hash` of the text a held point's vector was made from, or None if unknown.
 
     Args:
         point: The held point.
         old: The page in the store of the collection's `applied_snapshot`, or None.
         old_chunks: The chunks of `old`'s passages (`embed.embeddable_passages`) by chunk number.
+        target_hash: The `text_hash` of the page in the target store.
 
     Returns:
         The point's own `embed_hash` when it has one. Otherwise, by the invariant in the module
-        docstring, the hash of chunk `point.chunk` of `old` when the point was cut from `old`'s
-        text. None for anything else: such a point's vector is never trusted.
+        docstring, the hash of chunk `point.chunk` of `old` when the point carries `old`'s
+        `text_hash` (the full run's point, untouched) or `target_hash` (a legacy point that a keep
+        update of this catch-up reached: its vector is still the one made from `old`'s chunk,
+        which was the new passage's text when it was kept). This is what lets a window repeated
+        after a crash, a repair, or the whole list applied again recognise the points it already
+        kept, instead of embedding them again. None for anything else: such a point's vector is
+        never trusted.
     """
     if point.embed_hash is not None:
         return point.embed_hash
-    if old is None or point.text_hash != old.text_hash:
+    if old is None or point.text_hash not in (old.text_hash, target_hash):
         return None
     chunk = old_chunks.get(point.chunk)
     return None if chunk is None else embed_hash(old, chunk)
@@ -467,8 +584,8 @@ def _made_from(point: HeldPoint, old: Article | None, old_chunks: dict[int, Chun
 def _stored_payload(page_id: int, point: HeldPoint) -> dict[str, Any]:
     """The payload a held point has, rebuilt from its fields, to compare with a new payload.
 
-    Same keys as `embed.semantic_payload`. A point with no `embed_hash` has no such key, so it
-    never equals a new payload and is rewritten: the way a legacy point gains its hash.
+    Same keys as `embed.semantic_payload`, except that a legacy point has no `embed_hash` key.
+    `_keep_update` is what decides, key by key, which of them a kept point needs written.
 
     Args:
         page_id: The page every held point belongs to (the scroll's filter, so not in `HeldPoint`).
@@ -485,6 +602,46 @@ def _stored_payload(page_id: int, point: HeldPoint) -> dict[str, Any]:
     if point.embed_hash is not None:
         payload["embed_hash"] = point.embed_hash
     return payload
+
+
+#: What identifies a keep update's keys, so that equal ones can be grouped: the payload's items,
+#: sorted by key.
+type _GroupKey = tuple[tuple[str, Any], ...]
+
+
+def _group_key(update: Mapping[str, Any]) -> _GroupKey:
+    """The hashable identity of a keep update's keys and values, independent of their order."""
+    return tuple(sorted(update.items()))
+
+
+def _keep_update(
+    page_id: int, point: HeldPoint, payload: dict[str, Any], *, store_hash: bool = False
+) -> dict[str, Any]:
+    """The keys of a kept point's payload that must be written to make it the new payload.
+
+    A key is written when the stored value differs from the new one. `embed_hash` is left out for a
+    legacy point unless `store_hash`: it stays legacy, and goes on deriving its hash from the
+    invariant in the module docstring, so that a page's points differ from their new payloads in
+    the same keys and can be written by one operation. For a point that carries it, `embed_hash`
+    equals the new one (the point was kept because it does), so it is never among the keys either.
+
+    Args:
+        page_id: The page every held point belongs to.
+        point: The held point, made from the text of the new passage whose payload this is.
+        payload: The new payload (`embed.semantic_payload`), the full one.
+        store_hash: Write `embed_hash` to a legacy point too: the page's title changed, and every
+            point of a renamed page is to carry one (`reconcile`).
+
+    Returns:
+        The keys to write and their new values; empty when the point needs no operation. Never
+        carries a key the point's stored payload already has with that value.
+    """
+    stored = _stored_payload(page_id, point)
+    return {
+        key: value
+        for key, value in payload.items()
+        if (key != "embed_hash" or store_hash) and stored.get(key) != value
+    }
 
 
 # -- choosing the mode ----------------------------------------------------------------------------
@@ -1272,6 +1429,9 @@ class _Tuning:
     #: A window closes once it holds this many vectors (`_WINDOW_VECTORS`).
     window_vectors: int
     windows_queued: int
+    #: Builder threads (`_BUILDERS`) and pages per block (`_SCROLL_PAGES`).
+    builders: int
+    scroll_pages: int
     clock: Callable[[], float]
     progress_seconds: float
     #: Awaited for `_SETTLE_SECONDS` before the catch-up is recorded as done.
@@ -1282,13 +1442,18 @@ class _Tuning:
 class _StageTimes:
     """Seconds the apply pipeline spent in each stage since the last progress line.
 
-    Each counter is busy time on the injected clock, not a share of the interval: the stages
-    overlap (a window is built while the previous one is written, and its embeddings are awaited
-    meanwhile), so they may sum to more than the interval. Compared across runs they show which
-    stage bounds the catch-up. Only the event loop's thread touches them.
+    Each counter is time on the injected clock, not a share of the interval: the stages overlap
+    (windows are built while the previous one is written, and its embeddings are awaited
+    meanwhile), so they may sum to more than the interval. Compared across runs, the largest
+    shows which stage bounds the catch-up. Only the event loop's thread touches them.
     """
 
-    #: Building windows: reconcile, scroll and the moves' retrieve, in a thread.
+    #: Building windows: the seconds the apply loop waited for the next window, that is for the
+    #: builder threads to have prepared its pages (store reads, scroll, `reconcile`) and for the
+    #: vectors of its moves to be read. The wall time of the wait, not the threads' busy time:
+    #: several run at once, so their sum would pass the interval and say nothing about what
+    #: paces the run. It is large when building is the limit and near zero when the queue of
+    #: windows is full because writes or embeddings are.
     build: float = 0.0
     #: A commit waiting for its window's embeddings.
     embed_wait: float = 0.0
@@ -1418,7 +1583,10 @@ class _Window:
     pages: int = 0
     #: The sum of the pages' `PageOps.delta`.
     delta: int = 0
-    keep_updates: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
+    #: The kept points of every page of the window, grouped by the keys they need written: pages
+    #: whose updates are equal (a flag flip that leaves the revision alone, say) share an entry,
+    #: though most pages' own `text_hash` and `revision_id` make their entry their own.
+    keep_groups: dict[_GroupKey, list[int]] = field(default_factory=dict)
     #: `(source id, destination id, payload)` of every move, until their vectors are read.
     move_specs: list[tuple[int, int, dict[str, Any]]] = field(default_factory=list)
     #: `(destination id, the source's vector, payload)`.
@@ -1436,12 +1604,18 @@ class _Window:
         """Vectors this window holds in memory until it is written: embeds and moves."""
         return len(self.texts) + len(self.move_specs)
 
+    @property
+    def kept(self) -> int:
+        """Points whose payload this window updates: what `catchup_kept` counts, not operations."""
+        return sum(len(point_ids) for point_ids in self.keep_groups.values())
+
     def add(self, entry: _Entry, ops: PageOps) -> None:
         """Take one page's operations into the window."""
         self.last_page_id = entry.page_id
         self.pages += 1
         self.delta += ops.delta
-        self.keep_updates.extend(ops.keep_updates)
+        for group in ops.keep_updates:
+            self.keep_groups.setdefault(_group_key(group.payload), []).extend(group.point_ids)
         self.move_specs.extend(ops.moves)
         for point_id, text, payload in ops.embeds:
             self.embed_ids.append(point_id)
@@ -1472,51 +1646,11 @@ def _check_trip(name: str, state: _EmbedState) -> None:
         raise EmbedRefused(msg)
 
 
-class _Entries:
-    """The list's entries as a stream a window builder takes from and can give back to.
+class _Prepared(NamedTuple):
+    """A listed page and the operations it needs, ready to be packed into a window."""
 
-    A given-back entry keeps the points the builder had read from Qdrant for its page, so the
-    next window does not read them again. They cannot have changed meanwhile: windows never
-    share a page, and only a window's own commit writes its pages' points.
-    """
-
-    def __init__(self, source: Iterator[_Entry]) -> None:
-        """Wrap the ascending entries to come."""
-        self._source = source
-        self._returned: deque[_Entry] = deque()
-        self._held: dict[int, list[tuple[int, dict[str, Any]]]] = {}
-
-    def take(self, count: int) -> list[_Entry]:
-        """Up to `count` entries, given-back ones first, in ascending order."""
-        taken: list[_Entry] = []
-        while len(taken) < count and self._returned:
-            taken.append(self._returned.popleft())
-        taken.extend(itertools.islice(self._source, count - len(taken)))
-        return taken
-
-    def give_back(
-        self,
-        entries: Sequence[_Entry],
-        held: Mapping[int, list[tuple[int, dict[str, Any]]]],
-    ) -> None:
-        """Put entries back at the front, with the points read for them, in order.
-
-        Args:
-            entries: The entries not used, ascending, all after the ones that were.
-            held: The points read for the block they came from, by page; a page with no points is
-                absent, and is remembered as having none.
-        """
-        self._returned.extendleft(reversed(entries))
-        for entry in entries:
-            self._held[entry.page_id] = held.get(entry.page_id, [])
-
-    def carried(self, entries: Sequence[_Entry]) -> dict[int, list[tuple[int, dict[str, Any]]]]:
-        """The points already read for the entries that were given back, by page, and forgotten."""
-        return {
-            entry.page_id: self._held.pop(entry.page_id)
-            for entry in entries
-            if entry.page_id in self._held
-        }
+    entry: _Entry
+    ops: PageOps
 
 
 def _reconcile_entry(
@@ -1542,46 +1676,48 @@ def _reconcile_entry(
     return reconcile(entry.page_id, target, old, _held_points(entry.page_id, held))
 
 
-def _build_window(ctx: _Context, entries: _Entries) -> _Window | None:
-    """Build the next window from the entries: reconcile its pages and read its moves' vectors.
+def _prepare_block(ctx: _Context, entries: Sequence[_Entry]) -> list[_Prepared]:
+    """Prepare a block of consecutive listed pages: read what Qdrant holds for them, reconcile.
 
-    Runs in a thread. Takes pages in blocks of `_SCROLL_PAGES`, reading what Qdrant holds for each
-    block in one scroll, and closes the window at `window_pages` pages or once it holds
-    `window_vectors` vectors (`_WINDOW_VECTORS`, 1,024: about 32 MB as Python lists, and four
-    windows exist at once), giving back the pages of a block it did not use together with the
-    points already read for them. Then one retrieve reads the vector of every move's source,
-    before any write of the window (a source may be overwritten or deleted by the window itself).
+    Runs in a builder thread, several at once (`_ReadAhead`): one scroll reads every held point of
+    the block's pages, and each page's operations are `reconcile`d from its articles in the two
+    stores and those points. No vector is read here (`_read_move_vectors` does that per window),
+    so what is returned is texts and payloads, never vectors.
+
+    Thread safety, of everything this touches (checked 2026-12-03):
+
+    * `ArticleStore.get` takes the store's lock for the whole read, decompression included (the
+      zstd decompressor is not thread-safe), on the one connection the store opened with
+      `check_same_thread=False`. Any number of builders may call it; they take turns. A read is
+      about 0.05 ms against about 1 ms of `reconcile` a page (the probe of `_BUILDERS`, warm
+      cache), so the lock is not what limits them. A cold read of a page waits for the disk with
+      the lock held, and would be the thing to give each builder its own read-only connection
+      for (as `ArticleStore.iter_signatures` does), if the stage times ever show it.
+    * `QdrantClient` over REST is one `httpx.Client`, whose connection pool takes a lock of its
+      own (`httpcore`'s `ThreadLock`), and the catch-up already used it from two threads, the
+      build's and the commit's. Concurrent requests are what its pool is for (for `localhost`
+      and `127.0.0.1` the client disables keep-alive, so each opens its own connection).
+    * `reconcile`, the chunker and the payload functions are pure: the only module state is
+      compiled regular expressions and frozen configuration.
+    * Nothing here writes to `ctx`: `ctx.state`, `ctx.times`, `ctx.progress`, the embedder and
+      its semaphore are the event loop thread's alone.
 
     Args:
         ctx: The run's handles.
-        entries: The entries still to do.
+        entries: Consecutive listed pages, ascending, at most `scroll_pages` of them.
 
     Returns:
-        The window, without its embedding tasks; None when no entry is left.
+        One `_Prepared` per entry, in the same order.
 
     Raises:
-        EmbedError: A move's source point is gone or its vector is malformed.
+        EmbedRefused: A page is not as the change list recorded it, or a point cannot be read.
+        ResponseHandlingException: Qdrant failed in transport on every try.
     """
-    cap = ctx.tuning.window_vectors
-    window = _Window()
-    while window.pages < ctx.tuning.window_pages and window.vectors < cap:
-        block = entries.take(min(_SCROLL_PAGES, ctx.tuning.window_pages - window.pages))
-        if not block:
-            break
-        held = entries.carried(block)
-        unread = [entry.page_id for entry in block if entry.page_id not in held]
-        if unread:
-            held.update(_scroll_pages(ctx.client, ctx.name, unread, True))
-        for position, entry in enumerate(block):
-            window.add(entry, _reconcile_entry(ctx, entry, held.get(entry.page_id, ())))
-            if window.vectors >= cap:
-                entries.give_back(block[position + 1 :], held)
-                break
-    if window.pages == 0:
-        return None
-    window.moves = _read_move_vectors(ctx, window.move_specs)
-    window.move_specs = []
-    return window
+    held = _scroll_pages(ctx.client, ctx.name, [entry.page_id for entry in entries], True)
+    return [
+        _Prepared(entry, _reconcile_entry(ctx, entry, held.get(entry.page_id, ())))
+        for entry in entries
+    ]
 
 
 def _read_move_vectors(
@@ -1621,10 +1757,165 @@ def _read_move_vectors(
     return [(destination, vectors[source], payload) for source, destination, payload in specs]
 
 
+class _ReadAhead:
+    """Pages prepared by several threads ahead of the window being built, handed out in order.
+
+    The list is cut into blocks of `scroll_pages` consecutive pages on the event loop thread, and
+    up to `builders` threads prepare blocks at once (`_prepare_block`: the scroll, the stores,
+    `reconcile`). `next_window` takes the prepared pages in list order, the front block first
+    whichever finished first, packs them into a window and reads the vectors of its moves. It
+    is the only place that decides where a window ends, and it does so exactly as one thread
+    building one window at a time did, which is what makes this safe to run in parallel:
+
+    * **The windows are the serial build's.** A window closes after the page that brings it to
+      `window_pages` pages or `window_vectors` vectors, so its pages are a function of the
+      pages' `PageOps`, taken in list order. A page's `PageOps` is `reconcile`'s of its entry,
+      the two stores (never written to) and the points Qdrant holds for it, and only the commit
+      of the page's own window changes those, which starts after the window is built, so after
+      the page was prepared. Which thread prepared a page, in what order the blocks finished and
+      how many ran at once change when the `PageOps` appears and never what it is. So with one
+      builder or many, from the same list and the same collection, the windows, their
+      operations and their checkpoints are the same
+      (`test_catch_up_windows_are_the_same_with_one_builder_as_with_four`).
+    * **Reading several windows ahead is safe, not only one.** Windows never share a page (the
+      list has a line a page, ascending), and every point `reconcile` reads or a window writes
+      is of the page it is for: a move's source is a held point of the same page, a delete is
+      a held id, an embed or a keep update is a destination id of the page, and ids are a page's
+      own (`records.passage_point_id`). The pages prepared ahead belong to windows not yet
+      built, so the commits in flight or queued, which are of earlier windows, write none of
+      their points, however far ahead the read goes. A move's vector is read by `next_window`
+      once its window is closed, and before the window's own commit, which is when a source may
+      be overwritten or deleted.
+    * **Memory is bounded**: at most `builders * _BLOCKS_PER_BUILDER` blocks are cut and not yet
+      taken, and one more block's pages wait to be packed, so at most
+      `(builders * _BLOCKS_PER_BUILDER + 1) * scroll_pages` pages are prepared at once (576).
+      They hold texts, ids and payloads, never vectors (about 2.2 passages a page on average,
+      2026-11-29, and at most `records.PASSAGE_STRIDE` for one page). The vectors of moves are
+      read per window, so they exist only in the at most `windows_queued` windows.
+    * **Nothing is left running.** `stop` cancels the blocks no thread has started, and `join`
+      waits for the ones running (a read already handed to Qdrant cannot be taken back, like a
+      write in `_Commits.abort`), then releases the threads, so no builder is left behind to read
+      a store that the caller is about to close.
+
+    A block that failed to prepare raises when its turn comes, after the pages before it were
+    packed and not before, so among failures to prepare the first in list order is the one
+    raised, as it was when one thread built the windows one after another. The exception is a
+    damaged change list: it is met by `_top_up`, on the loop thread, up to
+    `builders * _BLOCKS_PER_BUILDER` blocks ahead of the one awaited, so it may be raised before
+    an earlier page's failure to prepare, and the pages of the block just awaited are dropped
+    with the run. That is harmless: either is a refusal, nothing is written for the pages that
+    were not packed, and a resume, once the list is whole, repeats them.
+    """
+
+    def __init__(self, ctx: _Context, entries: Iterator[_Entry]) -> None:
+        """Make the pool of builder threads; nothing is read or started until the first window.
+
+        Args:
+            ctx: The run's handles; its tuning says how many builders and how big a block.
+            entries: The pages to do, ascending. Only the event loop thread iterates it.
+        """
+        self._ctx = ctx
+        self._entries = entries
+        self._ahead = ctx.tuning.builders * _BLOCKS_PER_BUILDER
+        self._pool = ThreadPoolExecutor(
+            max_workers=ctx.tuning.builders, thread_name_prefix=_BUILD_THREAD_PREFIX
+        )
+        #: Blocks cut from the entries, started or done, front (oldest) first.
+        self._blocks: deque[asyncio.Future[list[_Prepared]]] = deque()
+        #: The pages of the block last taken that no window has packed yet, in list order.
+        self._ready: deque[_Prepared] = deque()
+        self._exhausted = False
+
+    def _top_up(self) -> None:
+        """Cut blocks from the entries and start them until `_ahead` are cut, or none is left.
+
+        Runs on the event loop thread: the entries are a generator reading the change list, and
+        a block is a few dozen lines of it.
+        """
+        loop = asyncio.get_running_loop()
+        while not self._exhausted and len(self._blocks) < self._ahead:
+            block = list(itertools.islice(self._entries, self._ctx.tuning.scroll_pages))
+            if len(block) < self._ctx.tuning.scroll_pages:
+                self._exhausted = True
+            if block:
+                self._blocks.append(
+                    loop.run_in_executor(self._pool, _prepare_block, self._ctx, block)
+                )
+
+    async def _refill(self) -> bool:
+        """Wait for the front block and queue its pages for packing; False when none is left.
+
+        Raises:
+            Exception: Whatever preparing the block raised (`_prepare_block`).
+        """
+        self._top_up()
+        if not self._blocks:
+            return False
+        prepared = await self._blocks[0]
+        self._blocks.popleft()
+        # The place just freed starts the next block while this one's pages are packed.
+        self._top_up()
+        self._ready.extend(prepared)
+        return True
+
+    async def next_window(self) -> _Window | None:
+        """Pack the next prepared pages into a window and read the vectors of its moves.
+
+        The window closes after the page that brings it to `window_pages` pages or
+        `window_vectors` vectors (embeds and moves), and the pages after that one wait for the
+        next call.
+
+        Returns:
+            The window, without its embedding tasks; None when no page is left.
+
+        Raises:
+            EmbedRefused: A page is not as the change list recorded it, or a point or the change
+                list cannot be read.
+            EmbedError: A move's source point is gone or its vector is malformed.
+        """
+        tuning = self._ctx.tuning
+        window = _Window()
+        while window.pages < tuning.window_pages and window.vectors < tuning.window_vectors:
+            if not self._ready and not await self._refill():
+                break
+            window.add(*self._ready.popleft())
+        if window.pages == 0:
+            return None
+        window.moves = await asyncio.to_thread(_read_move_vectors, self._ctx, window.move_specs)
+        window.move_specs = []
+        return window
+
+    def stop(self) -> None:
+        """Cancel the blocks no thread has started, so none starts after a failure.
+
+        Does not wait; the blocks running finish their read (`join`).
+        """
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+    async def join(self) -> None:
+        """Wait for the blocks still running, and join the threads. Call it after `stop`.
+
+        What the blocks raised is collected and dropped on purpose, so that none is reported as
+        never retrieved: this is the way out of a run, and a block's error that nothing reached
+        is one the run did not need to stop for.
+
+        The threads are joined in a thread of their own, and whether or not the wait for the
+        blocks was cancelled. A block's future is cancelled with the task that awaits it while
+        its thread goes on (the head block, when a run is cancelled while it waits for one), so
+        the wait above does not cover it, and the join is what does; done on the loop it would
+        stop the loop until a scroll in flight returned, which can be the retry budget of
+        `_retried`.
+        """
+        try:
+            await asyncio.gather(*self._blocks, return_exceptions=True)
+        finally:
+            await asyncio.to_thread(self._pool.shutdown, wait=True)
+
+
 class _Commits:
     """The windows built and not yet written, with at most one commit in flight, oldest first.
 
-    This is what lets the next window be built while the previous one is written, without
+    This is what lets the next windows be built while the previous one is written, without
     breaking the order the checkpoint needs:
 
     * **Commits are strictly in window order and never overlap.** One commit task exists at a
@@ -1632,12 +1923,14 @@ class _Commits:
       been awaited (`collect`). So "every listed page up to the checkpoint is fully written"
       holds exactly as when commits were awaited inline, and a failed commit means nothing after
       it is written.
-    * **Building a window while another is written is safe.** Windows never share a page (the
-      list has one line a page, ascending), and a page's points, which are all a window reads or
-      writes, are touched only by its own window: building window k+1 reads points that the
-      commit of window k does not write, and the vectors it reads for moves are of its own pages.
+    * **Building ahead, a window or several, is safe.** Windows never share a page (the list has
+      one line a page, ascending), and a page's points, which are all a window reads or writes,
+      are touched only by its own window: building window k+1, or preparing pages of windows
+      k+1 to k+m, reads points that the commits of windows up to k do not write, and the vectors
+      it reads for moves are of its own pages (`_ReadAhead`).
     * **Memory is the same bound as before**: windows that exist (built, not yet written) never
-      exceed `windows_queued`, the one being written included.
+      exceed `windows_queued`, the one being written included. The pages prepared ahead of them
+      hold no vectors (`_ReadAhead`).
     """
 
     def __init__(self, ctx: _Context, *, advance: bool) -> None:
@@ -1703,16 +1996,21 @@ class _Commits:
 async def _run_windows(ctx: _Context, entries: Iterator[_Entry], *, advance: bool) -> None:
     """Build windows from the entries, start their embeddings and commit them in order.
 
-    The pipeline of `embed._embed_articles`, with the writing overlapped too: a window is built
-    (in a thread) and its requests started on the shared semaphore, while the previous window is
-    written (`_Commits`); up to `windows_queued` windows exist at once, and when the queue is
-    full the oldest write is waited for. Reading, embedding and writing overlap, while the writes,
-    and the checkpoint, stay in window order. A failure cancels the requests of every window not
-    written, and nothing after a failed commit is written.
+    The pipeline of `embed._embed_articles`, with the writing overlapped too: the pages are
+    prepared ahead by several threads and packed into windows (`_ReadAhead`), each window's
+    requests are started on the shared semaphore, and the windows are written one at a time
+    (`_Commits`); up to `windows_queued` windows exist at once, and when the queue is full the
+    oldest write is waited for. Reading, embedding and writing overlap, while the writes, and the
+    checkpoint, stay in window order. A failure, in a builder or in a commit, stops the builders
+    (the ones running finish their read, and the run waits for them), cancels the requests of
+    every window not written, and nothing after a failed commit is written.
+
+    The time the loop waits for the next window goes to `ctx.times.build` (`_StageTimes`): the
+    wall time of the wait, whatever number of threads were preparing pages meanwhile.
 
     Args:
         ctx: The run's handles and state.
-        entries: The pages to do, ascending.
+        entries: The pages to do, ascending. Only this thread iterates it.
         advance: Move the checkpoint, the expected count and the counters after each window (the
             apply phase). A repair leaves them alone: its pages were counted when applied.
 
@@ -1721,12 +2019,12 @@ async def _run_windows(ctx: _Context, entries: Iterator[_Entry], *, advance: boo
             `advance`, the embed trip fired.
         EmbedError: An embedding request failed for good, or the vectors do not match the texts.
     """
-    stream = _Entries(entries)
+    read_ahead = _ReadAhead(ctx, entries)
     commits = _Commits(ctx, advance=advance)
     try:
         while True:
             began = ctx.tuning.clock()
-            window = await asyncio.to_thread(_build_window, ctx, stream)
+            window = await read_ahead.next_window()
             ctx.times.build += ctx.tuning.clock() - began
             if window is None:
                 break
@@ -1740,7 +2038,32 @@ async def _run_windows(ctx: _Context, entries: Iterator[_Entry], *, advance: boo
                 await commits.collect()
         await commits.drain()
     finally:
-        await commits.abort()
+        # The builders are told first, so that none starts a block while the commits are aborted;
+        # and they are joined whatever happens to the abort (a second cancellation, say), so that
+        # none outlives the run into the closing of the stores.
+        read_ahead.stop()
+        try:
+            await commits.abort()
+        finally:
+            await read_ahead.join()
+
+
+def _keep_operations(window: _Window) -> list[models.SetPayloadOperation]:
+    """The set-payload operations of a window's kept points: one per group, at most `_KEEP_POINTS`.
+
+    A group with more points than that is split into consecutive operations of the same keys. The
+    operations are in the order their groups first appeared in the window, and a group's points
+    in the order its pages were added (ascending page id), so a window's writes are reproducible.
+    """
+    return [
+        models.SetPayloadOperation(
+            set_payload=models.SetPayload(
+                payload=dict(key), points=list(point_ids[first : first + _KEEP_POINTS])
+            )
+        )
+        for key, point_ids in window.keep_groups.items()
+        for first in range(0, len(point_ids), _KEEP_POINTS)
+    ]
 
 
 async def _commit(ctx: _Context, window: _Window, *, advance: bool) -> None:
@@ -1749,6 +2072,9 @@ async def _commit(ctx: _Context, window: _Window, *, advance: bool) -> None:
     In that order, each step complete (`wait=True`) before the next. All of it is idempotent, so
     a crash anywhere repeats the window harmlessly; the checkpoint, written last, is what makes
     the window done. Called for the oldest window only, which keeps the checkpoint honest.
+
+    The payload updates are `_keep_operations`, `_PAYLOAD_OPERATIONS` to a request: about one
+    operation a page instead of one a point, which is what Qdrant's write time is made of.
 
     Raises:
         EmbedError: The vectors do not match the passages; nothing of this window was written.
@@ -1782,13 +2108,11 @@ async def _commit(ctx: _Context, window: _Window, *, advance: bool) -> None:
             partial(ctx.client.upsert, collection_name=ctx.name, points=batch, wait=True),
             "upsert",
         )
-    for first in range(0, len(window.keep_updates), _PAYLOAD_OPERATIONS):
-        operations: list[models.UpdateOperation] = [
-            models.SetPayloadOperation(
-                set_payload=models.SetPayload(payload=payload, points=[point_id])
-            )
-            for point_id, payload in window.keep_updates[first : first + _PAYLOAD_OPERATIONS]
-        ]
+    keep_operations = _keep_operations(window)
+    for first in range(0, len(keep_operations), _PAYLOAD_OPERATIONS):
+        operations: list[models.UpdateOperation] = list(
+            keep_operations[first : first + _PAYLOAD_OPERATIONS]
+        )
         await asyncio.to_thread(
             _retried,
             partial(
@@ -1837,7 +2161,7 @@ def _advance(ctx: _Context, window: _Window) -> None:
         catchup_expected=state.catchup_expected + window.delta,
         catchup_embedded=state.catchup_embedded + len(window.embed_ids),
         catchup_moved=state.catchup_moved + len(window.moves),
-        catchup_kept=state.catchup_kept + len(window.keep_updates),
+        catchup_kept=state.catchup_kept + window.kept,
         catchup_deleted=state.catchup_deleted + len(window.deletes),
     )
     _write_state(ctx.state_path, ctx.state)
@@ -1885,12 +2209,61 @@ def _residue(ctx: _Context, entries: Sequence[_Entry]) -> list[_Entry]:
     """The listed pages whose held points do not match the target, from payloads alone.
 
     A page disagrees when it holds a point whose `text_hash`, `revision_id` or `disambiguation`
-    is not the target's or that has no `embed_hash` (a point the catch-up wrote always has one),
-    or when it is not in the target and still holds any point. The revision and the flag are
-    there for a renamed or flag-only page, whose `text_hash` does not change: a write lost on it
-    shows as the old revision or flag (an edit that leaves the revision of a renamed page as it
-    was could not be seen; Wikipedia does not make one). A lost upsert of a brand-new id leaves
-    the page no point to disagree: the count finds it. Runs in a thread.
+    is not the target's, or, on a renamed page, a point with no `embed_hash`, or when it is not in
+    the target and still holds any point. The revision and the flag are there for a renamed or
+    flag-only page, whose `text_hash` does not change: a write lost on it shows as the old revision
+    or flag (an edit that leaves the revision of a renamed page as it was could not be seen;
+    Wikipedia does not make one). A lost upsert of a brand-new id leaves the page no point to
+    disagree: the count finds it. Runs in a thread.
+
+    **A point with no `embed_hash` is not a disagreement in itself.** It is a legacy point that
+    the catch-up kept (module docstring), and keeps without the hash. What accepting it could hide
+    is a lost write that leaves a point equal to the target in the three keys read here. A lost
+    write leaves the point as it was before it, so, by the write:
+
+    * *A keep update.* It is written only for a key that differs, and the keys a legacy point can
+      differ in are `text_hash`, `revision_id` and `disambiguation`, which are read here, and
+      `section`, which is not (`chunk` and `page_id` never differ, and `embed_hash` is written
+      only on a renamed page, below). `section` is the whole heading path while the embedding
+      uses only the last heading, so a kept point can need it written, and it is; but a path
+      comes from the page's text, so a page where it differs is one whose `text_hash` differs,
+      and a lost update shows there. The point that lost its update still differs in one of the
+      three: seen. This covers a changed page's kept points (old `text_hash`) and a disambiguation
+      flip (old flag, and revision).
+    * *An upsert (a move or an embed) over a held point.* If that point had another `text_hash`
+      than the target's, as every point of a changed page has (it holds the old text), the lost
+      upsert leaves it: seen. If it had the target's, the page's text is the same and its
+      embedded text changed, which only the title does (the chunker and `TEXT_FORM` are the same
+      for the whole collection): a *renamed* page, whose passages are embedded again over legacy
+      points equal to the target in `text_hash` and flag, and in revision unless the rename left
+      it alone. That is the one case, and it is the check this function made on every page
+      before: on a renamed page every point must carry `embed_hash`. Every point of one does by
+      construction: an embed or a move writes it, and so does the keep update of a passage whose
+      text the rename left alone (a heading equal to the title ignoring case, or a title that
+      differs only in the whitespace `compose_indexed_text` strips), which `reconcile` gives the
+      hash for that reason. So a point still without it on a renamed page is a write that was
+      lost: seen.
+    * *An upsert over a point with the target's `text_hash` on a page that is not `renamed`*
+      happens only when the target was superseded while pending: an earlier target kept the
+      point, and this one, with the same text as it but another title than the applied
+      snapshot's, embeds the passage again over it (a `changed` page). Only the revision shows
+      that loss: a rename makes a revision (MediaWiki records one on every page move).
+      **Accepted gap**: if the rename made no revision, verify accepts the point, which is
+      legacy and holds a vector made under the old title, and the next month's `_made_from`
+      derives its text from the stored article under the new title, so the vector is kept for a
+      text it was not made from, and stays wrong. The code before the keep updates were merged
+      missed this in verify too, but healed it a month later: the earlier target had written
+      the point whole, `embed_hash` of the old title's text included, which no passage of the
+      new title named, so it was embedded again. Now the earlier target writes no hash to a
+      legacy point of a page it did not rename, so nothing heals it. It is accepted because it
+      needs all of: a catch-up superseded before it finished; a page renamed in the later target
+      and not in the earlier; a rename that made no revision, which Wikipedia does not make; and
+      a write the server acknowledged and then lost (a power cut). A page the earlier target
+      renamed has the hash from its keep update, and is not exposed.
+    * *An upsert of an added page* has no held point to leave behind.
+
+    Not read here, as before: the point ids of a page (the count finds a lost delete or a lost
+    brand-new upsert) and the value of `embed_hash` on a point that carries one.
     """
     held = _scroll_pages(
         ctx.client,
@@ -1904,9 +2277,11 @@ def _residue(ctx: _Context, entries: Sequence[_Entry]) -> list[_Entry]:
         if entry.target_hash is None:
             disagrees = bool(points)
         else:
+            # Every point of a renamed page was rewritten, so every one carries the hash.
+            hashed = entry.kind == "renamed"
             disagrees = any(
                 payload.get("text_hash") != entry.target_hash
-                or payload.get("embed_hash") is None
+                or (hashed and payload.get("embed_hash") is None)
                 or payload.get("revision_id") != entry.target_revision
                 or payload.get("disambiguation") != entry.target_disambiguation
                 for _, payload in points
@@ -1920,8 +2295,9 @@ def _audit_residue(ctx: _Context, page_ids: Sequence[int]) -> list[_Entry]:
     """The audited pages whose held points are not exactly what a full run over the target writes.
 
     Held ids must equal the ids of the page's passages in the target, every point must carry
-    the target's `text_hash`, and an `embed_hash`, where there is one, must be that passage's.
-    Runs in a thread.
+    the target's `text_hash`, and an `embed_hash`, where there is one, must be that passage's. A
+    legacy point has none and is judged by its id and `text_hash` alone: these pages were not
+    listed, so nothing has written to them but a repair. Runs in a thread.
 
     Raises:
         EmbedRefused: An audited page is not in the target store, so the header is not for it.
@@ -2187,6 +2563,8 @@ async def run_catch_up(
     window_pages: int = _WINDOW_PAGES,
     window_vectors: int = _WINDOW_VECTORS,
     windows_queued: int = _WINDOWS_QUEUED,
+    builders: int = _BUILDERS,
+    scroll_pages: int = _SCROLL_PAGES,
     progress_seconds: float = _PROGRESS_SECONDS,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> CatchUpReport:
@@ -2210,6 +2588,10 @@ async def run_catch_up(
         window_pages: Most listed pages in one window.
         window_vectors: Vectors (texts to embed plus moves) at which a window closes.
         windows_queued: Windows that may be in progress at once.
+        builders: Threads that prepare pages at once (`_BUILDERS`). Never changes what is
+            written: the windows are the same with one as with any number (`_ReadAhead`).
+        scroll_pages: Pages in a block, the unit a builder prepares (`_SCROLL_PAGES`); likewise
+            no part of what a window holds.
         progress_seconds: Seconds between progress lines.
         sleep: Awaited for `_SETTLE_SECONDS` once, between a clean verify and recording the
             catch-up as done. Tests pass a recorder; nothing else waits.
@@ -2218,7 +2600,8 @@ async def run_catch_up(
         What was (or on a dry run would be) done: counts only.
 
     Raises:
-        ValueError: `embedder` is None and `dry_run` is False.
+        ValueError: `embedder` is None and `dry_run` is False, or `builders` or `scroll_pages`
+            is below 1.
         EmbedRefused: The collection cannot be brought forward and a person must decide (the
             conditions of `choose_mode`, the valve, the base count, the embed trip, a missing
             change list, a verify that fails twice). The state is intact and applied_snapshot is
@@ -2230,6 +2613,9 @@ async def run_catch_up(
     """
     if embedder is None and not dry_run:
         msg = "a catch-up that writes needs an embedder; only a dry run may go without one"
+        raise ValueError(msg)
+    if builders < 1 or scroll_pages < 1:
+        msg = f"builders and scroll_pages must be positive, not {builders} and {scroll_pages}"
         raise ValueError(msg)
     began = clock()
     tag = target_store.snapshot.tag
@@ -2253,7 +2639,16 @@ async def run_catch_up(
             seconds=clock() - began,
             dry_run=dry_run,
         )
-    tuning = _Tuning(window_pages, window_vectors, windows_queued, clock, progress_seconds, sleep)
+    tuning = _Tuning(
+        window_pages,
+        window_vectors,
+        windows_queued,
+        builders,
+        scroll_pages,
+        clock,
+        progress_seconds,
+        sleep,
+    )
     old_store = _open_old_store(config, state.applied_snapshot)
     try:
         return await _catch_up(
