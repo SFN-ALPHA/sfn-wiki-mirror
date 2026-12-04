@@ -3,7 +3,8 @@
 **Audience:** someone deciding whether their hardware can run this. Every figure is labelled **measured** (with a
 date) or **estimate**. Measured figures come from the maintainer's deployment on the 2026-10-01 snapshot; the
 sources are [DESIGN.md](DESIGN.md) sections 3, 11, 12.1 and 12.8 and [EVALUATION.md](EVALUATION.md). Where a
-figure there disagrees with another, the measured one is used.
+figure there disagrees with another, the measured one is used. How each resource (cores, GPU, RAM, disk) affects each
+stage, and what to tune first, is in [PERFORMANCE.md](PERFORMANCE.md).
 
 ## Summary
 
