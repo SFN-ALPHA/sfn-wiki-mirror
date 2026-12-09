@@ -25,7 +25,8 @@
 # the closure, run the suite, re-check the wheels (docs/OPERATIONS.md), and commit the new file
 # with the change that needed it. Do not edit a version by hand without doing the last two.
 #
-# Phase: W1 (docs/DESIGN.md section 6).
+# Design pointer: docs/OPERATIONS.md "Refreshing constraints.txt" (the procedure), and
+# docs/DESIGN.md section 12.4 (the first keyword build, W1, which this pinned set shipped with).
 
 annotated-doc==0.0.5
 annotated-types==0.8.0
