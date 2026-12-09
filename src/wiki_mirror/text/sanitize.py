@@ -1,39 +1,40 @@
 """Sanitization and chunking: turning article text into indexable passages.
 
-The page-marker and figure-marker handling is never exercised by the mirror's Wikipedia text
-but is kept, because dropping it would change the chunking of any text that did contain such a
-comment. `parse` calls `sanitize` on every article, and `passages`,
-`index` and `search` call `chunk_text` to cut it into the passages the index stores.
+`parse` calls `sanitize` on every article, and `passages`, `index` and `search` call `chunk_text`
+to cut the sanitized text into the passages the index stores. A snippet is made by re-cutting the
+stored article and taking chunk `n`, so build and search must cut identically.
 
-The built indexes depend on this module's exact behaviour: the passage numbers the index stores
-are positions in `chunk_text`'s output, so any change to where it cuts misaligns every built
-passage. A behavioural change needs `CHUNKER_VERSION` bumped (and a rebuild), per docs/DESIGN.md
-section 12.7.
+Chunking is heading-aware for Markdown so a chunk boundary does not fall mid-argument, with an
+overlap so a fact spanning a boundary is retrievable from either side. Each chunk also records the
+path of headings above it. The default sizes (512 tokens, 50 overlap, on `ChunkConfig`) are what
+`passages.CHUNK_CONFIG` uses; the passage-length evaluation (docs/EVALUATION.md, D5 in
+docs/DECISIONS.md) measured this cut against longer packed passages and kept it.
 
-Two invariants govern this module:
+See docs/DESIGN.md section 12.7 (what forces a rebuild) and section 6 (the trust model).
 
-**Raw sources stay immutable.** Originals are kept untouched (for the mirror, the downloaded
-snapshot); only derived text is indexed. When a chunk looks wrong six months
-from now, the original is still there to check against - which is the difference between
-a knowledge base you can audit and one you have to trust.
+Non-obvious constraints:
 
-**Sanitization is defense in depth, not the defense.** Stripping instruction-shaped
-markers from untrusted content raises the cost of a naive injection, and that is all it
-does. A determined attacker rephrases. The actual defense is the trust model: untrusted
-content is quarantined, weighted down, and never assembled into a context that also
-holds tools. Treating sanitization as sufficient is how systems get
-compromised by a payload nobody thought to pattern-match.
-
-Chunking is heading-aware for Markdown so a chunk boundary does not fall mid-argument,
-with a token overlap so a fact spanning a boundary is retrievable from either side.
-
-Each chunk also records where it came from: the pages it spans and the path of headings above
-it. Both are read off the markdown itself - ``<!-- page N -->`` comments and ``#`` headings -
-so a rebuild that re-chunks the source markdown recovers them with no side channel, and a
-chunk cites "15.3 Solid Lubricants, p. 231" instead of only its document. The comments are
-removed before anything is embedded.
-
-See docs/DESIGN.md section 12.7.
+* **Frozen.** The passage numbers the index stores are positions in `chunk_text`'s output (they
+  are part of each Qdrant point id), so any change to where it cuts misaligns every built passage.
+  A behavioural change needs `CHUNKER_VERSION` bumped by hand, which changes `deploy/FORMAT`,
+  holds the nightly update and forces a rebuild of many hours. Do not reformat or tidy this
+  file without checking that the golden tests still pass unchanged.
+* **Vendored for other inputs.** The module came from the implementation that built the index and
+  also handled input this repository never ingests: PDF page markers (``<!-- page N -->``),
+  figure markers, a trusted-source mode, a leading-indent mode and a per-call minimum length.
+  Wikipedia articles are the only input here, and `parse` emits no page or figure markers, so
+  those branches stay inert for them. They are kept unchanged because the cut that built the
+  index had them: an article whose own text spells a marker out (an HTML example, say) has it
+  removed, exactly as when the index was built, and that is part of the frozen cut. The golden
+  fixture exercises them.
+* **Sanitization is defense in depth, not the defense.** Neutralizing instruction-shaped phrases
+  in untrusted text raises the cost of a naive injection, and that is all it does; a determined
+  attacker rephrases. The actual defense is the trust model of docs/DESIGN.md section 6 and
+  CLAUDE.md "Security rules": Wikipedia text is untrusted, is labelled so in replies and tool
+  descriptions, and is never treated as instructions. `parse` sanitizes every article with
+  ``untrusted=True``.
+* **The original is never changed.** Only derived text is indexed; the downloaded snapshot stays
+  untouched, so a passage that looks wrong later can be checked against its source.
 """
 
 from __future__ import annotations
@@ -46,22 +47,22 @@ from wiki_mirror.text.indexed_text import SECTION_SEPARATOR, compose_indexed_tex
 
 __all__ = ["Chunk", "ChunkConfig", "chunk_text", "sanitize"]
 
-#: Chunks shorter than this carry too little context to be worth an embedding.
-#: A shorter floor suits terse text such as emails; 32 suits documents.
+#: Chunks shorter than this carry too little context to be worth an embedding. Part of the
+#: frozen cut: raising or lowering it changes which passages exist and every number after them.
 MIN_CHUNK_CHARS = 32
 
-#: Rough characters per token. Used to translate the spec's token budgets into the
+#: Rough characters per token. Used to translate the token budgets of `ChunkConfig` into the
 #: character arithmetic chunking actually does - approximate on purpose, since the real
 #: tokenizer differs per model and the boundary does not need to be exact.
 _CHARS_PER_TOKEN = 4
 
-#: Phrases that appear in injection attempts. Neutralized rather than deleted, so a
-#: reviewer reading the quarantined chunk can still see what the source tried.
+#: Phrases that appear in injection attempts. Neutralized rather than deleted, so anyone
+#: reading the stored text can still see what the source tried. This is a speed bump, not the
+#: defense (see the module docstring).
 #:
 #: **Idempotent**: a marker already wrapped as ``[neutralized: <marker>]`` is left alone (the
-#: lookbehind). Sanitizing twice must give the first result, because a store
-#: that keeps the *sanitized* text gets it sanitized again by a rebuild - without this a
-#: document id that hashes the text would change on every rebuild.
+#: lookbehind). Nothing here sanitizes a text twice (`parse` is the only caller, on raw HTML);
+#: the behaviour is kept because it is part of the frozen cut.
 _INSTRUCTION_MARKERS = re.compile(
     r"(?<!\[neutralized: )\b(ignore (?:all )?(?:previous|prior|above) instructions"
     r"|disregard (?:all )?(?:previous|prior) (?:instructions|context)"
@@ -76,34 +77,40 @@ _INSTRUCTION_MARKERS = re.compile(
 #: heading-aware chunking depends on.
 _HORIZONTAL_WS = re.compile(r"[ \t]+")
 
-#: The same collapse, except for a line's leading indentation. A note's nested
-#: bullets and code blocks are written with it, and flattening them on save would hand the
-#: operator back a different note than the one they typed.
+#: The same collapse, except for a line's leading indentation, for callers that pass
+#: ``keep_indent`` (nested bullets and code blocks carry their structure in it). The mirror
+#: never does; the branch is kept as vendored.
 _INNER_HORIZONTAL_WS = re.compile(r"(?<=\S)[ \t]+")
 _EXCESS_BLANK_LINES = re.compile(r"\n{3,}")
 
 #: Markdown ATX headings, which make natural chunk boundaries.
 _HEADING = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
 
-#: The page marker a PDF parser writes at the top of each PDF page, on a line of
-#: its own. Consumed with its newline so removing it leaves no blank line behind.
+#: The page marker a PDF parser wrote at the top of each page, on a line of its own. Vendored
+#: for other inputs: nothing in this repository emits it (see the module docstring). Consumed
+#: with its newline so removing it leaves no blank line behind.
 _PAGE_MARKER = re.compile(r"^<!-- page (\d+) -->[ \t]*\n?", re.MULTILINE)
 
 #: The page numbers a marker may carry and be believed. Pages are 1-based (a page number
-#: below 1 is invalid), and no document has 100,000 pages; a
-#: marker outside the range is text somebody wrote, not one the parser did. Without the
-#: bound a page containing ``<!-- page 0 -->`` made every chunk after it an invalid
-#: payload, and the same document failed again on every rebuild.
+#: below 1 is invalid), and no document has 100,000 pages; a marker outside the range is text
+#: somebody wrote, not one the parser did. Without the bound, a text containing
+#: ``<!-- page 0 -->`` made every chunk after it carry an invalid page, and the same document
+#: failed again on every rebuild.
 _MIN_PAGE = 1
 _MAX_PAGE = 100_000
 
-#: The placeholder for a figure that was found but never described (``figure_marker``).
+#: The placeholder a PDF parser left for a figure it found but did not describe. Vendored for
+#: other inputs, like the page marker; removed before chunking so it never reaches a passage.
 _FIGURE_MARKER = re.compile(r"<!-- figure \d+\.\d+ -->")
 
 
 @dataclass(frozen=True)
 class ChunkConfig:
-    """Chunking parameters, in tokens as the spec states them."""
+    """Chunking parameters, in tokens.
+
+    The defaults are the live cut (`passages.CHUNK_CONFIG` uses them); they are part of the
+    chunker fingerprint, so changing one is a format change (docs/DESIGN.md section 12.7).
+    """
 
     max_tokens: int = 512
     overlap_tokens: int = 50
@@ -128,10 +135,10 @@ class Chunk:
     #: The heading this chunk sits under, when the source had one. Prepended to the
     #: indexed text so a chunk retains the context its heading gave it.
     heading: str = ""
-    #: First and last page the chunk's text came from, 1-based as the PDF numbers them (the
-    #: position in the file, not a number printed on the page). ``None`` when the document
-    #: carried no page markers. Not part of :meth:`indexed_text`: a page number is a place to
-    #: look, not something a query should match.
+    #: First and last page the chunk's text came from, from ``<!-- page N -->`` markers
+    #: (vendored for PDF input; ``None`` for a Wikipedia article, since `parse` emits no page
+    #: markers). Not part of :meth:`indexed_text`: a page number is a place to look, not
+    #: something a query should match.
     page_start: int | None = None
     page_end: int | None = None
     #: Every heading above the chunk, outermost first, joined by ``SECTION_SEPARATOR``.
@@ -139,14 +146,14 @@ class Chunk:
     section_path: str = ""
 
     def indexed_text(self, title: str = "") -> str:
-        """What actually gets embedded, sparse-encoded and coverage-checked.
+        """What actually gets embedded and sparse-encoded.
 
-        The heading is included because a chunk reading "It listens on 8080" is
-        near-useless on its own and quite useful under "## Load Balancer". The document
-        title is too, for the same reason one level up.
+        The heading is included because a chunk reading "It first flew in 1952" is
+        near-useless on its own and quite useful under "## Development" in the article
+        "Avro Vulcan". The article title is too, for the same reason one level up.
 
         Args:
-            title: The document title, when the ingest request carried one.
+            title: The article title; empty to leave it out.
         """
         return compose_indexed_text(self.text, self.heading, title)
 
@@ -157,13 +164,12 @@ def sanitize(text: str, *, untrusted: bool = False, keep_indent: bool = False) -
     Args:
         text: Raw extracted text.
         untrusted: Whether the source is one we do not control. Only then are
-            instruction markers neutralized - doing it to operator notes would mangle
-            legitimate writing about prompt injection, which is a topic this operator
-            has every reason to write about.
+            instruction markers neutralized - doing it to trusted text would mangle
+            legitimate writing about prompt injection. The mirror always passes True
+            (`parse`): every Wikipedia article is untrusted.
         keep_indent: Leave each line's leading whitespace alone and collapse only the runs
-            inside a line. For text the operator typed and will read back as
-            markdown, where indentation is structure. Off for everything else, so no
-            existing document's fingerprint changes.
+            inside a line, for text where indentation is structure. The mirror never sets
+            it; it is off by default so the cut of every existing article is unchanged.
 
     Returns:
         Normalized text, ready to chunk.
@@ -174,16 +180,15 @@ def sanitize(text: str, *, untrusted: bool = False, keep_indent: bool = False) -
     cleaned = "\n".join(line.rstrip() for line in cleaned.split("\n"))
 
     if untrusted:
-        # Bracketed rather than removed: a reviewer looking at the quarantined chunk
-        # needs to see what the source attempted, and a silently scrubbed payload
-        # teaches nobody anything.
+        # Bracketed rather than removed: anyone looking at the stored text can see what the
+        # source attempted, and a silently scrubbed payload hides that it was there.
         cleaned = _INSTRUCTION_MARKERS.sub(
             lambda match: f"[neutralized: {match.group(0)}]", cleaned
         )
 
     # Only blank lines are trimmed when indentation is kept: `.strip()` would also eat the
-    # indent of a first line that begins with one, and a note that opens with a nested
-    # bullet would come back flattened. Each line is already right-stripped above.
+    # indent of a first line that begins with one, and text that opens with a nested bullet
+    # would come back flattened. Each line is already right-stripped above.
     return cleaned.strip("\n") if keep_indent else cleaned.strip()
 
 
@@ -198,16 +203,17 @@ def chunk_text(
 
     Args:
         text: Sanitized text.
-        config: Chunk sizing. Defaults to the spec's 512/50.
-        min_chars: Shortest piece worth keeping. Defaults to :data:`MIN_CHUNK_CHARS`; an
-            operator's own note lowers it to 1, because for a note the whole text
-            is the thing and dropping it as "too short" would lose it outright.
+        config: Chunk sizing. Defaults to ``ChunkConfig()`` (512 tokens, 50 overlap), the live
+            cut; the mirror always passes `passages.CHUNK_CONFIG`, which is the same.
+        min_chars: Shortest piece worth keeping. Defaults to :data:`MIN_CHUNK_CHARS`, which
+            is what the mirror uses; a lower value is vendored behaviour for input where a very
+            short text is the whole document and dropping it as too short would lose it.
 
     Returns:
         Chunks in document order. Anything shorter than ``min_chars`` is dropped - too
-        little context to embed usefully, and it would dilute retrieval. Each carries the
-        pages it spans and its section path (see :class:`Chunk`); the page and figure
-        comments the parser left in ``text`` are not in any chunk's text.
+        little context to embed usefully, and it would dilute retrieval. Each carries its
+        section path and, when the text had page markers, the pages it spans (see
+        :class:`Chunk`); page and figure comments in ``text`` are not in any chunk's text.
     """
     settings = config or ChunkConfig()
     chunks: list[Chunk] = []
@@ -252,19 +258,22 @@ class _Section:
 
 
 def _strip_markers(text: str) -> tuple[str, list[tuple[int, int]]]:
-    """Remove the inert HTML-comment markers a parser leaves, noting where the pages begin.
+    """Remove the inert HTML-comment markers a PDF parser leaves, noting where the pages begin.
 
-    The parser keeps ``<!-- page N -->`` in the markdown, so a rebuild can recover
-    page numbers by re-chunking, and ``<!-- figure P.I -->`` where a diagram was found but
-    never described. Neither is content: embedded, they put "page 231" into every chunk's
-    vector and print it in every answer's quoted passage. So they are lifted out here, once,
-    and the page markers survive only as ``(offset, page)`` positions in the stripped text.
+    Vendored for PDF input (see the module docstring): the parser kept ``<!-- page N -->`` in
+    the markdown, so a rebuild could recover page numbers by re-chunking, and
+    ``<!-- figure P.I -->`` where a diagram was found but never described. Neither is content:
+    embedded, they would put "page 5" into every chunk's vector and into every quoted
+    passage. So they are lifted out here, once, and the page markers survive only as
+    ``(offset, page)`` positions in the stripped text. `parse` emits neither marker, so for a
+    Wikipedia article this normally removes nothing and returns no positions; an article whose
+    own text spells one out (an HTML example) has it removed, as when the index was built.
 
-    A page marker inside ``[_MIN_PAGE, _MAX_PAGE]`` is trusted as given. An untrusted capture
-    could forge one, and the cost is a wrong page in a citation for that capture, which is
-    already marked untrusted. One outside the range cannot be a page: it is removed like any
-    marker but starts no page, so the chunks around it carry the page they would have without
-    it (or none).
+    A page marker inside ``[_MIN_PAGE, _MAX_PAGE]`` is trusted as given. Untrusted text could
+    forge one, and the cost is a wrong page number on that text, which is already marked
+    untrusted. One outside the range cannot be a page: it is removed like any marker but
+    starts no page, so the chunks around it carry the page they would have without it (or
+    none).
 
     Args:
         text: Sanitized document text, possibly carrying markers.
@@ -283,7 +292,7 @@ def _strip_markers(text: str) -> tuple[str, list[tuple[int, int]]]:
         length += len(kept)
         digits = match.group(1)
         # The length test comes first: `int` refuses a digit string past 4,300 characters,
-        # and this text can be an untrusted capture.
+        # and this text can be untrusted.
         if len(digits) <= len(str(_MAX_PAGE)) and _MIN_PAGE <= int(digits) <= _MAX_PAGE:
             marks.append((length, int(digits)))
         cursor = match.end()
@@ -303,7 +312,7 @@ def _page_span(
 
     Returns:
         ``(first_page, last_page)``, or ``(None, None)`` for text before any page marker -
-        a document that has none (a note, a web page) never gets a page.
+        a document that has none (nearly every Wikipedia article) never gets a page.
     """
     if not marks:
         return None, None
@@ -319,11 +328,11 @@ def _sections(text: str) -> list[_Section]:
     """Split into sections at Markdown headings, each carrying its path of enclosing headings.
 
     The path is a stack by heading level: a heading closes every open heading at its level
-    or deeper and then opens itself, so ``# Part`` / ``## Chapter`` / ``### 15.3 X`` reads
-    "Part / Chapter / 15.3 X" (joined by ``SECTION_SEPARATOR``) and a following
-    ``## Next chapter`` drops the section back out. A heading with no body still opens its
-    level - a chapter title page carries nothing but the heading, and every section under it
-    needs it in their path.
+    or deeper and then opens itself, so ``## History`` then ``### Origins`` reads
+    "History / Origins" (joined by ``SECTION_SEPARATOR``) and a following ``## Design`` drops
+    the section back out. A heading with no body still opens its level -
+    a "History" section that holds only subsections carries nothing but the heading, and
+    every section under it needs it in their path.
     """
     matches = list(_HEADING.finditer(text))
     if not matches:

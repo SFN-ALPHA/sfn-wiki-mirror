@@ -1,13 +1,18 @@
 """Qualifies that `wiki_mirror.text` behaves exactly as when the live index was built.
 
+This golden pinning is the deliberate, sole qualification of the `text/` modules
+(`sanitize`, `sparse`, `indexed_text`): they are frozen vendored code, so they have no other
+mirrored test files, and any change to what they output is a format change.
+
 The built index depends on this code's exact output (passage numbers from the chunker, keyword
 vectors from the encoder; docs/DESIGN.md section 12.7), so it must reproduce the recorded
 outputs byte for byte, now and after any later edit.
 
 `tests/fixtures/vendored_golden.json` records the outputs of the implementation (`text.sanitize`,
 `text.sparse`, and `compose_indexed_text` through `Chunk.indexed_text`) as of 2026-10-19, when the
-live index was built, by a one-off script (not kept here: the fixture is the reference, and
-regenerating it from changed code is a deliberate act, below). It holds 33 texts: the eight
+live index was built, by a one-off script that is not part of this repository (the fixture is
+the reference, and regenerating it from changed code is a deliberate act, below). Its
+`generated_from` block records that provenance. It holds 33 texts: the eight
 real Enterprise records of `tests/fixtures/wme/records.ndjson` as the mirror parses them
 (`html_to_text`, then `sanitize(untrusted=True)`), and hand-made edge cases (headings at every
 level, long sections that split on paragraph breaks, sentence ends and not at all, overlap
@@ -64,12 +69,12 @@ def _rows(case: dict[str, Any], text: str) -> list[dict[str, Any]]:
     ]
 
 
-def test_golden_fixture_covers_thirty_texts_and_both_kinds_of_source() -> None:
+def test_golden_fixture_covers_33_texts_both_kinds_of_source_and_records_provenance() -> None:
     sources = {case["source"] for case in _CASES}
 
-    assert len(_CASES) >= 30
+    assert len(_CASES) == 33
     assert sources == {"record", "handmade"}
-    assert _GOLDEN["generated_from"]["commit"] == "121c7f4"
+    assert "2026-10-19" in _GOLDEN["generated_from"]["provenance"]
 
 
 @pytest.mark.parametrize("case", _CASES, ids=_IDS)

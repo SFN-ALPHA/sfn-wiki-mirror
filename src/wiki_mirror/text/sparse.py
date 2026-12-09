@@ -5,46 +5,41 @@ time and `search` encodes every query with it, so the stored and the query vecto
 from the same function.
 
 The built keyword index depends on this module's exact behaviour: the tokenizer, the stemmer, the
-hash and ``k1`` together decide every stored vector, so changing any of them silently breaks
-search over what is already built until a keyword re-index. See docs/DESIGN.md section 12.7.
+hash and ``k1`` together decide every stored vector (as does the ``lexical_dimensions`` the mirror
+passes, 2**24 by default), so changing any of them silently breaks search over what is already
+built until a keyword re-index, and a full rebuild of many hours. This module is frozen with the
+rest of `text/`. See docs/DESIGN.md section 12.7.
 
-Dense embeddings are bad at exactly the queries an operator asks most: a hostname, an
-error code, a model name. "gemma3:12b" means nothing to a semantic embedder and
-everything to a lexical index, which is why hybrid retrieval beats either channel alone
-and why reciprocal rank fusion (RRF) of the two is the standard way to combine them.
+Dense embeddings are weak on exact identifiers: a model number, a chemical formula, an exact
+name. "CRISPR-Cas9" or "BC-547" means little to a semantic embedder and a great deal to a
+lexical index. That is why the mirror offers a hybrid mode that fuses the two channels with
+reciprocal rank fusion (RRF); how the channels compare is measured in docs/EVALUATION.md.
 
 **How it works.** Tokenize, hash each term into a fixed index space, and weight by BM25:
 term-frequency saturation on the document side, inverse document frequency on the query
 side. Their dot product is the BM25 score, which is why the two halves can live on
 opposite sides of the index.
 
-**Why idf is not optional.** Without it, a document matching one common word scores the
-same as one matching a rare identifier - so "how does photosynthesis work in succulents"
-retrieves a note about "standard reasoning *work*" and an unanswerable question is
-called covered. That is not a ranking nuisance; it is the "nothing relevant here" case
-failing, which is the difference between an assistant that admits ignorance and one that
-confabulates.
+**Why idf is not optional.** Without it, a passage matching one common word scores the
+same as one matching a rare identifier - so for "how does photosynthesis work in succulents"
+a passage that merely contains "work" would score as high as one about succulents, and a
+client reading the scores could not tell an answered question from an unanswerable one.
 
-**Qdrant owns the idf, not this module.** This encoder used to count document
-frequencies in process memory. That state was lost on every restart (so every deploy
-reset every term to idf 1.0 until new ingests rebuilt a tiny, unrepresentative corpus),
-never decremented on delete or supersede, and double-counted a re-ingest. The sparse
-vector is now configured with Qdrant's ``Modifier.IDF`` (Qdrant 1.10 and later): the
-collection computes ``ln((N - df + 0.5) / (df + 0.5) + 1)`` from the points it holds, at
-query time, and multiplies it into the query's term weights. That is the formula this
-module used, so scores keep their meaning; the difference is that the statistic lives
-beside the data it describes and follows every upsert, overwrite and delete. There is no
-client state to lose, so there is nothing to rebuild at startup and nothing to keep
-consistent. Both halves therefore send plain term-frequency weights, and a collection
-**without** the modifier scores every term as equally informative - which is why the mirror's
-index creates its collection with it.
+**Qdrant owns the idf, not this module.** The sparse vector is configured with Qdrant's
+``Modifier.IDF`` (``index`` creates the collection with it): the collection computes
+``ln((N - df + 0.5) / (df + 0.5) + 1)`` from the points it holds, at query time, and
+multiplies it into the query's term weights. The statistic therefore lives beside the data it
+describes and follows every upsert, overwrite and delete; there is no client state to lose and
+nothing to rebuild at startup. Both halves send plain term-frequency weights, and a collection
+**without** the modifier scores every term as equally informative.
 
 **No document-length normalisation (BM25 b = 0), on purpose.** Classic BM25 divides each
 term's saturation by a length ratio that needs the corpus's average document length -
-another statistic to store and keep right, which is the failure this change removes.
-Chunks are bounded by the chunker, so the skew is bounded too, and a term weighs the same
-in a one-line note as in a long chunk. If measurement ever argues for it, it can be done
-statelessly against the chunker's fixed target length and applied by a re-index.
+another corpus statistic to store and keep right (Qdrant keeps the idf, not this one). Chunks
+are bounded by the chunker, so the skew is bounded too, and a term weighs the same in a short
+passage as in a long one. If measurement ever argued for it, length normalisation could be
+done statelessly against the chunker's fixed target length (``ChunkConfig.max_chars``), but
+it would change every stored vector and so needs a keyword re-index.
 
 Hashing rather than a learned vocabulary keeps this deterministic and dependency-free:
 the same text always produces the same vector, on any machine, with no model download.
@@ -59,8 +54,10 @@ from dataclasses import dataclass
 
 __all__ = ["DEFAULT_DIMENSIONS", "SparseEncoder", "tokenize"]
 
-#: Index space for hashed terms. Large enough that collisions are rare at our corpus
-#: size, small enough that vectors stay cheap.
+#: Default index space for hashed terms. The mirror does not use it: it passes
+#: ``config.lexical_dimensions`` (2**24), because over 41M passages a space this small would
+#: collide rare names and identifiers. Kept as the default for byte-compatibility with the
+#: vendored code, and pinned by the golden test.
 DEFAULT_DIMENSIONS = 2**18
 
 #: BM25's term-frequency saturation constant. Controls how fast repeated occurrences
@@ -79,7 +76,7 @@ _STOPWORDS = frozenset(
 )
 
 #: Words, numbers, and the punctuation that appears inside identifiers - a tokenizer
-#: that splits "gemma3:12b" into three tokens has destroyed the query.
+#: that splits "BC-547" or "AC/DC" into unrelated pieces has destroyed the query.
 _TOKEN = re.compile(r"[A-Za-z0-9]+(?:[._:\-/][A-Za-z0-9]+)*")
 
 #: Separators inside a compound identifier, used to emit its parts alongside the whole.
@@ -96,15 +93,15 @@ def tokenize(text: str) -> list[str]:
     Two behaviors beyond splitting, both of which are the difference between a lexical
     channel that works and one that only matches text quoted back at it:
 
-    **Identifiers emit their parts as well as the whole.** ``x-request-id`` indexes as
-    itself *and* as ``x``, ``request``, ``id``, so an operator asking "how are requests
-    correlated" reaches a note that only ever spells it ``X-Request-ID``. Keeping the
-    whole token too means an exact identifier search still gets an exact hit.
+    **Identifiers emit their parts as well as the whole.** ``bc-547`` indexes as itself
+    *and* as ``bc``, ``547``, so a query for "BC 547" reaches an article that only ever
+    spells it ``BC-547``. Keeping the whole token too means an exact identifier search
+    still gets an exact hit.
 
-    **Light suffix stripping.** ``calls`` and ``call``, ``listens`` and ``listen``,
-    ``streamed`` and ``stream`` are the same term to anyone asking a question, and a
+    **Light suffix stripping.** ``orbits`` and ``orbit``, ``discovering`` and ``discover``,
+    ``launched`` and ``launch`` are the same term to anyone asking a question, and a
     channel that disagrees fails on the most natural phrasings. Deliberately conservative
-    - three rules, no vowel analysis - because an aggressive stemmer collides unrelated
+    - four suffix rules, no vowel analysis - because an aggressive stemmer collides unrelated
     words and that failure is much harder to see than a miss.
     """
     terms: list[str] = []
@@ -125,7 +122,7 @@ def _expand(token: str) -> list[str]:
 
 
 def _stem(term: str) -> str:
-    """Strip the three suffixes that separate a question's wording from a note's."""
+    """Strip the plural, ``-ing`` and ``-ed`` suffixes that separate a question from an article."""
     if len(term) > _MIN_STEM + 1 and term.endswith("ies"):
         return term[:-3] + "y"
     if len(term) > _MIN_STEM and term.endswith("ing"):
@@ -141,10 +138,9 @@ def _stem(term: str) -> str:
 class SparseEncoder:
     """Turns text into a sparse ``{index: weight}`` vector. Stateless: Qdrant owns the idf.
 
-    Frozen on purpose: it used to hold corpus statistics, which is exactly what made it
-    something that could be lost, and it holds only configuration now. One instance is
-    still shared by ingestion and retrieval, but only so both hash with the same
-    ``dimensions`` and saturate with the same ``k1`` - the stored and the query vectors
+    Frozen on purpose: it holds only configuration, no corpus statistics, so there is no
+    state that could be lost or drift. The build and the search each construct their own
+    instance, but with the same ``dimensions`` and ``k1`` - the stored and the query vectors
     must agree on those or their dot product means nothing.
     """
 
@@ -156,7 +152,7 @@ class SparseEncoder:
 
         idf belongs to the collection (Qdrant's ``Modifier.IDF``), applied when a query
         runs. Storing it would bake a snapshot of the corpus into every vector, so every
-        ingest would silently invalidate the weighting of everything already stored.
+        monthly update would silently invalidate the weighting of everything already stored.
         """
         return self._weights(text)
 
@@ -166,8 +162,8 @@ class SparseEncoder:
         Qdrant multiplies each weight by the term's idf from the live collection, so the
         dot product against a stored document vector is the BM25 score. A term appearing
         in most documents contributes almost nothing, which is precisely what stops a
-        common word from making an unanswerable question look covered. Applying idf here
-        as well would count it twice.
+        common word from outranking a rare one. Applying idf here as well would count it
+        twice.
         """
         return self._weights(text)
 

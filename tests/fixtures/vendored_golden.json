@@ -5296,14 +5296,13 @@
  ],
  "dimensions": 16777216,
  "generated_from": {
-  "commit": "121c7f4",
-  "generator": "vendored_golden.py (kept outside this repository)",
+  "generator": "a one-off script that is not part of this repository",
   "modules": [
    "wiki_mirror.text.sanitize",
    "wiki_mirror.text.sparse",
    "wiki_mirror.text.indexed_text (compose_indexed_text, via Chunk.indexed_text)"
   ],
-  "repository": "outputs recorded 2026-10-19, when the live index was built"
+  "provenance": "recorded 2026-10-19 from the implementation that cut and encoded the live index; the generator is not part of this repository"
  },
  "sparse": [
   {
