@@ -17,7 +17,7 @@
 # the program; `wiki-mirror status` shows where it is.
 #
 # Low priority on purpose: Nice and idle I/O so a build never makes search slow, and a 5 G
-# memory cap (the box has 8 GB shared with Qdrant and the API).
+# memory cap (the box's memory is shared with Qdrant and the API; the sums are below).
 #
 # **A failed build is retried, a few times, and then it stops.** Restart=on-failure waits an
 # hour (RestartSec) and runs it again - the build resumes from its checkpoints, so a retry costs
@@ -42,7 +42,7 @@
 # for semantic search all month, and room for the optimizer after a catch-up (anonymous memory
 # near 16-17 GB for hours). A build is the one job whose memory budget needs Qdrant at 24G (32 GB
 # box: Qdrant 24 + build 5 + API 1.5 + maintenance 0.25 + system about 1.25). So ExecStartPre
-# sets wiki-mirror-qdrant.service's MemoryMax to QDRANT_MEMORY_MAX_DURING_BUILD and the last
+# sets wiki-mirror-qdrant.service's MemoryMax to QDRANT_MEMORY_MAX_DURING_BUILD and the
 # ExecStopPost sets QDRANT_MEMORY_MAX back, on every stop (success, failure or refusal); the
 # OnSuccess= start of the embed unit comes after it. The two values are set once, by Environment=
 # below, and systemd expands `${...}` in Exec lines from them. The embed run that follows (or a

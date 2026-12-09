@@ -23,7 +23,6 @@ Non-obvious constraints:
   passage per article. A passage updated in one index and not yet in the other has the same
   point id and a different `text_hash` in the two lists; keying on both means the two are never
   merged into one score (docs/ROADMAP.md W2 item 5, docs/DESIGN.md section 12.6).
-
 * **The passage payload carries no text.** A snippet is made by re-chunking the stored article
   (the chunker is deterministic) and taking chunk `n`; the index and the store therefore must
   describe the same text, and be cut by the same chunker. A `WikiSearch` is built over one store
@@ -490,12 +489,11 @@ class WikiSearch:
         point whose payload has no integer `page_id`, `chunk` or `text_hash` (`_hit_of`) is left
         out and its id reported: its snippet could not be checked against the store, so it is
         not served, and it is dropped here, before ranks are taken or limits applied, so the
-        query still answers from the rest. It used to raise `KeyError`, which failed the whole
-        query for one such point: Qdrant 1.12.4 gave deleted points back with empty payloads
-        (docs/DECISIONS.md D18), and a count check and `embed-now --repair` are what remove
-        them, not a failing search. A point missing from this list is not missing from the
-        other in hybrid mode, and the fusion keys on what each list holds, so no reference
-        dangles.
+        query still answers from the rest. Qdrant 1.12.4 gave deleted points back with empty
+        payloads (docs/DECISIONS.md D18); a count check and `embed-now --repair` are what remove
+        them, so one such point must not fail the whole query. A point missing from this list is
+        not missing from the other in hybrid mode, and the fusion keys on what each list holds,
+        so no reference dangles.
 
         Args:
             collection: The concrete collection to query.

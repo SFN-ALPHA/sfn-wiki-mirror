@@ -37,7 +37,7 @@ Non-obvious constraints:
 * **Point ids are deterministic** (`records.passage_point_id`), so re-running over the same
   article overwrites its own points: resume after a crash is "repeat the last few batches".
 * **No text in the payload.** The article store serves the text; a payload with text would
-  double a 13M-passage index for nothing. The payload is exactly `page_id`, `revision_id`,
+  double a 41.8M-passage index for nothing. The payload is exactly `page_id`, `revision_id`,
   `chunk`, `section`, `disambiguation` and `text_hash`. The hash is the article's
   (`records.text_hash`): it names which version of the text the passage was cut from, so a
   search can refuse a hit whose text is not the one it would cut the snippet from.
@@ -59,7 +59,7 @@ Non-obvious constraints:
   collection, and a collection that serves with no usable state is never rebuilt over.
 * **Segments are capped** (`_MAX_SEGMENT_KB`). When Qdrant's optimizer rewrites a segment to
   clear deleted points (every W3 update deletes some) it needs free disk the size of that
-  segment; uncapped, 13M points can make one segment a third of the 139 GB disk.
+  segment; uncapped, one segment of a 41.8M-point index can reach a third of the 139 GB disk.
 * **A build makes room before it creates its collection.** Qdrant holds every loaded keyword
   collection's sparse index in anonymous memory, and the monthly build of 2026-11-02 was
   OOM-killed with the serving collection, the semantic one and the new one loaded. So on the
@@ -180,9 +180,10 @@ _SEMANTIC_COLLECTION: Final = re.compile(r"wikipedia_semantic_(\d{8})")
 _SNAPSHOT_TAG: Final = re.compile(r"\d{8}")
 
 #: Largest segment Qdrant may build, in kilobytes (its unit). When the optimizer rewrites a
-#: segment to clear deleted points it needs free space the size of that segment; uncapped, 13M
-#: points can make one segment a third of the 139 GB disk (docs/DESIGN.md section 12.3). It was
-#: 2_000_000 until the first full build (2026-10-17): Qdrant 1.12 does not seem to count sparse
+#: segment to clear deleted points it needs free space the size of that segment; uncapped, one
+#: segment of a 41.8M-point index can reach a third of the 139 GB disk (docs/DESIGN.md section
+#: 12.3). It was 2_000_000 until the first full build (2026-10-17): Qdrant 1.12 does not seem
+#: to count sparse
 #: vectors fully against it, so segments grew to about 2.5M passages (some 3.5-4 GB of sparse
 #: data), and building one on the heap OOM-killed Qdrant even with one optimization at a time.
 #: 400_000 was set live on that collection the same day, after which Qdrant's anonymous memory
@@ -191,13 +192,15 @@ _MAX_SEGMENT_KB: Final = 400_000
 
 #: Segment optimizations (merges) the collection may run at once. Each merge of sparse segments
 #: builds its inverted index on the heap, and that grows with the segments: during the first
-#: full build on the mirror LXC (2026-10-17) three concurrent merges OOM-killed Qdrant at a 4 GB cap
-#: (8.7M passages) and again at 6 GB (12.8M). One at a time is slower to settle but bounds the
+#: full build on the mirror LXC (2026-10-17, when it had 8 GB of RAM) three concurrent merges
+#: OOM-killed Qdrant at a 4 GB cap (8.7M passages) and again at 6 GB (12.8M). One at a time is
+#: slower to settle but bounds the
 #: heap by the largest single merge; set live on that collection through the API the same day.
 #: This is per collection. Across collections (two lexical ones exist side by side during the
 #: monthly build, and the semantic one is optimized meanwhile) the node-wide CPU budget in
 #: `deploy/qdrant.yaml` (`optimizer_cpu_budget`) is what keeps it to one optimization at a time:
-#: Qdrant 1.12.4 holds a CPU permit for a whole job and refuses a job its permit cannot cover.
+#: Qdrant 1.12 (read at 1.12.4; unchanged in 1.12.6, the pinned server) holds a CPU permit for a
+#: whole job and refuses a job its permit cannot cover.
 _MAX_OPTIMIZATION_THREADS: Final = 1
 
 #: Points per upsert call. Large enough to amortise the round trip, small enough that one
@@ -681,12 +684,12 @@ def _unservable_reason(config: MirrorConfig, collection: str) -> str | None:
 def _create_collection(client: QdrantClient, name: str) -> None:
     """Create the sparse-only collection and its payload index.
 
-    The sparse index is on disk and the payload with it, so 13M passages do not have to fit
-    the LXC's 8 GB of RAM (docs/DESIGN.md section 4). `page_id` is indexed because W3's diff and
+    The sparse index is on disk and the payload with it, so 41.8M passages do not have to
+    fit in RAM (docs/DESIGN.md section 4). `page_id` is indexed because W3's diff and
     any per-article filter select on it, and that index is on disk too rather than resident
-    across 13M points, on a box whose Qdrant is capped at 4 GB. On-disk integer payload indexes
-    arrived in Qdrant 1.11 (its release notes: "On-disk support for Keyword, Integer,
-    Datetime, Float and UUID indexes"); the server here is 1.12.4.
+    across 41.8M points (Qdrant runs under a 28G memory cap outside builds). On-disk integer
+    payload indexes arrived in Qdrant 1.11 (its release notes: "On-disk support for Keyword,
+    Integer, Datetime, Float and UUID indexes"); the pinned server is 1.12.6.
 
     Segments are capped at `_MAX_SEGMENT_KB` (module docstring) so the optimizer's rewrite of a
     segment never needs a third of the disk free.

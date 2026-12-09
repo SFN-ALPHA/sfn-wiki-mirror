@@ -74,7 +74,7 @@ KEY = "sk-sentinel-0123456789abcdef"
 _COLLECTION = "wikipedia_semantic_20261001"
 _FILLER = "The committee reviewed the proposal and recorded its findings in the minutes. "
 
-#: The request-id rule the cluster uses: at most 64 of alphanumerics and `- _ . :`.
+#: The embedding server's X-Request-ID rule: at most 64 of alphanumerics and `- _ . :`.
 _REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
 

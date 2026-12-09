@@ -1,6 +1,8 @@
 """Qualifies `deploy/qdrant.yaml`'s optimizer CPU budget against Qdrant 1.12.4's permit arithmetic.
 
-`storage.performance.optimizer_cpu_budget` is two things at once in Qdrant 1.12.4: the number of
+The arithmetic is unchanged in 1.12.5 and 1.12.6, the pinned server (as in `deploy/qdrant.yaml`).
+
+`storage.performance.optimizer_cpu_budget` is two things at once in Qdrant 1.12: the number of
 threads one HNSW build gets, and, because each optimization job holds a permit for its whole run,
 the cap on how many jobs run at once across every collection (`lib/common/common/src/cpu.rs`,
 `CpuBudget::try_acquire`; `lib/collection/src/update_handler.rs`, `launch_optimization`;
@@ -27,7 +29,8 @@ pytestmark = pytest.mark.unit
 
 DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
 
-#: Qdrant 1.12.4 `thread_count_for_hnsw` (`lib/common/common/src/defaults.rs`) for up to 48 cores:
+#: Qdrant 1.12.4 (unchanged in 1.12.6) `thread_count_for_hnsw`
+#: (`lib/common/common/src/defaults.rs`) for up to 48 cores:
 #: the threads a build asks for when `max_indexing_threads` is 0.
 _HNSW_THREADS_CAP = 8
 

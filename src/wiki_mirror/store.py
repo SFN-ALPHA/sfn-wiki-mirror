@@ -113,7 +113,7 @@ _SIGNATURE_SEGMENT_IDS: Final = 50_000
 #: 13 KB (81 MB/s) at a queue depth near 1, which made the 7.3 million-article plan take about 28
 #: minutes. Each article's zstd text sits inline in its row, so the five signature columns are
 #: spread over the whole file and every leaf page costs a disk read. Measured there 2026-11-29 on
-#: the October store (16K-record ZFS dataset on NVMe), on fresh 2M-id slices spaced past the
+#: the October store (local NVMe storage), on fresh 2M-id slices spaced past the
 #: read-ahead so no trial was served from cache: 1 worker 122-131 MB/s (~11k rows/s); 4 workers
 #: 451-456 MB/s (36-40k rows/s); 8 workers 453-460 MB/s (32-34k rows/s); 12 and 16 workers
 #: ~290 MB/s (18-19k rows/s), where the threads convoy on the GIL that sqlite3 retakes per row.

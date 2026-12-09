@@ -15,7 +15,7 @@ site is compared with the installed one (through the installer's own `--show-fir
 ever reported, never applied, and never fails the update. What systemd, pip and the real API do
 is qualified on the box.
 
-See docs/DESIGN.md section 12 and docs/OPERATIONS.md (R.9, R.10).
+See docs/DESIGN.md section 12 and docs/OPERATIONS.md ("The nightly update").
 """
 
 from __future__ import annotations

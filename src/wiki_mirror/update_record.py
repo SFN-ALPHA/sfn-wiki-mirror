@@ -23,7 +23,8 @@ Non-obvious constraints:
   the health status is decided in `api.ServiceHealth` (docs/DECISIONS.md D12); the record itself
   stays plain data, also shown by `wiki-mirror status` and in the update unit's journal.
 
-See docs/DESIGN.md section 12 and docs/OPERATIONS.md (R.9, R.10).
+See docs/DESIGN.md section 12 and docs/OPERATIONS.md ("The nightly update"
+and "Alerts").
 """
 
 from __future__ import annotations

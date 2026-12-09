@@ -686,7 +686,7 @@ def test_each_pin_satisfies_the_floor_pyproject_declares() -> None:
 
 def test_the_qdrant_client_pin_is_the_servers_minor_version() -> None:
     # Qdrant supports a client at most one minor version from its server; a client at 1.19
-    # against the 1.12.4 server warned on every connection and may send fields the server does
+    # against a 1.12.x server warned on every connection and may send fields the server does
     # not know. A refresh of the pins takes the newest of everything, so this is what stops it.
     installer = (DEPLOY / "install.sh").read_text(encoding="utf-8")
     server = re.search(r'^QDRANT_VERSION="(\d+)\.(\d+)\.\d+"$', installer, re.MULTILINE)

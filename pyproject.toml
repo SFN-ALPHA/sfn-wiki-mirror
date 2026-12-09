@@ -1,3 +1,16 @@
+# Packaging, dependency and tool configuration for the mirror (package `wiki_mirror`, CLI
+# `wiki-mirror`).
+#
+# How it fits: deploy/install.sh and deploy/update.sh install this project into the box's venv
+# held to deploy/constraints.txt; CI and contributors run ruff, mypy and pytest as configured
+# here (the commands are in CLAUDE.md).
+#
+# Design pointer: docs/OPERATIONS.md ("Refreshing constraints.txt") for how a pin changes.
+#
+# Non-obvious constraints: a new dependency needs an exact pin in deploy/constraints.txt, in a
+# separate commit. ruff and mypy target the 3.12 language floor even though the box runs 3.13.
+# The default pytest run excludes the battery, e2e, gate and online markers (see addopts).
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
@@ -57,7 +70,7 @@ dev = [
 packages = ["src/wiki_mirror"]
 
 # ---------------------------------------------------------------------------
-# Test configuration - tiers: unit, contract, property, battery, e2e, gate.
+# Test configuration - tiers: unit, contract, battery, e2e, gate.
 # ---------------------------------------------------------------------------
 [tool.pytest.ini_options]
 minversion = "8.0"
@@ -87,7 +100,6 @@ markers = [
     # Tier markers - exactly one per test.
     "unit: one function or class in isolation; no network, no GPU, no disk beyond tmp_path",
     "contract: one component against a mock of a real dependency's published contract",
-    "property: invariants over generated inputs (Hypothesis)",
     "battery: adversarial and fault-injection suites at scale",
     "e2e: full stack, real services, scripted user journeys",
     "gate: acceptance qualification against the live mirror",

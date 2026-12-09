@@ -200,7 +200,7 @@ class FakeSource:
 
 @dataclass(frozen=True)
 class FakeState:
-    """A stand-in for R1's `BuildState`: the fields the mirror tests read and write."""
+    """A stand-in for `build.BuildState`: the fields the mirror tests read and write."""
 
     snapshot_date: str = ""
     phase: str = "idle"

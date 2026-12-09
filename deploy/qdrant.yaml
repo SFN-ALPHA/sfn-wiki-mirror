@@ -35,8 +35,8 @@ storage:
   temp_path: /var/lib/wiki-mirror/qdrant/tmp
 
   # Payload (page id, revision, section, flags - never text) stays on disk. Already the
-  # default in 1.12; set explicitly because 13 million payloads in RAM is the difference
-  # between fitting and not, and a future default change must not undo it silently.
+  # default in 1.12; set explicitly because tens of millions of payloads in RAM (41.8M
+  # points) are the difference between fitting and not, and a future default change must not undo it silently.
   on_disk_payload: true
 
   performance:

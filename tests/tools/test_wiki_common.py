@@ -76,7 +76,7 @@ def router_over(
 
 
 def error_body(code: str, retry_after: float | None = None) -> dict[str, object]:
-    """The router's flat error envelope (see tests/fixtures/mock_sfn_router.py)."""
+    """A flat error envelope: `error`, `code`, `retryable` and optionally `retry_after`."""
     body: dict[str, object] = {"error": "injected", "code": code, "retryable": True}
     if retry_after is not None:
         body["retry_after"] = retry_after

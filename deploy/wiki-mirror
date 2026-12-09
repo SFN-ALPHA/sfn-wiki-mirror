@@ -5,7 +5,7 @@
 # Installed by install.sh as symlinks at /usr/local/bin/wiki-mirror and /usr/sbin/wiki-mirror (the latter is on the PATH of
 # `pct enter`) into the checkout, so a change
 # here is live the moment `wiki-mirror update` pulls it. A single file with a case statement rather
-# than one file per verb: five verbs do not earn a dispatcher.
+# than one file per verb: seven verbs do not earn a dispatcher.
 #
 # Usage:
 #   wiki-mirror status                  the mirror's health, the units, the next scheduled build
@@ -495,7 +495,7 @@ cmd_embed_now() {
     esac
     if [[ "$mode" == dry-run || "$mode" == repair-dry-run ]]; then
         # Any active state, auto-restart included: the unit would start in the middle of a plan
-        # that takes some thirty minutes and fail on the lock it holds.
+        # that takes about six minutes (hours with --repair) and fail on the lock it holds.
         if [[ "$(systemctl is-active "$EMBED_UNIT" 2>/dev/null || true)" =~ ^(active|activating)$ ]]; then
             die "an embedding run is going or waiting to retry - follow it with: wiki-mirror logs embed"
         fi

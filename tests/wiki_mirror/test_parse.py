@@ -3,7 +3,7 @@
 The real records (`tests/fixtures/wme/records.ndjson`) carry the structure that matters: infoboxes,
 wikitables, navboxes, hatnotes, maintenance boxes and reference lists as Wikipedia renders them.
 Synthetic HTML is used only for behaviours the sample does not contain (maths, row caps, section
-nesting) or where a limit needs exact counts; the module docstring of each such test says which.
+nesting) or where a limit needs exact counts; the test says which.
 """
 
 from __future__ import annotations

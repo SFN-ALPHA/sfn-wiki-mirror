@@ -277,7 +277,7 @@ def iter_chunk_articles(path: Path) -> Iterator[Article]:
     """Stream the articles of one downloaded chunk, one NDJSON line at a time.
 
     Never reads a whole member into memory: a chunk expands to about 2 GB, and the parse workers
-    run several at once on an 8 GB box.
+    run several at once beside Qdrant and the API on one LXC (8 GB until 2026-10-17, 32 GB now).
 
     Args:
         path: A chunk archive, `<chunk>.tar.gz` holding one or more `.ndjson` members.

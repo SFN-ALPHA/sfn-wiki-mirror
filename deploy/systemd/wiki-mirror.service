@@ -18,7 +18,7 @@
 # Starts after Qdrant because a search service without its index answers every query with
 # nothing - a failure that looks like an empty Wikipedia.
 #
-# Memory: capped at 1.5 G so a runaway request cannot starve a build or Qdrant on this 8 GB box.
+# Memory: capped at 1.5 G so a runaway request cannot starve a build or Qdrant on a box they share.
 #
 # Install: install.sh does it. By hand:
 #   cp wiki-mirror.service /etc/systemd/system/ && systemctl daemon-reload

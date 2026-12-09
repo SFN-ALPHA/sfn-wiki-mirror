@@ -50,7 +50,7 @@ KEY = "sk-sentinel-0123456789abcdef"
 #: A question that must never appear in an error message either.
 QUESTION = "what is the sentinel question about private matters"
 
-#: The request-id rule the cluster uses: at most 64 of alphanumerics and `- _ . :`.
+#: The embedding server's X-Request-ID rule: at most 64 of alphanumerics and `- _ . :`.
 _REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
 

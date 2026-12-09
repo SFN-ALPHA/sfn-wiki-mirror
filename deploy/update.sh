@@ -72,8 +72,8 @@
 # note is advisory: a site file that cannot be rendered is reported and the update carries on,
 # because failing here, after the merge, would roll back an otherwise good update.
 #
-# See docs/DESIGN.md section 12, docs/OPERATIONS.md (R.9, R.10) and
-# deploy/README.md.
+# See docs/DESIGN.md section 12, docs/OPERATIONS.md ("The nightly update" and
+# "Alerts") and deploy/README.md.
 
 set -euo pipefail
 

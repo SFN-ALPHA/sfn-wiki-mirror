@@ -37,24 +37,25 @@ Non-obvious constraints:
   last build failed, or its index was cut by a different chunker than this code's. The body keeps
   its shape; the reason for `degraded` is in the log, once per change, and in `reasons`.
 * **Health says why it is `degraded`.** `reasons` is a list of short plain sentences, empty when
-  the status is anything else. Besides the causes above it names the three that the maintenance
-  job's record adds: the job has not run for `MAINTENANCE_STALE_MINUTES` (its timer or the job has
-  stopped), Qdrant was restarted after a failure within `QDRANT_CRASH_REPORT_HOURS`, and its
-  memory is above `QDRANT_MEMORY_WARN_FRACTION` of its cap. It also names the five that the
-  nightly update and a hung build add (docs/DECISIONS.md D12): the last update was held, failed
-  or rolled back, updates have been deferred for more than `UPDATE_DEFERRED_DAYS`, and a running
-  build has stamped its state no more recently than `BUILD_STALLED_HOURS` ago. A sixth is the
-  semantic index being left behind: complete, but of an older snapshot than the one served for
-  more than `SEMANTIC_BEHIND_DAYS` (the unattended catch-up did not run or did not finish). A
-  seventh is a served collection, keyword or semantic, that holds another number of points than
-  its state says: Qdrant 1.12.4 gave back deleted points on a restart (2026-12-04), and nothing
-  else would have said so before the next catch-up refused. Health does not count (an exact count
-  takes seconds and health is polled): it reads the counts the maintenance job records
-  (`maintenance_record.CountReport`) and ignores one that the state has moved on from. An eighth
-  covers the one blind spot of that check: while a repair is pending the state promises no count,
-  so a repair that was refused or killed would leave health `ok` for good; one that has written
-  nothing for `REPAIR_STALLED_HOURS` is `degraded` (a running one writes every window). A reason
-  never carries a key, a query or article text, nor any free text read from a file.
+  the status is anything else. Besides the causes above it names six that the maintenance
+  job's record adds: the record is more than `MAINTENANCE_STALE_MINUTES` old (its timer or the
+  job has stopped), Qdrant was restarted after a failure within `QDRANT_CRASH_REPORT_HOURS`,
+  Qdrant is above `QDRANT_MEMORY_WARN_FRACTION` of its memory cap, a collection is held by the
+  crash-loop guard, Qdrant's unit is unreadable or not installed, and a served collection holds
+  another number of points than its state says (count drift, D18). It also names the five that
+  the nightly update and a hung build add (docs/DECISIONS.md D12): the last update was held,
+  failed or rolled back, updates have been deferred for more than `UPDATE_DEFERRED_DAYS`, and a
+  running build has not stamped its state for `BUILD_STALLED_HOURS`. Two more stand alone: the
+  semantic index being left behind (complete, but of an older snapshot than the one served for
+  more than `SEMANTIC_BEHIND_DAYS`: the unattended catch-up did not run or did not finish, D15),
+  and a repair left pending with no write for `REPAIR_STALLED_HOURS` (D18; while a repair is
+  pending the state promises no count, so a refused or killed repair would otherwise leave
+  health `ok` for good, and a running one writes every window).
+  Count drift exists because Qdrant 1.12.4 gave back deleted points on a restart (2026-12-04) and
+  nothing else would have said so before the next catch-up refused. Health does not count (an
+  exact count takes seconds and health is polled): it reads the counts the maintenance job
+  records (`maintenance_record.CountReport`) and ignores one that the state has moved on from.
+  A reason never carries a key, a query or article text, nor any free text read from a file.
 * **`status` is the one field a monitor watches** (D12): anything but `ok` means a person should
   look, and a box that does not answer is the same alarm. These extra causes only turn a serving
   mirror (`ok` or `degraded`) `degraded`; `building` and `empty` say more than they would.
@@ -237,7 +238,10 @@ class ServiceHealth:
       `SEMANTIC_BEHIND_DAYS` makes `status` `degraded`; a box with no semantic index never is.
     * `maintenance`: the maintenance job's last record (`maintenance_record`), or null when there
       is no trustworthy one (the normal state before the timer is first enabled). Its age, a
-      recent Qdrant crash and Qdrant's memory against its cap can make `status` `degraded`.
+      recent Qdrant crash, Qdrant's memory against its cap, a collection held by the crash-loop
+      guard, an unreadable or missing Qdrant unit and count drift (a served collection holding
+      another number of points than its state says, D18) can make `status` `degraded`; so can a
+      repair left pending with no write for `REPAIR_STALLED_HOURS`.
     * `search_modes`: the modes a search can use right now (`lexical`, and `semantic` and `hybrid`
       when the semantic index is paired with the snapshot served), empty while nothing is served.
       Read from the pairing `serving` keeps; the embedding server is never called.

@@ -103,7 +103,7 @@ Non-obvious constraints:
   operator's eyes is health's call (it computes that from the recorded numbers); the job uses the
   same numbers only to decide whether it is safe to start work.
 * **Out of scope:** starting or retrying embedding runs (operator-started, they use the
-  operator's GPU cluster), the lexical collection's settings, and anything that changes segment
+  embedding server), the lexical collection's settings, and anything that changes segment
   sizes other than the semantic collection's cap (D9).
 * **No secrets.** Qdrant has no key on the box and the job logs none; log lines carry names,
   numbers and exception type names, never a response body.

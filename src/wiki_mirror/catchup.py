@@ -352,9 +352,10 @@ _AUDIT_PAGES: Final = 1_000
 _WINDOW_PAGES: Final = 1_024
 
 #: A window closes once it holds this many vectors: texts to embed plus vectors read for moves,
-#: both held in memory until committed. The 2026-12-01 load test showed the embedding cluster
-#: takes 20 requests at once (5 bge-m3 copies x 4 slots, ~45-50k tokens/s). With `embedding_batch`
-#: 16 a 1,024-vector window is 64 requests, so the 4 queued windows keep the semaphore full. Memory:
+#: both held in memory until committed. The 2026-12-01 load test showed the embedding server
+#: takes 20 requests at once (5 bge-m3 copies x 4 slots, ~45-50k tokens/s). With the default
+#: `embedding_batch` of 8 a 1,024-vector window is 128 requests, so the 4 queued windows keep the
+#: semaphore full. Memory:
 #: 4 windows x 1,024 vectors of 1,024 floats as Python lists (~32 KB each) is ~130 MB, under the
 #: embed unit's `MemoryMax=2G`.
 _WINDOW_VECTORS: Final = 1_024
@@ -446,7 +447,7 @@ _SWEEP_PAGES: Final = 512
 #: Points a repair may embed, and points it may delete, before it refuses (`_check_repair_trip`),
 #: each counted over the whole repair. The damage this was built for was 8,505 points (6,138
 #: deletion marks lost and 2,367 points marked deleted, 2026-12-04); 500,000 is sixty times that
-#: and about 1% of the collection, some 40 minutes of the embedding cluster at the rate of the
+#: and about 1% of the collection, some 40 minutes of the embedding server at the rate of the
 #: 2026-12-03 catch-up (1.64M passages embedded in about 2 hours). More embeds mean the store is
 #: not the one the vectors were made from (every passage then needs a vector), and more deletes
 #: that it is a truncated one (every page it lacks is deleted), which is the full run's job. The
@@ -790,10 +791,12 @@ def choose_mode(
     3. The alias `wikipedia_semantic` is not set: `"full"`, the first run.
     4. The alias's collection has no readable, complete state: refuse.
     5. Its vectors were made with other settings than the configuration's: refuse.
-    6. Its `applied_snapshot` is later than T (the keyword index was rolled back): refuse.
-    7. It reflects T and no catch-up is pending: `"nothing"`.
-    8. The article store of its `applied_snapshot` does not open: refuse.
-    9. Otherwise `"catch_up"`.
+    6. A repair of it is pending (started and not finished; `embed --repair` is the way out):
+       refuse, because the collection is not what its state says until the repair finishes.
+    7. Its `applied_snapshot` is later than T (the keyword index was rolled back): refuse.
+    8. It reflects T and no catch-up is pending: `"nothing"`.
+    9. The article store of its `applied_snapshot` does not open: refuse.
+    10. Otherwise `"catch_up"`.
 
     Args:
         config: Service settings (`data_dir`, `snapshot_identifier`, the embedding settings).
@@ -805,7 +808,7 @@ def choose_mode(
         What to run.
 
     Raises:
-        EmbedRefused: Rows 4, 5, 6 and 8. The message names the way out, usually `embed --full`.
+        EmbedRefused: Rows 4, 5, 6, 7 and 9. The message names the way out, usually `embed --full`.
     """
     tag = target_store.snapshot.tag
     if full:
@@ -826,9 +829,10 @@ def choose_mode(
 def _resolve(config: MirrorConfig, client: QdrantClient, tag: str) -> _Resolved:
     """The collection the alias points at and its state, if a catch-up to `tag` may use them.
 
-    The rows 4 to 6 of `choose_mode`, shared with `run_catch_up` so a catch-up started without
-    `choose_mode` is held to the same conditions. A pending repair is a row of its own, between
-    5 and 6: the collection is not what its state describes until the repair finishes.
+    The rows 4 to 7 of `choose_mode`, shared with `run_catch_up` so a catch-up started without
+    `choose_mode` is held to the same conditions. A pending repair is row 6, between the settings
+    row and the rollback row: the collection is not what its state describes until the repair
+    finishes.
 
     Raises:
         EmbedRefused: There is no alias, the collection is not one this stage created, its state

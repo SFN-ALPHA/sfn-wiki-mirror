@@ -183,7 +183,7 @@ _PROGRESS_SECONDS: Final = 60.0
 #: 460 ms; with rescoring off it caused about 130 and took about 200 ms. Qdrant rescores per
 #: segment, each of the 85 re-reading its own top 10 from the float16 originals (85 x 10 x about
 #: 1.5 pages), and those 85 GB are never all cached. Fewer, larger segments are expected to cut
-#: that roughly eight-fold, to be measured after the merge (D9). Qdrant 1.12.4
+#: that roughly eight-fold: the estimate at decision time (D9), not a measured result. Qdrant 1.12.4
 #: (`merge_optimizer.rs`, `check_condition`) merges a collection that
 #: has more segments than `default_segment_number` (0 = automatic, the CPU count clamped to
 #: 2..8) by taking its smallest segments, at least three at a time, while their cumulative
@@ -710,7 +710,7 @@ class EmbeddingClient:
     def _request_headers(self) -> dict[str, str]:
         """The headers of one request: the configured ones, a fresh request id, the key."""
         headers = dict(self._headers)
-        # 64 characters of alphanumerics and `- _ . :` is the cluster's request-id rule.
+        # 64 characters of alphanumerics and `- _ . :` is the embedding server's X-Request-ID rule.
         headers["X-Request-ID"] = f"wiki-embed-{uuid.uuid4().hex[:12]}"
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"

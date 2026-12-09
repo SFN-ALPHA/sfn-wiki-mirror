@@ -1,7 +1,7 @@
 """Per-agent API keys: which named client may call the mirror, changeable live.
 
 The service answers its primary client (its key is `WIKI_MIRROR_API_KEY`, client name `primary`)
-and any number of other agents on the LAN over MCP (Claude Code, agents not built yet).
+and any number of other agents or applications on the LAN over MCP (Claude Code, for one).
 Each of those has its own key so the logs name the caller and one key can be revoked alone.
 Their keys live in `clients_file` (`/etc/wiki-mirror/clients.json`) as
 `{"<name>": "<sha256 hex of the key>"}`. `api.py` authenticates every request through

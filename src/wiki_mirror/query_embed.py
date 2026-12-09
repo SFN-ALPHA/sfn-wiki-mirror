@@ -100,7 +100,7 @@ QUERY_EMBED_BREAKER_FAILURES: Final = 3
 QUERY_EMBED_BREAKER_PAUSE_SECONDS: Final = 30.0
 
 #: What a forwarded request id may be: 1 to 64 characters of alphanumerics and `- _ . :`, the
-#: cluster's rule and the same as `api._REQUEST_ID`.
+#: embedding server's `X-Request-ID` rule and the same as `api._REQUEST_ID`.
 _REQUEST_ID: Final = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 
 #: Statuses that mean the server refused the key.
@@ -250,8 +250,8 @@ class QueryEmbedder:
             text: The question, as the person typed it (never logged here).
             request_id: The id of the search request, sent as `X-Request-ID` so one search can be
                 followed from the mirror's log to the embedding server's. Used only if it
-                matches the cluster's rule (`_REQUEST_ID`); otherwise, or when None, a generated
-                `wiki-query-<hex>` id is sent.
+                matches the embedding server's `X-Request-ID` rule (`_REQUEST_ID`); otherwise,
+                or when None, a generated `wiki-query-<hex>` id is sent.
 
         Returns:
             One vector of the index's length, every number finite.

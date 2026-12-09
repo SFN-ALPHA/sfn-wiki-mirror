@@ -2,7 +2,7 @@
 
 `index.run_index` runs against Qdrant's in-memory local mode (real sparse-vector, IDF and alias
 semantics, no server), an in-memory article source and a fake build-state store, so the tests
-need neither R1's download/parse stages nor a Qdrant process. Failure paths named here: a crash
+need neither the download/parse stages nor a Qdrant process. Failure paths named here: a crash
 mid-index resumes without re-writing finished articles; an interrupted or unreadable index state
 restarts safely; a serving collection is never rebuilt over; an empty store is refused.
 

@@ -124,9 +124,9 @@ __all__ = [
 
 logger = logging.getLogger("wiki_mirror.serving")
 
-#: Longest between two looks at the alias, seconds (docs/DECISIONS.md D2): a new snapshot is
-#: served within this long of the build's swap, and Qdrant is asked about the alias about twice a
-#: minute at most.
+#: Longest between two looks at the alias, seconds (docs/ARCHITECTURE.md, docs/API.md): a new
+#: snapshot is served within this long of the build's swap, and Qdrant is asked about the alias
+#: about twice a minute at most.
 ALIAS_RECHECK_SECONDS = 30.0
 
 #: What `ServedSnapshot.problem` says when the served index was cut by another chunker.

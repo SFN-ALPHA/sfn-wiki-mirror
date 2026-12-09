@@ -4,15 +4,15 @@
 `index.run_index` (store -> Qdrant). Each stage can be killed at any point and re-run: a download
 resumes from its `.part` file, a parse skips the chunks the store already holds. The build state
 (`data_dir/state/build.json`) tells the API's `/v1/wiki/health` and a client's health check where a
-build is; R2's index stage updates it through `write_build_state`.
+build is; the index stage (`index.run_index`) updates it through `write_build_state`.
 
 The parse stage's process handoff (docs/DESIGN.md section 5):
 
 * A chunk expands to about 2 GB of HTML and 100,000 articles. Returning those through a
-  `ProcessPoolExecutor` result would pickle hundreds of MB into the parent per chunk, on an
-  8 GB box. Instead each worker parses ONE chunk and streams its articles to a spool file,
-  `data_dir/tmp/parse_<date>/<chunk>.ndjson.zst` (one JSON object per line, a zstd stream), then
-  returns only the article count.
+  `ProcessPoolExecutor` result would pickle hundreds of MB into the parent per chunk, on a box
+  that also holds Qdrant and the API. Instead each worker parses ONE chunk and streams its
+  articles to a spool file, `data_dir/tmp/parse_<date>/<chunk>.ndjson.zst` (one JSON object per
+  line, a zstd stream), then returns only the article count.
 * The parent is the single SQLite writer. When a worker finishes it reads the spool in batches of
   500 articles into `ArticleStore.add_many`, deletes the spool, and marks the chunk done. Memory
   stays flat (one batch), JSON rather than pickle keeps the spool format inspectable and free of

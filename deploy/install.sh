@@ -12,7 +12,7 @@
 #
 #   1. Preflight      Debian 12/13, x86_64, disk, the site file, resolver, the NAS mount, the
 #                     repository URL (and, for an SSH one only, the deploy key). Everything that
-#                     can stop the run is checked BEFORE the 20-minute Python build, not after it.
+#                     can stop the run is checked BEFORE the 15-25 minute Python build, not after it.
 #   2. Packages       git, nftables, sqlite3, zstd, and (only if Python must be built) the
 #                     compiler and -dev libraries.
 #   3. Users, dirs    wikimirror (API), wikimirror-sync (build jobs), qdrant; the directory contract.
@@ -1004,7 +1004,7 @@ preflight() {
     fi
 
     # Before the long steps: for an SSH repository URL a missing or unregistered deploy key is the
-    # likeliest reason for a first run to stop, and it must stop before a 20-minute compile, not
+    # likeliest reason for a first run to stop, and it must stop before a 15-25 minute compile, not
     # after. An https:// URL has nothing to check.
     check_repo_access
     resolve_python
