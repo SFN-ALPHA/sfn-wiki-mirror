@@ -39,10 +39,10 @@ All measured figures in this file come from the maintainer's deployment unless a
 
 | Part | What it is |
 |---|---|
-| Container | A Proxmox LXC, Debian 12, 24 vCPU of a dual-Xeon host that other containers share, 32 GB RAM (8 GB until 2026-10-17, 16 GB until 2026-11-27; the box had 6 vCPU until 2026-11-27) |
+| Container | A Proxmox LXC, Debian 12, 24 vCPU of a host that other containers share, 32 GB RAM (8 GB until 2026-10-17, 16 GB until 2026-11-27; the box had 6 vCPU until 2026-11-27) |
 | Local disk | A ZFS pool on two NVMe drives in a mirror, shared with other guests. The article stores and Qdrant each have a dataset of their own with `recordsize=16K` and `primarycache=all` since 2026-11-28/29 |
 | Snapshot storage | An NFS dataset on a NAS, mounted on the Proxmox host and bind-mounted at `/mnt/wikipedia` |
-| Embedding server | The maintainer's own router in front of Ollama nodes running bge-m3 on consumer GPUs: four nodes in October, five by the 2026-12-01 load test, some of them 8 GB cards ([DESIGN.md §12.5](DESIGN.md#125-first-semantic-build-w2)). The docs record no GPU models, and none is assumed here |
+| Embedding server | The maintainer's own router in front of Ollama nodes running bge-m3 on consumer GPUs: four nodes in October, five by the 2026-12-01 load test ([DESIGN.md §12.5](DESIGN.md#125-first-semantic-build-w2)). The docs record no GPU models, and none is assumed here |
 | Qdrant | 1.12.6, the pin since 2026-12-04 ([D18](DECISIONS.md#d18)); every measurement below dated before that was taken on 1.12.4 |
 | Corpus | 7.3 million articles, 41.8 million passages ([SIZING.md](SIZING.md#stores-on-local-disk)) |
 
@@ -176,8 +176,8 @@ rate and not from a data sheet ([SIZING.md](SIZING.md#compute-to-embed-the-corpu
   nodes' slot count, so the GPUs are the limit. Throughput scales with the number of nodes and with each GPU's
   effective TFLOPS: hours for the whole corpus are about 1,300 divided by effective TFLOPS (SIZING.md rule of thumb,
   an estimate from one calibration).
-* **VRAM, as a threshold.** bge-m3's weights are about 1.1 GB at FP16 (arithmetic: 568M x 2 bytes), and 8 GB cards in
-  the reference cluster hold it. More VRAM buys room for more parallel sequences or for other models on the same node,
+* **VRAM, as a threshold.** bge-m3's weights are about 1.1 GB at FP16 (arithmetic: 568M x 2 bytes), and the
+  smallest cards in the reference cluster hold it. More VRAM buys room for more parallel sequences or for other models on the same node,
   not a faster sequence (estimate; no VRAM-scaling test was run).
 * **The node count and its slot count.** On the reference cluster each node's bge-m3 runner takes one sequence at a time
   and the router admits four per node; that structural limit is why 16 requests in flight was the knee for four nodes
@@ -298,11 +298,12 @@ merges, and vacuums when more than 20% of a segment's points are deleted.
 
 **The repair, and the exact counts.** `wiki-mirror embed-now --repair` ([D18](DECISIONS.md#d18)) reads every article of
 the applied snapshot's store and every point of the collection once, so it takes hours even when nothing is wrong;
-its writes are only the damaged points. **The estimate is two to three hours, and it is not measured on the whole
-collection**: about an hour for Qdrant's unfiltered scroll of about 49 million points at 15,000 points a second (the
-rate the catch-up's verify read a filtered payload at), and about two hours for chunking and hashing 7.27 million
-articles in Python at about a millisecond each, held to one core by the GIL; the two overlap. The dry run's own
-duration tells the repair's. The maintenance job's exact count of a collection took about 7 s for the semantic one
+its writes are only the damaged points. **Measured on 2026-12-09, the whole collection took about 2 hours** (22:17 to
+00:18, about 1,000 pages/s), deleting 3,771 points and re-embedding 2,345, after which the count equalled the expected
+41,848,746 and health returned to `ok`. That fits the estimate made before the run: about an hour for Qdrant's
+unfiltered scroll of about 49 million points at 15,000 points a second (the rate the catch-up's verify read a filtered
+payload at), and about two hours for chunking and hashing 7.27 million articles in Python at about a millisecond each,
+held to one core by the GIL; the two overlap. The dry run's own duration tells the repair's. The maintenance job's exact count of a collection took about 7 s for the semantic one
 (measured), and it takes the counts every 12 hours and after a Qdrant restart.
 
 ## Search serving
@@ -447,7 +448,7 @@ tested.
 | Component | Speeds up | Minimum | Reference | Comfortable (estimate) |
 |---|---|---|---|---|
 | CPU cores | Parse and index (with `parse_workers`), Qdrant's HNSW builds and vacuum (8 threads), the catch-up's helpers | 6, for keyword search and a first build; the parse stage runs 5 workers | 24 vCPU, with 5 parse workers and an 8-thread optimizer budget | About 16: 8 for the optimizer, the rest for raised parse workers and for search while the optimizer runs. Scaling past 8 optimizer threads was measured as poor (D17) |
-| Single-core speed | Cached search (27 ms), Qdrant's one-thread phases and serial payload writes, the catch-up's page preparation, each parse worker's chunk | Any current x86_64 | A dual-Xeon host; no comparison with other CPUs was made | Favour clock speed over core count past the point where `parse_workers` and 8 optimizer threads fit |
+| Single-core speed | Cached search (27 ms), Qdrant's one-thread phases and serial payload writes, the catch-up's page preparation, each parse worker's chunk | Any current x86_64 | One 24-vCPU server host; no comparison with other CPUs was made | Favour clock speed over core count past the point where `parse_workers` and 8 optimizer threads fit |
 | GPU (the embedding server) | The first run and each month's catch-up; the question embedding of semantic and hybrid search | None for keyword search. For semantic there is no tested minimum; arithmetic: 100 passages/s gives a 4.8-day first run and a 4.6-hour monthly catch-up, and below 50 passages/s the monthly job passes 9 hours | Four to five nodes, 210-240 passages/s combined | About what the reference has or better: 2 days for a first run, 2 hours a month. Faster than about 240 passages/s the catch-up's write side (Qdrant operations, one core) paces it again |
 | RAM | Search speed (page cache), a build's and a catch-up's survival | 8 GB (keyword only) | 32 GB, Qdrant at 28G or 24G in a build | 64 GB with larger Qdrant caps, a deliberate change (see [Memory budget](#memory-budget)) |
 | Local disk | Cold search, the build, the optimizer, the plan | About 250 GB SSD or NVMe, local | NVMe ZFS mirror, 16K datasets for the stores and Qdrant | NVMe with its own pool, or datasets with `recordsize=16K` and `primarycache=all` on ZFS |
@@ -537,8 +538,9 @@ Open items, so that nobody has to wonder whether a figure exists:
 * The controlled before-and-after of the 85-to-10-segment merge ([D9](DECISIONS.md#d9)).
 * Whether the vacuum falls from about 19% to about 5% of the collection a month after [D16](DECISIONS.md#d16); the
   2027-01-02 run is the first that can say.
-* The duration of `embed-now --repair` on the whole collection (estimated at two to three hours), and of a Qdrant
-  restart on 1.12.6 under write load (about 70 s at rest, 2026-12-04).
+* The duration of a Qdrant restart on 1.12.6 under write load (about 70 s at rest, 2026-12-04). The whole-collection
+  `embed-now --repair` is measured: about 2 hours at about 1,000 pages/s on 2026-12-09 (3,771 points deleted, 2,345
+  re-embedded, the count then equal to the expected 41,848,746).
 * Search under concurrent load, `max_search_threads` above 2, and the API's throughput.
 * Any SATA SSD, spinning-disk or non-ZFS run; any embedding GPU model by name.
 * Embedding speed against VRAM and against the LAN link to the embedding server.

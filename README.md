@@ -17,7 +17,7 @@ codebase for contributors who want to work on retrieval, indexing or operations 
 
 [What it is for](#what-it-is-for) | [Design goals](#design-goals) | [How it works](#how-it-works) |
 [What you need](#what-you-need) | [Quick start](#quick-start) | [Using it](#using-it) |
-[How it compares](#how-it-compares) | [Status](#status-2026-12-04) | [Security](#security) |
+[How it compares](#how-it-compares) | [Status](#status-2026-12-09) | [Security](#security) |
 [Documentation](#documentation) | [Development](#development) | [Licence](#licence-and-attribution)
 
 ## What it is for
@@ -234,13 +234,13 @@ This project is for a different job: a search service that several agents and pr
 passage matters and so does citing exactly what was read. ZIM sizes are from
 [Kiwix's download index](https://download.kiwix.org/zim/wikipedia/) in October 2026.
 
-## Status (2026-12-04)
+## Status (2026-12-09)
 
 | | |
 |---|---|
 | Snapshot served | 2026-12-01 (`enwiki_namespace_0`: English Wikipedia articles), built unattended on 2026-12-02. About 7.3 million articles and 41.8 million passages |
 | Keyword search | Live, and the default mode |
-| Semantic and hybrid search | Built, opt-in per request (`mode`). The semantic index is kept current by a monthly catch-up that embeds only changed text: October to November ran by hand on 2026-11-29, November to December on 2026-12-03/04 (1.6 million embeddings). From the next build the catch-up starts by itself; that start is untested on the box until the build of 2027-01-02. Hybrid becomes the default after a fusion-weight check against the golden set |
+| Semantic and hybrid search | Built, opt-in per request (`mode`). The semantic index is kept current by a monthly catch-up that embeds only changed text: October to November ran by hand on 2026-11-29, November to December on 2026-12-03/04 (1.6 million embeddings). Since D15 the catch-up starts by itself after each successful build (the build unit's `OnSuccess=`); that start is first exercised by the build of 2027-01-02. A build lowers Qdrant's memory cap for its run and restores it (D17). Qdrant has been on 1.12.6 since 2026-12-09, and `wiki-mirror embed-now --repair` (D18) ran there in about 2 hours, bringing the semantic count to the expected 41,848,746 with health back to `ok`. Hybrid becomes the default after a fusion-weight check against the golden set |
 | Monthly rebuild | Automatic on the 2nd of each month, beside the live index. The first unattended run (2026-11-02) failed and was fixed; the 2026-12-02 run passed |
 | Latency | Keyword search about 27 ms cached; semantic about 0.4-0.5 s and hybrid about 0.6-0.7 s through the API for a new question; article reads 1-2 ms ([docs/PERFORMANCE.md](docs/PERFORMANCE.md#search-serving)) |
 | Next | A web reader on the LAN with a search lab that runs one question through all three modes side by side; then article annotations (links, references, infoboxes, tables) |

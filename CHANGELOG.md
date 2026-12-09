@@ -17,8 +17,9 @@ the keyword index by default; semantic and hybrid search are now available as op
   point by id (a point's page is read from its id, never its payload), deletes what should not exist, rewrites what is not
   provably made from the passage's text, and ends on the exact count, which it records. It is checkpointed (`repair_*`
   state fields) and idempotent, refuses on a store whose article count is off by more than 1% and stops past 500,000
-  embeddings or deletions. `--repair --dry-run` writes nothing and says what is wrong. Its cost is estimated at two to
-  three hours and not yet measured.
+  embeddings or deletions. `--repair --dry-run` writes nothing and says what is wrong. Measured on the box on 2026-12-09
+  (after Qdrant was moved to 1.12.6 by hand): about 2 hours (about 1,000 pages/s), 3,771 points deleted and 2,345
+  re-embedded, ending on the expected count of 41,848,746, with health back to `ok`.
 - **Count drift shows in health within the day** ([D18](docs/DECISIONS.md#d18)). The maintenance job takes the exact
   point count of the two served collections (every 12 hours, after each start of Qdrant, and when a state's promise
   changes), and health turns `degraded` with a fixed sentence when one differs from what its state says; the semantic

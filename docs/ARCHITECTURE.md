@@ -15,6 +15,9 @@ kept apart by Unix user, not by address:
 * **The service** (user `wikimirror`) runs all the time. It has no internet and listens on :8300 for the LAN. It
   reads the store and queries Qdrant, which listens on loopback only.
 
+Two more identities exist: Qdrant runs as its own user, `qdrant`, with no outbound access, and the nightly code
+update (`update.sh`) runs as root, because it installs code and restarts units.
+
 ```mermaid
 flowchart LR
     WME[Wikimedia Enterprise<br/>snapshot API + S3] -->|HTTPS, user wikimirror-sync| DL[download]
@@ -46,7 +49,7 @@ flowchart LR
 | Search | `search.py` | The three search modes (`lexical`, `semantic`, `hybrid`) behind one result shape: query encoding, passage ranking from one or both collections, reciprocal rank fusion keyed on (point id, `text_hash`), article folding, exact-title priority, snippets cut from the store, windowed article reads. |
 | Query embedding | `query_embed.py` | A synchronous client that embeds one question through the embedding server, with the model and vector length the semantic index recorded in its state. One typed error, no retries, a 3 s connect and 15 s read timeout, one shared HTTP client, at most four embeddings at once and a 30 s pause after three unanswered calls in a row, the API's own key from `EMBEDDING_API_KEY`. |
 | API and MCP door | `api.py`, `mcp_server.py`, `keys.py` | FastAPI app with a pure-ASGI guard in front: authentication, request ids, JSON errors. `/mcp` is the MCP SDK's Streamable HTTP endpoint behind the same guard. |
-| CLI | `__main__.py`, `deploy/wiki-mirror` | `python -m wiki_mirror <download|parse|index|build|embed|maintain|serve|status|key>` (`embed` takes `--full`, `--dry-run` or `--catch-up-only`); `wiki-mirror` is the operator wrapper. |
+| CLI | `__main__.py`, `deploy/wiki-mirror` | `python -m wiki_mirror <download|parse|index|build|embed|maintain|serve|status|key>` (`embed` takes `--full`, `--dry-run`, `--catch-up-only` or `--repair`, and `--repair` takes `--dry-run`); `wiki-mirror` is the operator wrapper (`wiki-mirror embed-now [--dry-run|--full|--repair [--dry-run]]`). |
 | Update path | `deploy/update.sh`, `update_record.py` | Self-update from `main` (nightly, if the operator opted in) with a format guard and rollback; writes `state/update.json`. |
 
 DESIGN.md sections: the article store and index in [§5](DESIGN.md#5-the-design), the Enterprise snapshot in
@@ -275,7 +278,8 @@ wire contract is in [API.md](API.md) and [MCP.md](MCP.md).
   a snapshot older than 40 days, a differently-chunked index, no usable index state, an unopenable store,
   Qdrant not answering, or one of the six causes the maintenance record adds (a record more than 60 minutes old, a
   Qdrant restart after a failure within 24 hours, Qdrant above 90% of its memory cap, a collection held by the
-  crash-loop guard, Qdrant's unit unreadable or not installed), or one of the five causes
+  crash-loop guard, Qdrant's unit unreadable or not installed, a served collection holding another number of points
+  than its state says: count drift, [D18](DECISIONS.md#d18)), or one of the five causes
   the update record and the build state add ([D12](DECISIONS.md#d12): the last code update `held`, `failed` or
   `rolled_back`, updates deferred for more than 4 days, a running build that has not stamped its state for 12
   hours), or a complete semantic index more than 2 days behind the snapshot served ([D15](DECISIONS.md#d15)), or a

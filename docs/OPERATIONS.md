@@ -33,7 +33,7 @@ The reference deployment, with the example addresses above:
 | Snapshots | NFS dataset `192.168.1.40:/mnt/tank/wikipedia-mirror` (a NAS), mounted on the Proxmox host and bind-mounted at `/mnt/wikipedia` |
 | Python | 3.13, built from source by the installer (Debian 12 ships 3.11) |
 | Users | `wikimirror` (API), `wikimirror-sync` (download, parse, index), `qdrant`, `root` |
-| Services | `wiki-mirror-qdrant`, `wiki-mirror` (API), `wiki-mirror-build` (oneshot), `wiki-mirror-maintain` (oneshot) |
+| Services | `wiki-mirror-qdrant`, `wiki-mirror` (API), `wiki-mirror-build` (oneshot), `wiki-mirror-maintain` (oneshot), `wiki-mirror-update` (oneshot, run by its timer), `wiki-mirror-embed` (oneshot, installed but not enabled: started by `wiki-mirror embed-now` and by `OnSuccess=` of the build unit) |
 | Timers | `wiki-mirror-build.timer` (monthly), `wiki-mirror-maintain.timer` (every 15 minutes, see [The maintenance job](#the-maintenance-job)), `wiki-mirror-update.timer` (nightly; opt-in, see [The nightly update](#the-nightly-update)) |
 
 ### Memory and disk guidance
@@ -469,7 +469,7 @@ for the 1st.
 
 The keyword index answers search alone until the semantic index exists. `wiki-mirror embed-now` embeds every passage
 through an Ollama-compatible embedding server into a second Qdrant collection, `wikipedia_semantic_<born>`. It takes
-about two days for the 41.6M passages (about three with Qdrant's search-graph build). The API reads the new collection only once the run is complete and a search
+about two days for the current snapshot's roughly 41.8M passages (about three with Qdrant's search-graph build). The API reads the new collection only once the run is complete and a search
 asks for `semantic` or `hybrid` ([Turning on semantic and hybrid search](#turning-on-semantic-and-hybrid-search)),
 so the API and the keyword index are untouched while it runs. It needs a finished keyword build first (it embeds the store
 that build serves), and the run stops with "there is no lexical collection to embed from" if there is none.
@@ -506,7 +506,7 @@ node, or an Ollama-compatible cluster behind one URL. Either way the work runs o
    * No key file is needed.
 
    **For Ollama on this box**, use `embedding_url: http://127.0.0.1:11434` and leave the embedding pair out of
-   `site.env`: the firewall already admits loopback. Do this only with a GPU. On the CPU, 41.6M passages take weeks.
+   `site.env`: the firewall already admits loopback. Do this only with a GPU. On the CPU, about 41.8M passages take weeks.
 
 Ollama unloads a model after five idle minutes (`OLLAMA_KEEP_ALIVE`). A continuous run keeps it loaded. After a
 pause, the first requests wait while it loads again, which the run's retries absorb.
@@ -1218,7 +1218,7 @@ A run in which Qdrant does not answer records `collections: []`, and a collectio
 ### When a settings change waits
 
 A change to where the graph or the binary copy lives makes Qdrant rebuild every segment's graph in the background:
-hours of background work on 41.6M passages, mostly disk reads and writes, with the keyword index still serving and no
+hours of background work on about 41.8M passages, mostly disk reads and writes, with the keyword index still serving and no
 embeddings redone. A change of the segment size cap is a rebuild too, because the merges it sets off rewrite every
 segment (a change of the thread count alone does not rebuild). So the job applies a settings change only
 when all of these hold, and otherwise leaves it and says why in the record, trying again 15 minutes later:
@@ -1356,7 +1356,7 @@ UTC; the 2nd gives a day of margin. `Persistent=true` runs a missed build at the
 notification when a build fails: health turns `degraded` and a monitor that polls it tells you.
 
 **The first unattended run, 2026-11-02, failed, and nobody saw it for 25 days.** It ran 17.7 hours and had indexed
-31.1M of 41.6M passages when Qdrant was killed for memory: the container then had 16 GB, and Qdrant held the serving
+31.1M of the 41.6M passages of that first (October) build when Qdrant was killed for memory: the container then had 16 GB, and Qdrant held the serving
 keyword index, the semantic index and the new keyword index at once. The build unit had `Requires=` on Qdrant, so
 each automatic Qdrant restart stopped the build and started it again at once, skipping `RestartSec`; six crashes in
 nine minutes spent the day's six starts and systemd gave up. Killed by a signal, the build never wrote `failed`; after
@@ -1621,16 +1621,18 @@ dedicated, deleting the container or VM is simpler and removes the firewall too.
 
    ```bash
    # systemctl disable --now wiki-mirror-update.timer wiki-mirror-build.timer wiki-mirror-maintain.timer
-   # systemctl disable --now wiki-mirror.service wiki-mirror-build.service wiki-mirror-update.service wiki-mirror-maintain.service wiki-mirror-qdrant.service
+   # systemctl disable --now wiki-mirror.service wiki-mirror-build.service wiki-mirror-update.service wiki-mirror-maintain.service wiki-mirror-embed.service wiki-mirror-qdrant.service
    ```
 
-   (`wiki-mirror-build.service`, `wiki-mirror-update.service` and `wiki-mirror-maintain.service` are oneshots; a
-   "not loaded" message for an idle one is fine.)
+   (`wiki-mirror-build.service`, `wiki-mirror-update.service`, `wiki-mirror-maintain.service` and
+   `wiki-mirror-embed.service` are oneshots, and the embed unit is installed but never enabled; a "not loaded" or
+   "no installation config" message for an idle one is fine.)
 2. **Remove the unit files:**
 
    ```bash
    # rm /etc/systemd/system/wiki-mirror.service /etc/systemd/system/wiki-mirror-qdrant.service
    # rm /etc/systemd/system/wiki-mirror-build.service /etc/systemd/system/wiki-mirror-build.timer
+   # rm /etc/systemd/system/wiki-mirror-embed.service
    # rm /etc/systemd/system/wiki-mirror-update.service /etc/systemd/system/wiki-mirror-update.timer
    # rm /etc/systemd/system/wiki-mirror-maintain.service /etc/systemd/system/wiki-mirror-maintain.timer
    # systemctl daemon-reload

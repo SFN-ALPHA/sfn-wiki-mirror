@@ -214,7 +214,7 @@ for the server's bookkeeping and query latency, not speed. The build plan uses 8
   Do not raise it.
 * The 2026-10-19 evaluation sample ran at 145 texts/s; the whole snapshot (about 30 billion characters) embeds
   in roughly 42 hours as 41.6M short passages.
-* bge-m3 is the same F16 digest on all four nodes, but Ollama versions differ (0.40.1, 0.35.1, 0.35.1, 0.40.3).
+* bge-m3 is the same F16 digest on all four nodes, but Ollama versions differ (a range from 0.35 to 0.40).
   The canary shows identical vectors anyway; run it again after any node upgrade.
 
 ## Rerunning

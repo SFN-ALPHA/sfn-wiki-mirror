@@ -1,6 +1,6 @@
 # Roadmap
 
-**Audience:** whoever plans the next piece of work. Status as of 2026-12-04. The phase names (W0 to W3) come from
+**Audience:** whoever plans the next piece of work. Status as of 2026-12-09. The phase names (W0 to W3) come from
 [DESIGN.md §7](DESIGN.md#7-phases) and [§12.8](DESIGN.md#128-phases-and-measurements); the decisions are in
 [DECISIONS.md](DECISIONS.md).
 
@@ -393,8 +393,9 @@ while it is optimized. The pin is now 1.12.6 (`deploy/install.sh`; the box is mo
 version](OPERATIONS.md#changing-qdrants-version)). `wiki-mirror embed-now --repair [--dry-run]` sweeps the whole
 collection by point id and brings it back to the applied snapshot's store in hours, where the only way out had been
 `--full` (three days), and the maintenance job takes exact counts so that health says `degraded` on a mismatch within
-the day. **Not yet measured on the box:** the repair's duration (estimated at two to three hours), and the upgrade
-itself, which the operator runs.
+the day. **Done on the box, 2026-12-09:** Qdrant was moved to 1.12.6 by replacing the binary by hand, then the repair
+ran about 2 hours (22:17 to 00:18, about 1,000 pages/s), deleted 3,771 points and re-embedded 2,345; the semantic count
+then equalled the expected 41,848,746 and health returned to `ok`.
 
 **Plan corrections (2026-11-28) and what was built (2026-11-29):**
 
