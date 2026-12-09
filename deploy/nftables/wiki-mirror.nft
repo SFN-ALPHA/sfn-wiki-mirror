@@ -31,7 +31,7 @@
 #                              rotating S3 addresses the chunk downloads redirect to; the
 #                              private and shared blocks, which hold the LAN, are excluded)
 #                              and, when site.env names one, the embedding server (the
-#                              planned semantic index).
+#                              semantic index's embedding run).
 #             root             tcp 80/443 anywhere (PyPI, python.org, GitHub releases),
 #                              git-over-SSH to GitHub's published ranges (set github_git),
 #                              and the DHCP lease renewal to the LAN (this box is
@@ -80,7 +80,8 @@
 # **Lockout safety.** Established flows are accepted first, so the SSH session that applies
 # this file survives; new SSH is accepted from the LAN (LAN_CIDR in site.env) by a rule above
 # the final drop. A LAN_CIDR that does not contain your workstation therefore refuses every NEW
-# connection from it once applied; the installer checks only that the resolver is inside it.
+# connection from it once applied. The installer refuses a LAN_CIDR that does not contain this
+# box, the SSH session running it, or the resolver, but it cannot know every other workstation.
 # If a mistake ever does lock the LAN out: from the Proxmox host, `pct enter <ctid>`, then
 # `nft flush ruleset`. The container console never depends on this ruleset.
 #
@@ -113,8 +114,8 @@ table inet wiki_mirror {
     define LAN_V4 = @LAN_CIDR@
 
     # >>> embedding-server
-    # The Ollama-compatible embedding server, for the planned semantic index (docs/DESIGN.md
-    # section 5). Present only when site.env names one (see the header); the two egress rules that
+    # The Ollama-compatible embedding server, for the semantic index's embedding run and the API's
+    # semantic and hybrid searches (D10). Present only when site.env names one (see the header); the two egress rules that
     # use these (the API's and the build user's) are between the same markers in the output chain.
     define EMBEDDING_V4 = @EMBEDDING_HOST@
     define EMBEDDING_PORT = @EMBEDDING_PORT@
