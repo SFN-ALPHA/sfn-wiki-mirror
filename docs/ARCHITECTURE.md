@@ -109,8 +109,9 @@ anything. It is not part of `build`.
   store of the applied snapshot, settings that differ from the collection's, a keyword index older than the semantic
   one, or a verify that failed twice. The message
   names the way out, usually `embed --full`.
-* **Runs unattended** after each successful monthly build since 2026-12-03 ([D15](DECISIONS.md#d15)). Hybrid search is
-  built, but is not the default (see "Search modes" below).
+* **Runs unattended** after each successful monthly build ([D15](DECISIONS.md#d15)). Which search mode is the default,
+  and how far the catch-up has been exercised on the box: [ROADMAP.md](ROADMAP.md#where-it-is-now) (see also "Search
+  modes" below).
 
 The operator's view is in [OPERATIONS.md](OPERATIONS.md#the-semantic-index-w2-the-first-embedding-run); the design in
 [DESIGN.md §12.5](DESIGN.md#125-first-semantic-build-w2).
@@ -233,7 +234,7 @@ served store's, it was cut by this code's chunker, `embedding_url` is set and Qd
 (for about 1 to 2 hours after a catch-up there are more; a `red` one is never paired; it is re-judged on every look and
 pairs by itself, [D17](DECISIONS.md#d17)). Otherwise `semantic` and `hybrid` are unavailable with one plain reason
 (health shows it), and `lexical` carries on. After a monthly build this is the normal state until the semantic
-catch-up ([ROADMAP.md](ROADMAP.md#the-semantic-catch-up), built; it starts by itself after each build, D15): the lexical index moves to the
+catch-up ([ROADMAP.md](ROADMAP.md#the-semantic-catch-up); it starts by itself after each build, D15): the lexical index moves to the
 new snapshot at once, and the semantic one stays on the old. While the catch-up runs the reason says so, whichever
 snapshot is served, because its points hold both months.
 

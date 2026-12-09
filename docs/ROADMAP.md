@@ -1,8 +1,26 @@
 # Roadmap
 
-**Audience:** whoever plans the next piece of work. Status as of 2026-12-09. The phase names (W0 to W3) come from
+**Audience:** whoever plans the next piece of work. This is the one place that says where the build is now; the other
+documents link here and do not restate it. The phase names (W0 to W3) come from
 [DESIGN.md §7](DESIGN.md#7-phases) and [§12.8](DESIGN.md#128-phases-and-measurements); the decisions are in
 [DECISIONS.md](DECISIONS.md).
+
+## Where it is now
+
+As of 2026-12-09.
+
+* **Served:** the snapshot of 2026-12-01, built unattended and served since 2026-12-02: about 7.27M articles
+  (7,270,257) and 41,848,744 passages. The semantic collection holds 41,848,746 points.
+* **Search:** keyword (`lexical`) search is live and the default. `semantic` and `hybrid` are built and opt-in
+  ([D10](DECISIONS.md#d10)); hybrid becomes the default after the golden-set fusion check.
+* **Catch-up:** the semantic catch-up ([D14](DECISIONS.md#d14)) starts by itself after each successful build
+  ([D15](DECISIONS.md#d15)); that automatic start is first exercised by the 2027-01-02 build. The build lowers
+  Qdrant's memory cap for its run and restores it afterwards ([D17](DECISIONS.md#d17)).
+* **Qdrant:** 1.12.6 since 2026-12-09. The repair (`embed-now --repair`, [D18](DECISIONS.md#d18)) ran about 2 hours
+  the same day; the count is back to the expected one and health is `ok`.
+* **Not built:** the rest of W3 (carry-forward parse, validation, the keyword in-place apply, the audit), the
+  golden-set check at full scale, the fusion-weight check and the focused snippet.
+* **Next:** the web reader with a search lab, then article annotations (the table and sections below).
 
 | Phase | What | Status |
 |---|---|---|

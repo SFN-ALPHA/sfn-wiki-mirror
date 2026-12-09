@@ -1,14 +1,7 @@
 # Design: a local, searchable, regularly synced English Wikipedia
 
-**Status (2026-12-09).** Built and running: the download, parse, article store, keyword index, HTTP API and MCP
-server, the nightly self-update, and the monthly build (the December snapshot of 2026-12-01 has been served since
-2026-12-02: 7,270,257 articles, 41,848,744 passages). The semantic index (W2) is built and its search modes are
-opt-in; hybrid is not the default. Of the in-place monthly update (W3), the semantic half, the catch-up (D14), is
-built and starts by itself after each successful build (D15; unattended since 2026-12-03, and that automatic start
-is first exercised by the build of 2027-01-02). A build lowers Qdrant's memory cap for its run and restores it (D17),
-and `embed-now --repair` (D18) brought the semantic collection back to its expected count on 2026-12-09, on Qdrant
-1.12.6. The rest of W3 is designed, not built.
-[ROADMAP.md](ROADMAP.md) tracks them; [DECISIONS.md](DECISIONS.md) logs the decisions with their dates.
+What is built and what is next: [ROADMAP.md](ROADMAP.md#where-it-is-now). [DECISIONS.md](DECISIONS.md) logs the
+decisions with their dates.
 
 This is the design document: why it is built the way it is, with the measurements behind each choice.
 [ARCHITECTURE.md](ARCHITECTURE.md), [API.md](API.md), [MCP.md](MCP.md) and [OPERATIONS.md](OPERATIONS.md) describe
@@ -174,10 +167,7 @@ build-beside path, which remains the route for rare full rebuilds (section 12.7)
 
 W1 is useful without any embedding. W2 is the long one.
 
-**Status (2026-12-09).** W0 and W1 are done. W2 is built except its done-condition (the golden-set check, the
-fusion weights, making hybrid the default). W3 is partly built: its semantic half is the catch-up (section 12.6
-step 6, D14), which starts by itself after each successful build (D15) and is repaired in place by
-`embed-now --repair` (D18); [ROADMAP.md](ROADMAP.md) has the rest.
+What is built and what is next: [ROADMAP.md](ROADMAP.md#where-it-is-now).
 
 ## 8. Not in scope (now)
 
@@ -590,10 +580,7 @@ It runs at background priority on whichever nodes are awake, so a monthly update
 | **W2** | Sample measurements, the semantic build, hybrid search with (point id, hash) fusion | Hybrid live; golden set at least 90% top 5 |
 | **W3** | Carry-forward parse, validation, diff, both applies, switch-over and audit | Two monthly updates applied unattended; the audit passes; a changed article serves its new revision; measured churn recorded here |
 
-Status (2026-12-09): W1.5 done. W2 is built except its done-condition (the golden-set check, the fusion weights,
-hybrid as the default). W3 is partly built: its semantic apply is the catch-up (section 12.6 step 6, D14), started
-by itself after each successful build (D15) and repairable in place (D18); carry-forward parse, validation, the
-keyword apply and the audit are not built.
+What is built and what is next: [ROADMAP.md](ROADMAP.md#where-it-is-now).
 
 **W1.5 as built.** The store is schema 2 (`text_hash` column, `parser_version` in `meta`). The keyword collection is
 `wikipedia_lexical_<born>` behind the alias `wikipedia_lexical`. Its index state,
