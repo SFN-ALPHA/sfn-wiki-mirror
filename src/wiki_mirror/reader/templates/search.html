@@ -1,0 +1,60 @@
+{#
+Search results: mode tabs, then one entry per article, or why there are none.
+
+How it fits: rendered by `reader.pages` for GET /reader/search with `query`, `mode`, `modes`,
+`results`, `unavailable` (the reason a mode cannot be served, or None) and `fulltext_url`.
+Design pointer: docs/ROADMAP.md "The reader".
+
+Constraints: titles, sections and snippets are Wikipedia's text and reach the page only as
+escaped variables. When `unavailable` is set there are no results, by design.
+-#}
+{% extends "base.html" %}
+{% block title %}Search results{% endblock %}
+{% block content %}
+<div class="search-page">
+  <h1>Search results</h1>
+  <nav class="mode-tabs" aria-label="Search mode">
+    <ul>
+      {% for item in modes %}
+      <li>
+        <a href="{{ item.url }}"{% if item.current %} aria-current="page"{% endif %}>{{ item.label }}{% if not item.available %} <span class="muted">(unavailable)</span>{% endif %}</a>
+      </li>
+      {% endfor %}
+    </ul>
+  </nav>
+  {% if fulltext_url %}
+  <p><a href="{{ fulltext_url }}">Search for pages containing “{{ query }}”</a></p>
+  {% endif %}
+  {% if unavailable %}
+  <div class="alert" role="alert">
+    <p><strong>This search mode is unavailable:</strong> {{ unavailable }}.</p>
+    <p>Choose another mode above to search now.</p>
+  </div>
+  {% elif results %}
+  <ol class="results">
+    {% for result in results %}
+    <li class="result">
+      <h2 class="result-title">
+        <a href="{{ result.url }}">{{ result.title }}</a>
+        {% if result.disambiguation %}<span class="tag">disambiguation</span>{% endif %}
+
+      </h2>
+      {% if result.section %}
+      <p class="result-section">{{ result.section }}</p>
+      {% endif %}
+      <p class="result-snippet">{{ result.snippet }}</p>
+      <p class="result-score">score {{ "%.3f"|format(result.score) }}</p>
+    </li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <p>No results for “{{ query }}”.</p>
+  <p>Try another search mode:</p>
+  <ul>
+    {% for item in modes if not item.current %}
+    <li><a href="{{ item.url }}">{{ item.label }}</a>{% if not item.available %} <span class="muted">(unavailable now)</span>{% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</div>
+{% endblock %}

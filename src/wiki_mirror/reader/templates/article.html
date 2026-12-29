@@ -1,0 +1,133 @@
+{#
+One article, laid out as Wikipedia's: contents at the side, title, infobox beside the lead.
+
+How it fits: rendered by `reader.pages` for GET /reader/wiki/<Title> with `article`
+(`records.Article`), `body` (`reader.article.ArticleBody`), `redirected_from`, `snapshot` and
+`revision_url`.
+Design pointer: docs/ROADMAP.md "The reader".
+
+Constraints: every string is Wikipedia's and reaches the page only as an escaped variable. The
+contents appear twice, a sidebar for wide screens and a <details> for narrow ones, because
+without script a <details> cannot be open at one width and closed at another; the stylesheet
+shows exactly one.
+-#}
+{% extends "base.html" %}
+{% block title %}{{ article.title }}{% endblock %}
+
+{% macro toc_list(entries) %}
+<ul>
+  {% for entry in entries %}
+  <li>
+    <a href="#{{ entry.anchor }}">{{ entry.text }}</a>
+    {% if entry.children %}
+    {{ toc_list(entry.children) }}
+    {% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% endmacro %}
+
+{% macro show(block) %}
+{% if block.kind == "heading" %}
+<h{{ block.level }} id="{{ block.anchor }}">{{ block.text }}</h{{ block.level }}>
+{% elif block.kind == "list" %}
+<ul>
+  {% for item in block.items %}
+  <li>{{ item }}</li>
+  {% endfor %}
+</ul>
+{% elif block.kind == "figure" %}
+<figure class="figure-caption"><figcaption>{{ block.caption }}</figcaption></figure>
+{% elif block.kind == "table" %}
+<div class="table-scroll">
+  <table class="wikitable">
+    {% if block.caption %}
+    <caption>{{ block.caption }}</caption>
+    {% endif %}
+    {% if block.header %}
+    <thead>
+      <tr>
+        {% for cell in block.header %}
+        <th scope="col"{% if block.header|length == 1 and block.columns > 1 %} colspan="{{ block.columns }}"{% endif %}>{{ cell }}</th>
+        {% endfor %}
+      </tr>
+    </thead>
+    {% endif %}
+    <tbody>
+      {% for row in block.rows %}
+      <tr>
+        {% for cell in row %}
+        <td{% if row|length == 1 and block.columns > 1 %} colspan="{{ block.columns }}"{% endif %}>{{ cell }}</td>
+        {% endfor %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% if block.truncation %}
+<p class="table-note">({{ block.truncation }})</p>
+{% endif %}
+{% else %}
+<p>{{ block.text }}</p>
+{% endif %}
+{% endmacro %}
+
+{% block content %}
+<div class="article-layout{% if body.contents %} has-toc{% endif %}">
+  {% if body.contents %}
+  <nav class="toc toc-side" aria-label="Contents">
+    <p class="toc-title">Contents</p>
+    {{ toc_list(body.contents) }}
+  </nav>
+  <nav class="toc toc-inline" aria-label="Contents">
+    <details>
+      <summary>Contents</summary>
+      {{ toc_list(body.contents) }}
+    </details>
+  </nav>
+  {% endif %}
+  <article class="article">
+    <header class="article-header">
+      <h1>{{ article.title }}</h1>
+      <p class="tagline">From Wikipedia, the free encyclopedia</p>
+      {% if redirected_from %}
+      <p class="redirected">Redirected from {{ redirected_from }}</p>
+      {% endif %}
+    </header>
+    {% if article.is_disambiguation %}
+    <p class="note">This is a disambiguation page: it lists the articles a title can refer to.</p>
+    {% endif %}
+    {% if body.infobox %}
+    {# The id is the anchor `reader.article` reserves for a search result in the infobox. #}
+    <table class="infobox" id="Infobox" aria-label="Infobox">
+      <tbody>
+        {% for row in body.infobox.rows %}
+        <tr>
+          {% if row.label is none %}
+          <th class="infobox-title" colspan="2" scope="colgroup">{{ row.value }}</th>
+          {% else %}
+          <th scope="row">{{ row.label }}</th>
+          <td>{{ row.value }}</td>
+          {% endif %}
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+    {% for block in body.lead %}
+    {{ show(block) }}
+    {% endfor %}
+    {% for block in body.sections %}
+    {{ show(block) }}
+    {% endfor %}
+    <footer class="article-footer">
+      <p>From Wikipedia, snapshot of {{ snapshot }}.</p>
+      <p><a href="{{ revision_url }}" rel="noreferrer noopener">View this revision on Wikipedia</a></p>
+      <p>Text is available under the {{ article.license }} licence.</p>
+      {% if article.categories %}
+      <p class="categories">Categories: {{ article.categories|join(" · ") }}</p>
+      {% endif %}
+    </footer>
+  </article>
+</div>
+{% endblock %}

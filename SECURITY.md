@@ -19,6 +19,7 @@ In scope:
 * **The API and the MCP server** (`/v1/wiki/*`, `/mcp`): authentication bypass, a way to read or write anything
   beyond the two read-only tools, a key or a key hash leaking, request-id or log injection, a denial of service
   that one client key can cause against the others.
+* **The web reader** (`/reader/*`): see its note below for what would count.
 * **The installer and the updater** (`deploy/install.sh`, `deploy/update.sh`): anything that lets a local or remote
   party get code run as root, or makes the installer apply a firewall or file it should have refused.
 * **The firewall** (`deploy/nftables/` and the site-file rendering): a way for the API user (`wikimirror`) to open
@@ -47,6 +48,16 @@ box already. A LAN host with a valid key can use the service by design.
   box itself is unchanged. A box with no embedding server in `site.env` has no such rule, and the API user is
   refused every connection that leaves the box, as before (loopback, which reaches Qdrant, is admitted for every
   user). The key is never in a log, an error message or a reply, and the question is never logged.
+* **The web reader signs a browser in with a client key** ([D19](docs/DECISIONS.md#d19)). The person pastes a key
+  made with `wiki-mirror key add`, and the browser keeps it in the `wm_reader` cookie (`HttpOnly`, `SameSite=Lax`,
+  `Path=/reader`, 30 days). The cookie is honoured on `/reader` paths only, the primary key is refused, and sign-in,
+  sign-out and `/reader/static/` are the only paths that need no key. Deliberately accepted: the service is plain HTTP,
+  so the cookie crosses the LAN in clear, as a bearer key does; it holds a full client key, which if stolen also works
+  as a bearer token on `/v1` and `/mcp`, which is why the reader should have a key of its own that can be revoked
+  alone; and browsers do not separate cookies by port, so another web service on the same hostname is sent the cookie
+  on its `/reader` paths. **Real findings** would be: reaching a route outside the reader with the cookie; reaching a
+  reader page other than sign-in and the static files with no key; markup from an article being executed or rendered
+  as markup; or `next` after sign-in sending a person outside the reader (an open redirect).
 * The nightly self-update is opt-in. A box that enables it runs whatever lands on its `main` branch as root; that
   is a documented trust decision, not a vulnerability by itself.
 

@@ -1,11 +1,14 @@
 """Qualifies the reader's form reading: fields, limits and refusals.
 
 Failure paths named here: a wrong content type, a declared length over the limit (refused before
-the body is read), a body longer than it declared, bytes that are not UTF-8 and too many fields;
-and no `FormError` repeats what was posted. See docs/ROADMAP.md "The reader".
+the body is read), a body longer than it declared, a client that goes away or stops sending
+mid-body, bytes that are not UTF-8 and too many fields; and no `FormError` repeats what was posted.
+See docs/ROADMAP.md "The reader".
 """
 
 from __future__ import annotations
+
+import asyncio
 
 import pytest
 from starlette.requests import Request
@@ -40,6 +43,48 @@ def _request(
 
     scope = {"type": "http", "method": "POST", "path": "/reader/sign-in", "headers": headers}
     return Request(scope, receive), reads
+
+
+def _interrupted_request(*messages: dict[str, object]) -> Request:
+    """A POST request that gets `messages` and then nothing more, ever."""
+    waiting = list(messages)
+    never = asyncio.Event()
+
+    async def receive() -> dict[str, object]:
+        if not waiting:
+            await never.wait()
+        return waiting.pop(0)
+
+    headers = [(b"content-type", _FORM.encode())]
+    scope = {"type": "http", "method": "POST", "path": "/reader/sign-in", "headers": headers}
+    return Request(scope, receive)
+
+
+#: A first piece of a body that says there is more to come.
+_FIRST_PIECE: dict[str, object] = {
+    "type": "http.request",
+    "body": b"key=s3cret-key-material",
+    "more_body": True,
+}
+
+
+@pytest.mark.asyncio
+async def test_read_form_client_that_goes_away_mid_body_is_refused_without_its_content() -> None:
+    request = _interrupted_request(_FIRST_PIECE, {"type": "http.disconnect"})
+    with pytest.raises(FormError, match="form was cut off") as caught:
+        await read_form(request)
+    assert "s3cret" not in str(caught.value)
+    assert caught.value.__suppress_context__
+
+
+@pytest.mark.asyncio
+async def test_read_form_body_that_stalls_is_refused_without_its_content() -> None:
+    # A timeout of zero expires at the first wait, so no real time passes.
+    request = _interrupted_request(_FIRST_PIECE)
+    with pytest.raises(FormError, match="form took too long") as caught:
+        await read_form(request, timeout=0)
+    assert "s3cret" not in str(caught.value)
+    assert caught.value.__suppress_context__
 
 
 @pytest.mark.asyncio

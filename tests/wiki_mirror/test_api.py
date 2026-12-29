@@ -22,6 +22,12 @@ test drives the route through every embedding failure that logs (busy, rejected,
 unreachable, breaker_open), with the key and the question in the fake server's own error text and
 every logger at DEBUG, and finds neither in a log line or a reply.
 
+The guard's one exception, the reader's cookie (docs/ROADMAP.md "The reader"): the cookie refused
+on every path outside `/reader`, under a root path that could remap one and when it holds the
+primary key, a browser without a key sent to sign in (401 for a write), a revoked key's cookie, a
+shadowing cookie, a write posted from another origin (403), no cookie value in any log line, and
+which paths need no key.
+
 See docs/DESIGN.md section 6.
 """
 
@@ -37,13 +43,17 @@ from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient, models
 from qdrant_client.http.exceptions import UnexpectedResponse
+from starlette.responses import PlainTextResponse
 from starlette.testclient import WebSocketDisconnect
+from starlette.types import Receive, Scope, Send
 
 from tests.fixtures.clock import FrozenClock
 from tests.fixtures.wiki_mirror_fakes import (
@@ -71,6 +81,7 @@ from wiki_mirror.api import (
     STALE_AFTER_DAYS,
     UPDATE_DEFERRED_DAYS,
     ServiceHealth,
+    _Guard,
     build_service,
     create_app,
 )
@@ -2784,3 +2795,534 @@ def test_health_a_stalled_repair_is_logged_once_when_it_starts_and_once_when_it_
     messages = [record.getMessage() for record in caplog.records]
     assert sum("a repair of the semantic index was started" in line for line in messages) == 1
     assert sum("the repair_pending cause of degraded has cleared" in line for line in messages) == 1
+
+
+# -- the guard and the reader's cookie --------------------------------------------------------
+
+def _add_probe(client: TestClient) -> None:
+    """Routes under `/reader/`: one answers with the client the guard set, one always raises."""
+
+    def probe(request: Request) -> dict[str, str]:
+        return {"client": request.state.client}
+
+    def crash() -> None:
+        raise RuntimeError("the probe failed")
+
+    client.app.add_api_route("/reader/probe", probe, methods=["GET", "HEAD", "POST", "PUT"])  # type: ignore[attr-defined]
+    client.app.add_api_route("/reader/crash", crash, methods=["GET"])  # type: ignore[attr-defined]
+    # To the front: the reader's own routes end with a catch-all for unknown reader addresses,
+    # which would otherwise answer for the two probes.
+    routes = client.app.router.routes  # type: ignore[attr-defined]
+    routes[:0] = [routes.pop(), routes.pop()]
+
+
+@dataclass
+class _ReaderApp:
+    """An app with the probe routes and a listed client, `browser`, that may sign a browser in."""
+
+    client: TestClient
+    key: str
+
+    @property
+    def cookie(self) -> dict[str, str]:
+        """The header a signed-in browser sends."""
+        return {"Cookie": f"wm_reader={self.key}"}
+
+
+@pytest.fixture
+def reader_app(app_factory: AppFactory, tmp_path: Path) -> _ReaderApp:
+    path = tmp_path / "clients.json"
+    key = add_client(path, "browser")
+    client, _ = app_factory(clients_file=path)
+    _add_probe(client)
+    return _ReaderApp(client, key)
+
+
+def _reader_client(app_factory: AppFactory) -> TestClient:
+    """An app over the test articles with the probe route."""
+    client, _ = app_factory()
+    _add_probe(client)
+    return client
+
+
+def test_api_reader_get_without_a_key_is_redirected_to_sign_in_with_next(
+    app_factory: AppFactory,
+) -> None:
+    response = _reader_client(app_factory).get("/reader/probe", follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["Location"] == "/reader/sign-in?next=%2Freader%2Fprobe"
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_api_reader_redirect_next_keeps_the_query_string_percent_encoded(
+    app_factory: AppFactory,
+) -> None:
+    response = _reader_client(app_factory).get(
+        "/reader/probe?q=a+b&mode=hybrid", follow_redirects=False
+    )
+    assert response.headers["Location"] == (
+        "/reader/sign-in?next=%2Freader%2Fprobe%3Fq%3Da%2Bb%26mode%3Dhybrid"
+    )
+
+
+def test_api_reader_redirect_next_re_encodes_a_path_the_server_decoded(
+    app_factory: AppFactory,
+) -> None:
+    response = _reader_client(app_factory).get(
+        "/reader/wiki/C%23%20%3F%25", follow_redirects=False
+    )
+    query = parse_qs(urlsplit(response.headers["Location"]).query)
+    assert query["next"] == ["/reader/wiki/C%23%20%3F%25"]
+
+
+@pytest.mark.parametrize("path", ["/reader", "/reader//evil.example", "/reader/a%5Cb/%2e%2e/c"])
+def test_api_reader_redirect_leaves_next_out_when_it_is_not_a_safe_location(
+    app_factory: AppFactory, path: str
+) -> None:
+    response = _reader_client(app_factory).get(path, follow_redirects=False)
+    assert (response.status_code, response.headers["Location"]) == (303, "/reader/sign-in")
+
+
+def test_api_reader_head_without_a_key_is_redirected_to_sign_in(app_factory: AppFactory) -> None:
+    response = _reader_client(app_factory).head("/reader/probe", follow_redirects=False)
+    assert response.status_code == 303
+
+
+def test_api_reader_redirect_is_logged_without_the_path_or_query(
+    app_factory: AppFactory, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = _reader_client(app_factory)
+    with caplog.at_level(logging.DEBUG, logger="wiki_mirror"):
+        client.get("/reader/wiki/Zeppelin?q=private-question", follow_redirects=False)
+    # The test client's own log line holds the URL, so only the service's records are read.
+    records = [record for record in caplog.records if record.name.startswith("wiki_mirror")]
+    assert [getattr(record, "event", None) for record in records] == ["reader_sign_in_required"]
+    logged = f"{records[0].getMessage()} {vars(records[0])}"
+    assert "Zeppelin" not in logged
+    assert "private-question" not in logged
+
+
+@pytest.mark.parametrize("method", ["post", "put"])
+def test_api_reader_write_without_a_key_is_the_json_401(
+    app_factory: AppFactory, method: str
+) -> None:
+    response = _reader_client(app_factory).request(method, "/reader/probe", follow_redirects=False)
+    assert response.status_code == 401
+    assert response.json() == {"error": "unauthorized", "detail": "invalid service token"}
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+    assert "Location" not in response.headers
+
+
+def test_api_valid_cookie_reaches_a_reader_route_as_its_client(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    key = add_client(tmp_path / "clients.json", "browser")
+    client, _, served = _keyed_app(tmp_path, frozen_clock)
+    _add_probe(client)
+    response = client.get("/reader/probe", headers={"Cookie": f"other=1; wm_reader={key}"})
+    served.close()
+    assert (response.status_code, response.json()) == (200, {"client": "browser"})
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("post", "/v1/wiki/search"),
+        ("get", "/v1/wiki/article?page_id=3"),
+        ("get", "/v1/wiki/health"),
+        ("get", "/v1/wiki/nothing-here"),
+        ("post", "/mcp"),
+        ("get", "/mcp"),
+    ],
+)
+def test_api_valid_cookie_is_refused_outside_the_reader(
+    reader_app: _ReaderApp, method: str, path: str
+) -> None:
+    body = {"query": "zeppelin"} if method == "post" else None
+    response = reader_app.client.request(
+        method, path, json=body, headers=reader_app.cookie, follow_redirects=False
+    )
+    assert response.status_code == 401
+    assert response.json()["error"] == "unauthorized"
+
+
+def test_api_primary_key_still_works_as_a_bearer_header_on_a_reader_route(
+    app_factory: AppFactory,
+) -> None:
+    response = _reader_client(app_factory).get("/reader/probe", headers=_AUTH)
+    assert (response.status_code, response.json()) == (200, {"client": "primary"})
+
+
+def test_api_valid_cookie_counts_on_a_reader_route_when_the_bearer_header_is_wrong(
+    reader_app: _ReaderApp,
+) -> None:
+    headers = {**reader_app.cookie, "Authorization": "Bearer " + "x" * 40}
+    response = reader_app.client.get("/reader/probe", headers=headers)
+    assert (response.status_code, response.json()) == (200, {"client": "browser"})
+
+
+@pytest.mark.parametrize(
+    "path", ["/readerx", "/reader.json", "/reader-x/probe", "/v1/reader/probe", "/Reader/probe"]
+)
+@pytest.mark.parametrize("signed_in", [False, True], ids=["no-key", "cookie"])
+def test_api_path_that_only_looks_like_the_reader_is_401_without_a_redirect(
+    reader_app: _ReaderApp, path: str, signed_in: bool
+) -> None:
+    headers = reader_app.cookie if signed_in else {}
+    response = reader_app.client.get(path, headers=headers, follow_redirects=False)
+    assert response.status_code == 401
+    assert "Location" not in response.headers
+
+
+def test_api_revoked_key_cookie_is_sent_to_sign_in_without_restarting(
+    tmp_path: Path, frozen_clock: FrozenClock
+) -> None:
+    path = tmp_path / "clients.json"
+    key = add_client(path, "browser")
+    client, _, served = _keyed_app(tmp_path, frozen_clock)
+    _add_probe(client)
+    headers = {"Cookie": f"wm_reader={key}"}
+    assert client.get("/reader/probe", headers=headers).status_code == 200
+    revoke_client(path, "browser")
+    frozen_clock.advance(RECHECK_SECONDS + 1)
+    after = client.get("/reader/probe", headers=headers, follow_redirects=False)
+    served.close()
+    assert after.status_code == 303
+    assert after.headers["Location"].startswith("/reader/sign-in")
+
+
+@pytest.mark.parametrize("path", ["/reader/sign-in", "/reader/static/x.css"])
+def test_api_sign_in_page_and_static_files_need_no_key(app_factory: AppFactory, path: str) -> None:
+    client, _ = app_factory()
+    response = client.get(path, follow_redirects=False)
+    assert response.status_code not in (303, 401)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/reader/",
+        "/reader/nothing-here",
+        "/reader/sign-in/more",
+        "/reader/static",
+    ],
+)
+def test_api_other_reader_path_without_a_key_is_sent_to_sign_in(
+    app_factory: AppFactory, path: str
+) -> None:
+    response = _reader_client(app_factory).get(path, follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["Location"].startswith("/reader/sign-in")
+
+
+def test_api_keyless_static_prefix_does_not_cover_a_dot_dot_path(app_factory: AppFactory) -> None:
+    client, _ = app_factory()
+    response = client.get("/reader/static/%2e%2e/probe", follow_redirects=False)
+    # No `next`: the `..` reached the guard as sent (a client that resolved it would have one).
+    assert (response.status_code, response.headers["Location"]) == (303, "/reader/sign-in")
+
+
+def test_guard_public_reader_path_without_a_key_is_let_through_as_nobody(tmp_path: Path) -> None:
+    async def echo(scope: Scope, receive: Receive, send: Send) -> None:
+        await PlainTextResponse(scope["state"]["client"])(scope, receive, send)
+
+    keys = ClientKeys(tmp_path / "clients.json", API_KEY)
+    response = TestClient(_Guard(echo, keys)).get("/reader/static/reader.css")
+    assert (response.status_code, response.text) == (200, "-")
+
+
+@pytest.mark.parametrize(("method", "status"), [("get", 303), ("post", 401)])
+def test_api_reader_refusal_carries_the_request_id(
+    app_factory: AppFactory, method: str, status: int
+) -> None:
+    response = _reader_client(app_factory).request(
+        method, "/reader/probe", headers={"X-Request-ID": "req-reader"}, follow_redirects=False
+    )
+    assert (response.status_code, response.headers["X-Request-ID"]) == (status, "req-reader")
+
+
+def test_api_cookie_is_refused_when_a_root_path_could_remap_a_reader_path(
+    reader_app: _ReaderApp,
+) -> None:
+    remapped = TestClient(reader_app.client.app, root_path="/reader")
+    path = "/reader/v1/wiki/health"
+    # The bearer request shows the remap is real: the router serves the health route there.
+    assert remapped.get(path, headers=_AUTH).status_code == 200
+    response = remapped.get(path, headers=reader_app.cookie, follow_redirects=False)
+    assert response.status_code == 401
+
+
+def test_api_keyless_path_under_a_root_path_named_for_the_static_files_is_401(
+    app_factory: AppFactory,
+) -> None:
+    client, _ = app_factory()
+    remapped = TestClient(client.app, root_path="/reader/static")
+    path = "/reader/static/v1/wiki/health"
+    assert remapped.get(path, headers=_AUTH).status_code == 200
+    assert remapped.get(path, follow_redirects=False).status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("path", "status"),
+    [
+        # Still reader paths to the router, which resolves no `..`: no route there.
+        ("/reader/%2e%2e/v1/wiki/health", 404),
+        ("/reader/static/%2e%2e/%2e%2e/v1/wiki/health", 404),
+        # Not a reader path at all, so the cookie is not read.
+        ("http://testserver//v1/wiki/health", 401),
+    ],
+)
+def test_api_cookie_never_reaches_the_health_route_by_a_reshaped_path(
+    reader_app: _ReaderApp, path: str, status: int
+) -> None:
+    response = reader_app.client.get(path, headers=reader_app.cookie, follow_redirects=False)
+    assert response.status_code == status
+    # Either the service's JSON error or one of the reader's own 404s; never the health report.
+    if response.headers["content-type"].startswith("application/json"):
+        assert set(response.json()) == {"error", "detail"}
+    else:
+        assert response.text == "Not found" or "Page not found" in response.text
+    # The path arrived as written: a client that had resolved it would get health here.
+    assert reader_app.client.get(path, headers=_AUTH).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://evil.example",
+        "http://testserver:8001",
+        "http://testserver.evil.example",
+        "null",
+        "http://[",
+        "",
+    ],
+)
+@pytest.mark.parametrize("path", ["/reader/sign-in", "/reader/sign-out", "/reader/probe"])
+def test_api_cross_site_post_to_the_reader_is_403_and_sets_no_cookie(
+    reader_app: _ReaderApp, path: str, origin: str
+) -> None:
+    headers = {**reader_app.cookie, "Origin": origin}
+    response = reader_app.client.post(
+        path, data={"key": reader_app.key}, headers=headers, follow_redirects=False
+    )
+    assert response.status_code == 403
+    assert response.json() == {"error": "forbidden", "detail": "cross-site request"}
+    assert "Set-Cookie" not in response.headers
+
+
+@pytest.mark.parametrize("origin", [None, "http://testserver", "http://TestServer"])
+@pytest.mark.parametrize(
+    ("path", "status"),
+    [("/reader/sign-in", 303), ("/reader/sign-out", 303), ("/reader/probe", 200)],
+)
+def test_api_same_origin_or_originless_post_to_the_reader_passes(
+    reader_app: _ReaderApp, path: str, status: int, origin: str | None
+) -> None:
+    headers = reader_app.cookie if origin is None else {**reader_app.cookie, "Origin": origin}
+    response = reader_app.client.post(
+        path, data={"key": reader_app.key}, headers=headers, follow_redirects=False
+    )
+    assert response.status_code == status
+
+
+@pytest.mark.parametrize("headers", [{}, _AUTH], ids=["no-key", "bearer"])
+def test_api_cross_site_write_is_refused_before_any_key_is_looked_at(
+    reader_app: _ReaderApp, headers: dict[str, str]
+) -> None:
+    response = reader_app.client.put(
+        "/reader/probe", headers={**headers, "Origin": "http://evil.example"}
+    )
+    assert response.status_code == 403
+
+
+def test_api_cross_site_get_of_the_reader_is_unaffected(reader_app: _ReaderApp) -> None:
+    headers = {**reader_app.cookie, "Origin": "http://evil.example"}
+    assert reader_app.client.get("/reader/probe", headers=headers).status_code == 200
+
+
+def test_api_origin_is_not_checked_outside_the_reader(reader_app: _ReaderApp) -> None:
+    response = reader_app.client.post(
+        "/v1/wiki/search",
+        json={"query": "zeppelin"},
+        headers={**_AUTH, "Origin": "http://evil.example"},
+    )
+    assert response.status_code == 200
+
+
+def test_api_cross_site_refusal_is_logged_with_the_request_id_only(
+    reader_app: _ReaderApp, caplog: pytest.LogCaptureFixture
+) -> None:
+    headers = {**reader_app.cookie, "Origin": "http://evil.example", "X-Request-ID": "req-x"}
+    with caplog.at_level(logging.DEBUG, logger="wiki_mirror"):
+        reader_app.client.post("/reader/probe", headers=headers)
+    records = [record for record in caplog.records if record.name.startswith("wiki_mirror")]
+    assert [(r.levelno, getattr(r, "event", None), r.getMessage()) for r in records] == [
+        (logging.WARNING, "reader_cross_site_refused", "cross-site request refused request=req-x")
+    ]
+    assert "evil.example" not in str(vars(records[0]))
+
+
+@pytest.mark.parametrize(
+    ("path", "status", "event"),
+    [("/reader/probe", 200, None), ("/reader/crash", 500, "error")],
+)
+def test_api_cookie_values_reach_no_log_record(
+    reader_app: _ReaderApp,
+    caplog: pytest.LogCaptureFixture,
+    path: str,
+    status: int,
+    event: str | None,
+) -> None:
+    rejected = "rejected-" + "r" * 40
+    both = {"Cookie": f"wm_reader={rejected}; wm_reader={reader_app.key}"}
+    with caplog.at_level(logging.DEBUG):
+        response = reader_app.client.get(path, headers=both)
+        reader_app.client.get(
+            path, headers={"Cookie": f"wm_reader={rejected}"}, follow_redirects=False
+        )
+    assert response.status_code == status
+    # The crash really was logged, traceback and all, so there was something to leak into.
+    assert event is None or any(getattr(r, "event", None) == event for r in caplog.records)
+    logged = caplog.text + "".join(str(vars(record)) for record in caplog.records)
+    assert rejected not in logged
+    assert reader_app.key not in logged
+
+
+@pytest.mark.parametrize(("shadowing", "status"), [(1, 200), (3, 200), (4, 303)])
+def test_api_shadowing_cookie_does_not_lock_the_reader_up_to_the_cap(
+    reader_app: _ReaderApp, shadowing: int, status: int
+) -> None:
+    pairs = [f"wm_reader=bad{n}" for n in range(shadowing)] + [f"wm_reader={reader_app.key}"]
+    response = reader_app.client.get(
+        "/reader/probe", headers={"Cookie": "; ".join(pairs)}, follow_redirects=False
+    )
+    assert response.status_code == status
+
+
+@pytest.mark.parametrize(("method", "status"), [("get", 303), ("post", 401)])
+def test_api_primary_key_in_a_cookie_counts_as_signed_out(
+    reader_app: _ReaderApp, method: str, status: int
+) -> None:
+    response = reader_app.client.request(
+        method,
+        "/reader/probe",
+        headers={"Cookie": f"wm_reader={API_KEY}"},
+        follow_redirects=False,
+    )
+    assert response.status_code == status
+
+
+def test_api_primary_cookie_does_not_hide_a_reader_cookie_behind_it(
+    reader_app: _ReaderApp,
+) -> None:
+    header = {"Cookie": f"wm_reader={API_KEY}; wm_reader={reader_app.key}"}
+    assert reader_app.client.get("/reader/probe", headers=header).json() == {"client": "browser"}
+
+
+# -- the reader's pages through the whole app --------------------------------------------------
+
+
+def _sign_in(app: _ReaderApp) -> None:
+    """Sign the test client's browser in; its cookie jar keeps the reader's cookie."""
+    response = app.client.post(
+        "/reader/sign-in", data={"key": app.key, "next": "/reader/"}, follow_redirects=False
+    )
+    assert (response.status_code, response.headers["location"]) == (303, "/reader/")
+
+
+def test_api_reader_signed_in_browser_searches_and_reads_through_the_guard(
+    reader_app: _ReaderApp,
+) -> None:
+    _sign_in(reader_app)
+    client = reader_app.client
+    assert client.get("/reader/").status_code == 200
+    go = client.get("/reader/search", params={"q": "Mercury"}, follow_redirects=False)
+    assert (go.status_code, go.headers["location"]) == (303, "/reader/wiki/Mercury")
+    article = client.get("/reader/wiki/Mercury")
+    assert article.status_code == 200
+    assert "Mercury is a planet." in article.text
+    results = client.get("/reader/search", params={"q": "zeppelins", "fulltext": "1"})
+    assert results.status_code == 200
+    assert 'href="/reader/wiki/Zeppelin' in results.text
+    assert client.get("/reader/settings").status_code == 200
+    assert client.get("/reader/lab", params={"q": "zeppelins"}).status_code == 200
+
+
+def test_api_reader_search_logs_the_signed_in_client_and_never_the_query(
+    reader_app: _ReaderApp, caplog: pytest.LogCaptureFixture
+) -> None:
+    _sign_in(reader_app)
+    with caplog.at_level(logging.DEBUG):
+        reader_app.client.get("/reader/search", params={"q": "zeppelins", "fulltext": "1"})
+    (record,) = [r for r in caplog.records if getattr(r, "event", "") == "reader_search"]
+    assert record.client == "browser"
+    assert "zeppelins" not in "\n".join(f"{r.getMessage()} {r.__dict__}" for r in caplog.records
+                                        if not r.name.startswith(("httpx", "httpcore")))
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/reader/", "/reader/search?q=Mercury", "/reader/wiki/Mercury", "/reader/lab",
+     "/reader/random", "/reader/settings", "/reader/nothing-here"],
+)
+def test_api_reader_page_without_a_key_is_sent_to_sign_in(
+    reader_app: _ReaderApp, path: str
+) -> None:
+    response = reader_app.client.get(path, follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"].startswith("/reader/sign-in")
+
+
+def test_api_reader_stylesheet_is_served_without_a_key(reader_app: _ReaderApp) -> None:
+    page = reader_app.client.get("/reader/sign-in")
+    assert 'href="/reader/static/reader.css"' in page.text
+    sheet = reader_app.client.get("/reader/static/reader.css")
+    assert sheet.status_code == 200
+    assert sheet.headers["content-type"] == "text/css; charset=utf-8"
+
+
+def test_api_reader_unknown_static_name_without_a_key_shows_nothing_of_the_reader(
+    reader_app: _ReaderApp,
+) -> None:
+    response = reader_app.client.get("/reader/static/pages.py")
+    assert (response.status_code, response.text) == (404, "Not found")
+
+
+def test_api_reader_unknown_address_signed_in_is_the_404_page_not_json(
+    reader_app: _ReaderApp,
+) -> None:
+    _sign_in(reader_app)
+    response = reader_app.client.get("/reader/nothing-here")
+    assert response.status_code == 404
+    assert response.headers["content-type"].startswith("text/html")
+    assert "Page not found" in response.text
+
+
+def test_api_reader_settings_post_saves_same_origin_and_refuses_another_site(
+    reader_app: _ReaderApp,
+) -> None:
+    _sign_in(reader_app)
+    form = {"theme": "dark", "text_size": "normal", "mode": "lexical", "results": "20"}
+    saved = reader_app.client.post(
+        "/reader/settings",
+        data=form,
+        headers={"Origin": "http://testserver"},
+        follow_redirects=False,
+    )
+    assert saved.status_code == 303
+    assert "wm_prefs=" in saved.headers["set-cookie"]
+    refused = reader_app.client.post(
+        "/reader/settings",
+        data=form,
+        headers={"Origin": "http://evil.example"},
+        follow_redirects=False,
+    )
+    assert (refused.status_code, refused.json()["error"]) == (403, "forbidden")
+    assert "set-cookie" not in refused.headers
+
+
+def test_api_reader_sign_out_ends_the_session(reader_app: _ReaderApp) -> None:
+    _sign_in(reader_app)
+    reader_app.client.post("/reader/sign-out", follow_redirects=False)
+    response = reader_app.client.get("/reader/", follow_redirects=False)
+    assert response.status_code == 303

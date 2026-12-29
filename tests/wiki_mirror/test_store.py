@@ -1007,3 +1007,27 @@ def test_readonly_store_is_usable_from_several_threads(
     finally:
         served.close()
     assert [article.page_id for article in titles if article] == list(range(1, 41))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("pick", "title"),
+    [(0.0, "Lowest"), (0.999999, "Highest"), (0.5, "Highest"), (0.05, "Middle")],
+    ids=["zero", "just_under_one", "gap_before_highest", "gap_before_middle"],
+)
+def test_random_title_pick_lands_on_the_first_article_at_or_after_it(
+    store: ArticleStore, pick: float, title: str
+) -> None:
+    store.add_many([_article(10, "Lowest"), _article(20, "Middle"), _article(100, "Highest")])
+    assert store.random_title(pick) == title
+
+
+@pytest.mark.unit
+def test_random_title_pick_past_the_range_wraps_to_the_first_article(store: ArticleStore) -> None:
+    store.add_many([_article(10, "Lowest"), _article(20, "Highest")])
+    assert store.random_title(1.0) == "Lowest"
+
+
+@pytest.mark.unit
+def test_random_title_on_an_empty_store_is_none(store: ArticleStore) -> None:
+    assert store.random_title(0.5) is None

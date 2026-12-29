@@ -1,0 +1,60 @@
+{#
+The search lab: one question through every search mode, in columns side by side.
+
+How it fits: rendered by `reader.pages` for GET /reader/lab with `query` and `columns` (empty
+until a question is asked). Each column has `label`, `milliseconds`, `error` (why it has no
+results, or None) and `results`, pairs of a result and the other modes that found its article.
+Design pointer: docs/ROADMAP.md "The reader".
+
+Constraints: titles, sections and snippets are Wikipedia's text and reach the page only as
+escaped variables.
+-#}
+{% extends "base.html" %}
+{% block title %}Search lab{% endblock %}
+{% block content %}
+<div class="lab-page">
+  <h1>Search lab</h1>
+  <p>Ask one question in keyword, semantic and hybrid search, and compare what each finds and how long it takes.</p>
+  <form class="search-form lab-form" role="search" action="/reader/lab" method="get">
+    <label class="visually-hidden" for="lab-q">Question for the search lab</label>
+    <input id="lab-q" type="search" name="q" value="{{ query }}" maxlength="500" placeholder="A question to compare" autocomplete="off">
+    <button type="submit">Compare</button>
+  </form>
+  {% if columns %}
+  <div class="lab-columns">
+    {% for column in columns %}
+    <section class="lab-column">
+      <h2>{{ column.label }}</h2>
+      <p class="muted">{{ "%.0f"|format(column.milliseconds) }} ms</p>
+      {% if column.error %}
+      <p class="alert">Unavailable: {{ column.error }}.</p>
+      {% elif column.results %}
+      <ol class="lab-results">
+        {% for result, also in column.results %}
+        <li class="result">
+          <h3 class="result-title"><a href="{{ result.url }}">{{ result.title }}</a></h3>
+          {% if result.section %}
+          <p class="result-section">{{ result.section }}</p>
+          {% endif %}
+          <p class="result-snippet">{{ result.snippet }}</p>
+          <p class="result-score">
+            score {{ "%.3f"|format(result.score) }}
+            {% if also %}
+            · also in
+            {% for label in also %}
+            <span class="tag">{{ label }}</span>
+            {% endfor %}
+            {% endif %}
+          </p>
+        </li>
+        {% endfor %}
+      </ol>
+      {% else %}
+      <p>No results.</p>
+      {% endif %}
+    </section>
+    {% endfor %}
+  </div>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,22 @@
+{#
+A page for a request the reader cannot answer.
+
+How it fits: rendered by `reader.pages` with `heading`, `message` and `link` (`(url, text)` or
+None), under the status the API would give.
+Design pointer: docs/ROADMAP.md "The reader".
+
+Constraints: `message` is a fixed sentence and never the offending input. `link`'s text may name
+the title asked for, escaped like any variable.
+-#}
+{% extends "base.html" %}
+{% block title %}{{ heading }}{% endblock %}
+{% block content %}
+<div class="error-page">
+  <h1>{{ heading }}</h1>
+  <p>{{ message }}</p>
+  {% if link %}
+  <p><a href="{{ link[0] }}">{{ link[1] }}</a></p>
+  {% endif %}
+  <p><a href="/reader/">Go to the main page</a></p>
+</div>
+{% endblock %}

@@ -17,7 +17,7 @@ monthly download, so queries never leave your network.
 |---|---|
 | Corpus | English Wikipedia, every article: about 7.3 million articles, 41.8 million passages |
 | Search | `lexical` (BM25-style), `semantic` (bge-m3 embeddings) or `hybrid` (both, fused), one result shape |
-| Interfaces | MCP (`wiki_search`, `wiki_read`) and a JSON HTTP API, one search path behind both |
+| Interfaces | MCP (`wiki_search`, `wiki_read`), a JSON HTTP API and a web reader for people, one search path behind all |
 | Speed | About 27 ms per keyword search, 0.4 to 0.7 s per semantic or hybrid search, 1 to 2 ms per article read |
 | Freshness | Rebuilt monthly from the snapshot Wikimedia publishes on the 1st |
 | Citations | Every result carries the revision id and a permanent `?oldid=` link to the text it was cut from |
@@ -59,9 +59,9 @@ the question. sfn-wiki-mirror is built for:
 - **Retrieval research.** The same corpus searchable by keyword, by meaning, or fused, in one result shape, makes a
   fixed testbed for comparing methods.
 
-**It is not** a Wikipedia viewer: there are no images and no rendered pages, it is English only, and the text is up
-to a month old. For browsing on a laptop or phone, [Kiwix](https://www.kiwix.org/) is the better tool
-([How it compares](#how-it-compares)).
+**It is not** a full Wikipedia viewer: its [web reader](#using-it) shows the stored text, with no images and no links
+between articles yet; it is English only, and the text is up to a month old. For browsing on a laptop or phone,
+[Kiwix](https://www.kiwix.org/) is the better tool ([How it compares](#how-it-compares)).
 
 ## How it works
 
@@ -308,6 +308,11 @@ curl -s -X POST http://<mirror-host>:8300/v1/wiki/search \
 Wikipedia text is untrusted input, and every reply labels it so; an agent should treat it as data, never as
 instructions.
 
+**From a browser.** Open `http://<mirror-host>:8300/reader/` to search and read, compare the three search modes in the
+search lab, and see the mirror's status. Make a key for it with `wiki-mirror key add reader` and paste it at sign-in
+(the primary key is refused). Article pages are built from the stored text; links, references and images are planned
+([the roadmap](docs/ROADMAP.md#the-reader)). Setup: [docs/OPERATIONS.md](docs/OPERATIONS.md#the-reader).
+
 ## Running it
 
 Everything runs as a systemd unit, and one command, run as root on the host, covers day-to-day operation:
@@ -378,7 +383,8 @@ right passage matters, and so does citing exactly what was read. ZIM sizes are f
 | Keyword search | Production; the default mode |
 | Semantic and hybrid search | Built and opt-in per request; kept current each month by the automatic catch-up |
 | Monthly rebuild | Unattended since December 2026 |
-| Next | Hybrid as the default once a golden-set fusion check passes; a web reader with a search lab that runs one question through all three modes side by side; article annotations (links, references, infoboxes, tables) |
+| Web reader | Search, article pages from the stored text, and a search lab comparing all three modes |
+| Next | Hybrid as the default once a golden-set fusion check passes; reader pages from the real article HTML (links, references, tables), then images |
 
 The current snapshot, what is built, and what is next and why: [docs/ROADMAP.md](docs/ROADMAP.md). Release notes:
 [CHANGELOG.md](CHANGELOG.md).
@@ -388,8 +394,10 @@ The current snapshot, what is built, and what is next and why: [docs/ROADMAP.md]
 - **Separate users, separate powers.** The builder reaches the internet but listens on no port. The server listens
   but cannot reach the internet, except to embed a question on your embedding server with a key of its own.
 - **Default-deny firewall** in both directions, with egress decided per Unix user. Qdrant listens on loopback only.
-- **Per-client keys.** Every request, health included, needs a revocable key. Keys are stored only as SHA-256 hashes
-  and compared in constant time.
+- **Per-client keys.** Every request, health included, needs a key; the only exceptions are the web reader's sign-in
+  page, sign-out and stylesheet. Each client has its own revocable key, and a browser signs in with one of those,
+  never the primary key ([D19](docs/DECISIONS.md#d19)). Keys are stored only as SHA-256 hashes and compared in
+  constant time.
 - **Pinned supply chain.** Python and Qdrant are verified by checksum, and Python dependencies are installed from
   wheels at exact versions.
 - **Privacy.** Query text is never logged, and Wikipedia text is labelled untrusted in every reply.
@@ -403,8 +411,8 @@ Report a vulnerability privately: [SECURITY.md](SECURITY.md). The full posture:
 | Document | For | Contents |
 |---|---|---|
 | [docs/MCP.md](docs/MCP.md) | Agent builders | The two tools, their schemas, replies and errors, client setup |
-| [docs/API.md](docs/API.md) | Client authors | Endpoints, search modes, replies, errors, health, keys, limits, citing |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Whoever runs the host | Install, commands, builds, the embedding run and catch-up, updates, alerts, failure recovery, uninstall |
+| [docs/API.md](docs/API.md) | Client authors | Endpoints, search modes, replies, errors, health, keys, the web reader's routes, limits, citing |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Whoever runs the host | Install, commands, the web reader, builds, the embedding run and catch-up, updates, alerts, failure recovery, uninstall |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Anyone choosing or tuning hardware | Per stage: the bottleneck, what was measured, what to tune first |
 | [docs/SIZING.md](docs/SIZING.md) | Anyone planning hardware | Data and store sizes, memory, embedding arithmetic |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Engineers | Components, data layout, collections, search modes, security posture |

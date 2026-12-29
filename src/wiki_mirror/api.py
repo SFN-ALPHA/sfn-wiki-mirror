@@ -10,11 +10,13 @@ semantic question (`query_embed`, docs/DECISIONS.md D10).
 
 Non-obvious constraints:
 
-* **Every route needs a key, including unknown paths and `/mcp`.** Authentication is a pure ASGI
-  middleware (`_Guard`), so an unauthenticated caller cannot even learn which paths exist, and it
-  runs before request validation. The key is the primary key (`WIKI_MIRROR_API_KEY`, client
-  `primary`) or one in the live clients file (`keys.ClientKeys`: hashed, compared in constant time,
-  re-read when the file changes, so a key added or revoked works at once without a restart).
+* **Every route needs a key, including unknown paths and `/mcp`,** except the reader's sign-in
+  page, sign-out and static files; on `/reader` paths the key may also come in the reader's cookie
+  (`_Guard`). Authentication is a pure ASGI middleware (`_Guard`), so an unauthenticated caller
+  cannot even learn which paths exist, and it runs before request validation. The key is the
+  primary key (`WIKI_MIRROR_API_KEY`, client `primary`; never accepted from the cookie) or one in
+  the live clients file (`keys.ClientKeys`: hashed, compared in constant time, re-read when the
+  file changes, so a key added or revoked works at once without a restart).
   The matched client name is on `request.state.client` and in every log line of the request.
   It is *not* `BaseHTTPMiddleware`: that wraps the response body in a second task and stream,
   which is the wrong thing to put in front of a transport that owns its own tasks and streaming.
@@ -128,6 +130,15 @@ from wiki_mirror.maintenance_record import (
     record_as_dict,
 )
 from wiki_mirror.mcp_server import MCP_PATH, build_mcp_door
+from wiki_mirror.reader.auth import (
+    build_auth_router,
+    client_from_cookie,
+    is_cross_site,
+    is_public_path,
+    is_reader_path,
+    sign_in_redirect,
+)
+from wiki_mirror.reader.pages import build_pages_router
 from wiki_mirror.records import MAX_PAGE_ID
 from wiki_mirror.search import SearchMode, SemanticUnavailableError, reply_as_dict
 from wiki_mirror.serving import ServedSnapshot, Serving
@@ -852,6 +863,14 @@ class _Guard:
     exception that escaped a route into a logged JSON 500 so the caller never parses a
     traceback page.
 
+    The key comes as `Authorization: Bearer`. On a reader path (`/reader` and below) it may come
+    in the reader's cookie instead, which is not read on any other path and never signs in as the
+    primary client (`reader.auth`). There too sign-in, sign-out and the static files are let
+    through with no key, as client `-`, and a `GET` or `HEAD` of anything else without one is sent
+    to sign in rather than refused. Any other method on a reader path whose `Origin` is not this
+    service is refused (403) before a key is looked at: the browser would add the person's cookie
+    to another page's post, and sign-in needs no cookie at all.
+
     Only two scope types get past it: `http`, authenticated as above, and `lifespan`, which the
     server needs to start and stop the app (it carries no client). Any other type - a websocket,
     or one a later ASGI revision adds - is refused: this service has no such routes, and a scope
@@ -887,8 +906,47 @@ class _Guard:
                 MutableHeaders(scope=message)["X-Request-ID"] = request_id
             await send(message)
 
+        path: str = scope["path"]
+        # The cookie and the keyless paths are for the reader alone. They are judged on
+        # `scope["path"]`, which is what the router matches only while no root path is set: with
+        # one, a `/reader/...` path can route to `/v1/...`, so only the bearer header counts then.
+        reader = not scope.get("root_path") and is_reader_path(path)
+        if (
+            reader
+            and scope["method"] not in ("GET", "HEAD")
+            and is_cross_site(headers.get("origin"), headers.get("host", ""))
+        ):
+            logger.warning(
+                "cross-site request refused request=%s",
+                request_id,
+                extra={
+                    "component": "api",
+                    "event": "reader_cross_site_refused",
+                    "request_id": request_id,
+                },
+            )
+            await _error(403, "forbidden", "cross-site request")(scope, receive, stamped_send)
+            return
         client = self._client_of(headers.get("authorization", ""))
+        if client is None and reader:
+            client = client_from_cookie(self._keys, headers.get("cookie", ""))
+            if client is None and is_public_path(path):
+                client = "-"  # sign-in, sign-out and static files: let in, as nobody
         if client is None:
+            if reader and scope["method"] in ("GET", "HEAD"):
+                # A person following a link. Neither path nor query is logged: they hold a title
+                # or a question.
+                logger.info(
+                    "sign-in required request=%s",
+                    request_id,
+                    extra={
+                        "component": "api",
+                        "event": "reader_sign_in_required",
+                        "request_id": request_id,
+                    },
+                )
+                await sign_in_redirect(path, scope["query_string"])(scope, receive, stamped_send)
+                return
             logger.warning(
                 "unauthorized request=%s",
                 request_id,
@@ -994,6 +1052,9 @@ def create_app(
         lifespan=lifespan,
     )
     app.add_middleware(_Guard, keys=client_keys)
+    app.include_router(build_auth_router(client_keys))
+    # After the sign-in routes: the pages end with a catch-all for unknown reader addresses.
+    app.include_router(build_pages_router(served, health_source))
     # A route to the SDK's ASGI endpoint, not `mount`: a mount at `/mcp` redirects `/mcp` to
     # `/mcp/`, which an MCP client configured with the bare URL should never have to follow.
     app.router.routes.append(Route(MCP_PATH, endpoint=door.app, include_in_schema=False))

@@ -1,0 +1,47 @@
+{#
+The frame of every reader page: head, skip link, header bar (navigation and search box), <main>.
+
+How it fits: the other templates extend it; `reader.pages` renders them, always with `prefs`
+(`reader.prefs.Prefs`), whose theme and text size become attributes the stylesheet keys on.
+Design pointer: docs/ROADMAP.md "The reader".
+
+Constraints: no script, no inline style (the Content-Security-Policy would ignore them). `query`
+and `mode` are optional here, so a page with no search of its own need not pass them. "Go" must
+stay the first submit button, which is the one Enter presses.
+-#}
+<!doctype html>
+<html lang="en"{% if prefs.theme != "auto" %} data-theme="{{ prefs.theme }}"{% endif %}{% if prefs.text_size != "normal" %} data-text="{{ prefs.text_size }}"{% endif %}>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Main page{% endblock %} - Wikipedia (local mirror)</title>
+<link rel="stylesheet" href="/reader/static/reader.css">
+</head>
+<body>
+<a class="skip-link" href="#reader-content">Skip to content</a>
+<header class="site-header">
+  <a class="wordmark" href="/reader/">
+    <span class="wordmark-name">Wikipedia</span>
+    <span class="wordmark-note">local mirror</span>
+  </a>
+  <form class="search-form header-search" role="search" action="/reader/search" method="get">
+    <label class="visually-hidden" for="header-q">Search Wikipedia</label>
+    <input id="header-q" type="search" name="q" value="{{ query|default('') }}" maxlength="500" placeholder="Search Wikipedia" autocomplete="off">
+    {# Only a search page names its mode; elsewhere the browser's preference applies. #}
+    {% if mode is defined %}
+    <input type="hidden" name="mode" value="{{ mode }}">
+    {% endif %}
+    <button type="submit">Go</button>
+    <button type="submit" name="fulltext" value="1">Search</button>
+  </form>
+  <nav class="site-nav" aria-label="Reader">
+    <a href="/reader/lab">Search lab</a>
+    <a href="/reader/random">Random article</a>
+    <a href="/reader/settings">Settings</a>
+  </nav>
+</header>
+<main class="page" id="reader-content">
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

@@ -1,0 +1,78 @@
+{#
+Settings: this browser's preferences, the mirror's status, and the tools.
+
+How it fits: rendered by `reader.pages` for GET /reader/settings with `choices` (the four
+preferences and their options) and `status` (a selection of the health report, or None when the
+report failed). The preferences form posts back to the same path; sign-out is `reader.auth`'s.
+Design pointer: docs/ROADMAP.md "The reader".
+
+Constraints: the status values are shown as text only; the report is never dumped whole.
+-#}
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block content %}
+<div class="settings-page">
+  <h1>Settings</h1>
+
+  <section>
+    <h2>Preferences</h2>
+    <p class="muted">Kept in this browser only.</p>
+    <form class="settings-form" method="post" action="/reader/settings">
+      {% for choice in choices %}
+      <fieldset>
+        <legend>{{ choice.legend }}</legend>
+        {% for value, label, selected in choice.options %}
+        <label><input type="radio" name="{{ choice.name }}" value="{{ value }}"{% if selected %} checked{% endif %}> {{ label }}</label>
+        {% endfor %}
+      </fieldset>
+      {% endfor %}
+      <button type="submit">Save preferences</button>
+    </form>
+  </section>
+
+  <section>
+    <h2>Mirror status</h2>
+    {% if status %}
+    <dl class="status">
+      <dt>Status</dt>
+      <dd>{{ status.status }}</dd>
+      {% if status.reasons %}
+      <dt>Reasons</dt>
+      <dd>
+        <ul>
+          {% for reason in status.reasons %}
+          <li>{{ reason }}</li>
+          {% endfor %}
+        </ul>
+      </dd>
+      {% endif %}
+      <dt>Snapshot</dt>
+      <dd>{{ status.snapshot }}</dd>
+      <dt>Articles</dt>
+      <dd>{{ status.articles }}</dd>
+      <dt>Passages</dt>
+      <dd>{{ status.passages }}</dd>
+      <dt>Search modes</dt>
+      <dd>{{ status.modes }}</dd>
+      {% if status.modes_reason %}
+      <dt>Why not all modes</dt>
+      <dd>{{ status.modes_reason }}</dd>
+      {% endif %}
+    </dl>
+    {% else %}
+    <p>Status unavailable.</p>
+    {% endif %}
+  </section>
+
+  <section>
+    <h2>Tools</h2>
+    <ul>
+      <li><a href="/reader/lab">Search lab</a></li>
+      <li><a href="/reader/random">Random article</a></li>
+    </ul>
+    <form method="post" action="/reader/sign-out">
+      <button type="submit">Sign out</button>
+    </form>
+  </section>
+</div>
+{% endblock %}

@@ -20,8 +20,8 @@ As of 2026-12-09.
   the same day; the count is back to the expected one and health is `ok`.
 * **Not built:** the rest of W3 (carry-forward parse, validation, the keyword in-place apply, the audit), the
   golden-set check at full scale, the fusion-weight check and the focused snippet.
-* **Next:** [the reader](#the-reader), in three phases decided 2026-12-29; Phase 1 is being built on the branch
-  `reader`. Then article annotations for agents (the table and sections below).
+* **Next:** [the reader](#the-reader), in three phases decided 2026-12-29; Phase 1 is built on the branch
+  `reader` and waits to be merged. Then article annotations for agents (the table and sections below).
 
 | Phase | What | Status |
 |---|---|---|
@@ -33,7 +33,7 @@ As of 2026-12-09.
 | Monthly build | The timer's full build beside the live collection, then the alias swap | **The first unattended run (2026-11-02) failed** on Qdrant out-of-memory kills and went unseen for 25 days ([OPERATIONS.md](OPERATIONS.md#the-monthly-build)); fixed 2026-11-27 ([D11](DECISIONS.md#d11), `Wants=` on Qdrant, killed builds marked `failed`) and the November build resumed by hand on a 32 GB container; it finished and swapped in on 2026-11-27 (7,256,393 articles, 41,709,533 passages, no OOM kill). The build of the 2026-12-01 snapshot, the first test of the fix, ran unattended and passed: timer 2026-12-01 23:40 CST, serving 2026-12-02 09:22 (download about 40 min, parse 1 h 46 min, index 7 h 16 min; 7,270,257 articles, 41,848,744 passages; no OOM kill, no Qdrant restart) |
 | **Alerts** | Health's `status` is the one signal: it turns `degraded` on a failed build, a stale snapshot, a held, failed or rolled-back update, a long deferral, a stalled build and the maintenance causes, and an external monitor polls it ([D12](DECISIONS.md#d12), [OPERATIONS.md](OPERATIONS.md#alerts)) | **Built 2026-11-28** (pull, not push). The operator points a monitor at health with `wiki-mirror key add monitor`. Moved up from "later" by the November failure |
 | **Annotations** | What the parser drops today, kept beside the text: links, images, references, infobox fields, tables, math, quality signals and more; article reads return them | **Planned 2026-10-19**, [below](#article-annotations); not started. It missed the 2026-11-02 build and will miss the 2027-01-02 one; since 2026-12-29 it is no longer tied to a build date, because the reader's stored pages give it a source to read |
-| **Reader** | A web portal on the LAN that looks and works like Wikipedia: search in every mode, the real article with local links, tables, infobox and references, images cached as articles are visited, a search lab and a settings page | **In progress** (the operator's priority since 2026-11-28; plan revised 2026-12-29, [below](#the-reader)). Phase 1, the reader on today's stored text, is being built on the branch `reader`; Phase 2 (real pages) and Phase 3 (images) follow |
+| **Reader** | A web portal on the LAN that looks and works like Wikipedia: search in every mode, the real article with local links, tables, infobox and references, images cached as articles are visited, a search lab and a settings page | **In progress** (the operator's priority since 2026-11-28; plan revised 2026-12-29, [below](#the-reader)). Phase 1, the reader on today's stored text, was built 2026-12-29 on the branch `reader` ([D19](DECISIONS.md#d19)) and waits to be merged; Phase 2 (real pages) and Phase 3 (images) follow |
 | **W2** | Semantic index, hybrid search, query-focused snippet | **In progress.** Built: the embedding run ([D7](DECISIONS.md#d7)), the `semantic` and `hybrid` search modes, opt-in with the default still `lexical` ([D10](DECISIONS.md#d10)), and the [semantic catch-up](#the-semantic-catch-up) ([D14](DECISIONS.md#d14)); the first catch-up, October to November, ran on 2026-11-29, and until a catch-up completes (and Qdrant has indexed it, [D17](DECISIONS.md#d17)) `semantic` and `hybrid` answer 503, which is the case from each monthly swap on. Not done: the golden-set check at full scale, the fusion-weight check, the focused snippet, and making hybrid the default. History: the cut was decided 2026-10-19 ([D5](DECISIONS.md#d5)), the first full run finished 2026-10-22, and the index moved to disk with a 24G cap on 2026-10-23 ([D8](DECISIONS.md#d8)) |
 | **W3** | Monthly in-place updates | Designed ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)). Partly built: the semantic half, the in-place catch-up ([D14](DECISIONS.md#d14)), started by itself after each successful build since 2026-12-03 ([D15](DECISIONS.md#d15); untested on the box until the 2027-01-02 build). Not started: carry-forward parse, validation, the keyword in-place apply and the audit |
 
@@ -85,16 +85,19 @@ Phases 1 and 2, no firewall change before Phase 3.
 
 ### Phase 1: the reader on today's stored text
 
-In progress since 2026-12-29 on the branch `reader`. No data changes, so it can ship as soon as it passes review.
+Built 2026-12-29 on the branch `reader`, reviewed, and not yet merged to `main`. No data changes. The suite
+passed on the box's pinned dependency set, on Python 3.14; the box's Python 3.13 is not covered
+([D19](DECISIONS.md#d19)). Nobody has used it against the real snapshot yet: it has been looked at only over the
+eight fixture records.
 
-* **Sign-in.** A browser cannot send a bearer header on a click, so `/reader/sign-in` takes a client key (best:
-  one issued for the reader with `wiki-mirror key add reader`) and sets an `HttpOnly`, `SameSite=Strict` cookie
-  limited to `/reader`. The guard (`_Guard` in `api.py`) accepts that cookie on `/reader` paths only; the
-  sign-in page and the stylesheet are the only paths open without a key, and every other route keeps requiring
-  the bearer header. The cookie holds the key itself, not a signed session: revoking the key signs the browser
-  out at once and the box gains no server secret to manage, at the cost of a key at rest in the browser. The
-  service is plain HTTP on the LAN, so the cookie is not marked `Secure` unless the request came over HTTPS.
-  This is a security change and gets a `reviewer` and a decision row when it merges.
+* **Sign-in** ([D19](DECISIONS.md#d19)). A browser cannot send a bearer header on a click, so `/reader/sign-in`
+  takes a client key issued for the reader (`wiki-mirror key add reader`; the primary key is refused) and sets an
+  `HttpOnly`, `SameSite=Lax` cookie limited to `/reader`. The guard (`_Guard` in `api.py`) accepts that cookie
+  on `/reader` paths only; the sign-in page, sign-out and the stylesheet are the only paths open without a key,
+  and every other route keeps requiring the bearer header. The cookie holds the key itself, not a signed
+  session: revoking the key signs the browser out within seconds and the box gains no server secret to manage,
+  at the cost of a key at rest in the browser. A form post from another site is refused. The service is plain HTTP on
+  the LAN, so the cookie is not marked `Secure` unless the request came over HTTPS.
 * **Pages.** `/reader/` (a search box, the snapshot date, the modes available), `/reader/search?q=&mode=`
   (results with title, section, snippet and score; a mode picker; an exact title goes straight to its article,
   as on Wikipedia, unless `fulltext=1`), and `/reader/wiki/<Title>` (the article from the stored text: headings,
@@ -219,7 +222,10 @@ The pages file and the cleaner get a decision row with the measurement when they
   only trace of what was read. Two tools: refresh this article's images, and re-check every cached image at the
   fetcher's normal pace.
 * **Open, to settle before this phase is built:** whether the non-free files hosted on English Wikipedia are
-  cached like the rest or always loaded from Wikimedia.
+  cached like the rest or always loaded from Wikimedia; and how an article view hands its images to the fetcher
+  given that a reader `GET` must have no side effect another site could trigger through a link
+  ([D19](DECISIONS.md#d19)): the list is bounded and only ever names Wikimedia thumbnails, but the rule should
+  be met by design, not by argument.
 
 **Out of scope for the reader:** a bulk image mirror, original-size files, editing, any route that writes to the
 store or the index, and Wikipedia's own stylesheets and logo.

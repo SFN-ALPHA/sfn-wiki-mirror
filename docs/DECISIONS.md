@@ -28,6 +28,7 @@ only the conclusion, and say what was accepted as a cost.
 | [D16](#d16) | 2026-12-03 | The catch-up writes kept payloads by page, keeps legacy points legacy, and prepares pages in parallel |
 | [D17](#d17) | 2026-12-04 | Semantic search is ready when nothing significant is left to index; Qdrant keeps 28G outside builds; the optimizer gets 8 threads |
 | [D18](#d18) | 2026-12-04 | Qdrant 1.12.6, because 1.12.4 loses deletes made during an optimization; a repair sweep and a count check guard the data |
+| [D19](#d19) | 2026-12-29 | The reader signs a browser in with a cookie that holds a client key, accepted on `/reader` paths only; the primary key cannot sign in, and cross-site form posts are refused |
 
 <a id="d1"></a>
 ## D1 - 2026-10-16 - A local Wikipedia mirror
@@ -1108,3 +1109,68 @@ exact counts. The evidence and the investigation are summarised here; the source
 * **Until a box is on 1.12.6**, do not restart Qdrant after a write run without running `embed-now --repair --dry-run`
   afterwards.
 * **The repair rewrites the damaged points** with the current vectors; its cost is a read of every point's payload.
+
+<a id="d19"></a>
+## D19 - 2026-12-29 - The reader signs a browser in with a cookie that holds a client key
+
+**Context.** The reader ([ROADMAP.md](ROADMAP.md#the-reader)) puts pages for a person's browser under `/reader/`,
+served by the API process. Until now every route required `Authorization: Bearer <key>`, checked by one ASGI
+middleware (`_Guard` in `api.py`), and a browser cannot send that header when a person clicks a link. The service
+is plain HTTP on a LAN, the serving process writes nothing ([CLAUDE.md](../CLAUDE.md), constraint 6), and keys are
+random 64-character strings stored as hashes and compared in constant time. This is a change to who the guard lets
+in, so it was built at the top coder tier and reviewed independently before merging; the review found nothing
+exploitable and its defects are closed in this change.
+
+**Decision.**
+
+* **The cookie holds the client key itself** (`wm_reader`, percent-encoded, `HttpOnly`, `SameSite=Lax`,
+  `Path=/reader`, 30 days, `Secure` only when the request came over https). The guard checks it with the same
+  `ClientKeys.authenticate` as a bearer token, so revoking the key signs the browser out within seconds (the
+  clients file is re-read every five), there is no session store to write and no server secret to manage.
+* **The cookie counts on `/reader` paths only.** It is never read for `/v1/...` or `/mcp`, and not at all when
+  the app is served under a root path, where a `/reader/...` path could route elsewhere.
+* **Three things need no key:** the sign-in page, sign-out, and the files under `/reader/static/`, which are
+  served by exact name from a fixed set. A `GET` or `HEAD` of any other reader path without a key is sent to
+  sign in (303) with a `next` that is accepted only when it is a location inside the reader; any other method
+  gets the JSON 401.
+* **The primary key cannot sign a browser in.** It cannot be revoked with `wiki-mirror key revoke` and every
+  agent's configuration holds it, so it does not belong in a browser's cookie jar: a correct primary key is
+  refused at sign-in (403) and a cookie holding it counts as signed out. The operator issues a key for the reader
+  (`wiki-mirror key add reader`). As a bearer token the primary key works everywhere, as before.
+* **A form post from another site is refused before any key is looked at** (403 `forbidden`): any method other
+  than `GET` or `HEAD` on a reader path whose `Origin` names another host. This stops another page from posting
+  its own valid key over a person's session, and from changing preferences or signing them out.
+* **Every reader page forbids scripts and inline styles** by `Content-Security-Policy`, is never cached, and is
+  built from autoescaped templates, so Wikipedia's text cannot run in the signed-in browser.
+
+**Alternatives considered.**
+
+* **A signed session token in the cookie.** Rejected: the key would not sit in the browser, but the box would
+  gain a secret to generate, store and rotate, revoking a key would no longer end its sessions, and the
+  token would still cross the LAN in clear.
+* **`SameSite=Strict`**, the first choice. Rejected in review: a link to the reader from any other site or
+  application then shows the sign-in form to someone who is signed in. `Lax` still withholds the cookie from
+  cross-site posts, and the `Origin` rule covers what `SameSite` does not.
+* **HTTP Basic authentication.** Rejected: the browser would send the key to every path on the host, there is
+  no sign-out, and the prompt cannot say which key to use.
+* **No sign-in on the LAN.** Rejected: the reader calls the same search as the API, including the embedding
+  server, and the API's rule is that nothing answers without a key.
+
+**Consequences.**
+
+* **The operator makes one key**, `wiki-mirror key add reader`, before the reader can be used, and can revoke
+  it alone.
+* **Accepted: the cookie is a full client key.** If it is stolen it also works as a bearer token on `/v1` and
+  `/mcp`; `Path=/reader` limits where a browser sends it, not what it can do. It crosses the LAN in clear, as
+  bearer keys already do.
+* **Accepted: browsers do not scope cookies by port.** Another web service on the same hostname would be sent
+  the cookie on its own `/reader` paths, and could set shadowing cookies; the guard tries up to four values so a
+  stray one does not lock the reader, and the box runs no other web service.
+* **Reader `GET` routes must stay free of side effects.** With `Lax`, a link on another site sends the cookie
+  on a `GET`. Phase 3's plan to hand an article's images to a fetcher when the article is viewed has to be
+  designed with that in mind.
+* **A reverse proxy that rewrites `Host`** would have every reader form post refused; none is in use.
+* **What the tests ran on:** the pinned set the box runs (fastapi 0.142.2, starlette 1.7.0 and the rest of
+  `deploy/constraints.txt`) and, before that, the newer versions the workstation had drifted to (0.148.0,
+  1.9.0); 3,334 tests passed on both. The interpreter was Python 3.14 both times; the box runs 3.13, which no
+  run covered.

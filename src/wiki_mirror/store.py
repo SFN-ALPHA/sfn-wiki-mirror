@@ -582,6 +582,36 @@ class ArticleStore:
                     return self._article(row)
         return None
 
+    def random_title(self, pick: float) -> str | None:
+        """The title of the article `pick` lands on, for the reader's "Random article" link.
+
+        `pick` is mapped onto the range of page ids the store holds, and the first article at or
+        after that id is chosen, wrapping to the first one. Each step is a lookup on the primary
+        key, never a scan. An article after a gap in the ids is therefore chosen more often than
+        its neighbours, which is acceptable for a "surprise me" link.
+
+        Args:
+            pick: A number in [0, 1); the caller brings the randomness.
+
+        Returns:
+            The title, or None when the store holds no article.
+        """
+        at_or_after = "SELECT title FROM articles WHERE page_id >= ? ORDER BY page_id LIMIT 1"
+        with self._lock:
+            # Two subqueries: SQLite reads a lone min() or max() off the end of the key, but
+            # both in one select would scan the table.
+            low, high = self._conn.execute(
+                "SELECT (SELECT min(page_id) FROM articles), (SELECT max(page_id) FROM articles)"
+            ).fetchone()
+            if low is None:
+                return None
+            target = low + int(pick * (high - low + 1))
+            row = (
+                self._conn.execute(at_or_after, (target,)).fetchone()
+                or self._conn.execute(at_or_after, (low,)).fetchone()
+            )
+        return str(row[0])
+
     def iter_articles(self, after: int | None = None) -> Iterator[Article]:
         """Every article in page-id order, fetched in bounded batches.
 

@@ -11,6 +11,17 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Added
 
+- **A web reader** at `http://<mirror-host>:8300/reader/` ([docs/OPERATIONS.md](docs/OPERATIONS.md#the-reader),
+  [docs/API.md](docs/API.md#the-reader)): search, article pages from the stored text (infobox, data tables, contents
+  sidebar), a search lab that runs one question through all three modes side by side, "Random article", and a settings
+  page with per-browser preferences and the mirror's status. No JavaScript; nothing is written on the box. Links,
+  references and images are planned ([docs/ROADMAP.md](docs/ROADMAP.md#the-reader)).
+- **Browser sign-in with a dedicated key** ([D19](docs/DECISIONS.md#d19)): `wiki-mirror key add reader`, paste it at
+  `/reader/sign-in`. The key is kept in a cookie honoured on `/reader` paths only; the primary key is refused.
+  Sign-in, sign-out and the static files are the only paths open without a key.
+- **A new error code, `forbidden`** (403): a form post to the reader from another origin
+  ([docs/API.md](docs/API.md#errors)).
+- **A new dependency, Jinja2** (with MarkupSafe), pinned in `deploy/constraints.txt`, for the reader's pages.
 - **`wiki-mirror embed-now --repair [--dry-run]`** ([D18](docs/DECISIONS.md#d18),
   [docs/OPERATIONS.md](docs/OPERATIONS.md#a-point-count-that-differs-from-its-state)): brings the semantic collection
   back, in place and in hours, to exactly the points the article store of its `applied_snapshot` gives. It sweeps every

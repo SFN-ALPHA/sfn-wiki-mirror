@@ -3,13 +3,13 @@
 **Audience:** whoever writes a client for the mirror's HTTP API. For MCP clients (Claude Code and others) see
 [MCP.md](MCP.md); both doors run the same search code, so a query ranks identically through either.
 
-Everything here is read from the code (`src/wiki_mirror/api.py`, `search.py`, `query_embed.py`, `keys.py`, `config.py`) and
-checked by running the real application against a test index. Example content is made up. **The service publishes
+Everything here is read from the code (`src/wiki_mirror/api.py`, `search.py`, `query_embed.py`, `keys.py`, `config.py`,
+`reader/`) and checked by running the real application against a test index. Example content is made up. **The service publishes
 no OpenAPI document** (`/openapi.json`, `/docs` and `/redoc` are disabled and answer 401/404 like any unknown
 path), so this page is the complete contract.
 
 The service listens on `http://<mirror-host>:8300` (`listen_port`, default 8300), plain HTTP, on the LAN. Every
-request needs a key.
+request needs a key, except the few reader paths listed under [Authentication](#authentication).
 
 | Method and path | Purpose |
 |---|---|
@@ -17,6 +17,7 @@ request needs a key.
 | `GET /v1/wiki/article` | One window of one article's text, by page id or title |
 | `GET /v1/wiki/health` | Snapshot, counts, build state, last update, and whether to trust the service |
 | `POST /mcp` | The MCP server ([MCP.md](MCP.md)) |
+| `/reader/...` | Web pages for a person with a browser ([The reader](#the-reader)) |
 
 ## Authentication
 
@@ -26,8 +27,14 @@ Authorization: Bearer <key>
 
 - **Every route needs a key**, including `/v1/wiki/health`, `/mcp` and paths that do not exist, so an
   unauthenticated caller cannot learn which paths exist. Authentication runs before request validation.
+- **The reader's exceptions.** `/reader/sign-in`, `/reader/sign-out` and the files under `/reader/static/` need no
+  key.
+- **A browser's cookie.** On `/reader` paths only, the key may come in the `wm_reader` cookie that sign-in sets,
+  instead of the header. The cookie is ignored on `/v1/...` and `/mcp`. The primary key in a cookie counts as no key
+  at all ([D19](DECISIONS.md#d19)).
 - A missing, wrong or revoked key gets `401`, the header `WWW-Authenticate: Bearer`, and
-  `{"error": "unauthorized", "detail": "invalid service token"}`.
+  `{"error": "unauthorized", "detail": "invalid service token"}`. The one difference: a `GET` or `HEAD` of a
+  reader path with no usable key is redirected (303) to the sign-in page instead.
 - The scheme word is case-insensitive; any scheme other than `Bearer` is refused.
 - Only HTTP is served. A websocket upgrade is refused.
 - There is no TLS. The key travels in the clear, so keep the service on a trusted network or terminate TLS in a
@@ -389,14 +396,80 @@ stalled build, a stopped maintenance job, a Qdrant crash and Qdrant near its mem
   paused one within 15 minutes), or `maintenance.problems` is not empty. These stay out of `status` because
   nothing depends on the semantic index unless a search asks for it ([D10](DECISIONS.md#d10)).
 
+## The reader
+
+Server-rendered web pages over the same snapshot and the same search code, for a person on the LAN, on the API's own
+port: `http://<mirror-host>:8300/reader/`. There is no JavaScript. Nothing is written on the box: a browser's
+preferences and its sign-in live in cookies. How to set it up is in [OPERATIONS.md](OPERATIONS.md#the-reader).
+
+| Method and path | What it shows | Statuses |
+|---|---|---|
+| `GET /reader` | Redirect to `/reader/` | 308 |
+| `GET /reader/` | A search box, the mode choice and the snapshot date | 200, 503 |
+| `GET /reader/search?q=&mode=&fulltext=` | Ranked results (10 or 20, a preference). `mode` defaults to the browser's preference. Unless `fulltext=1`, a `q` that is an article's title or redirect goes straight to the article. A blank `q` goes home. | 200, 303, 422, 503 |
+| `GET /reader/wiki/<Title>` | The article from the stored text: headings, paragraphs, lists, the infobox beside the lead, data tables, figure captions, a contents sidebar, "Redirected from", a disambiguation note, and a footer with the snapshot date, the `?oldid=` link and the licence | 200, 404, 503 |
+| `GET /reader/lab?q=` | One question through `lexical`, `semantic` and `hybrid` side by side, 10 results each, with each mode's latency and a marker on articles another mode also found | 200, 422, 503 |
+| `GET /reader/random` | Redirect to some article | 303, 404, 503 |
+| `GET /reader/settings` | Preferences (theme, text size, default search mode, results per search), the mirror's status, links to the tools, sign out | 200 |
+| `POST /reader/settings` | Saves the preferences in the `wm_prefs` cookie (one year) | 303, 400 |
+| `GET /reader/sign-in` | The sign-in form; a browser already signed in is sent on | 200, 303 |
+| `POST /reader/sign-in` | Checks the posted key and sets the cookie | 303, 400, 401, 403 |
+| `POST /reader/sign-out` | Clears the cookie and goes to sign-in | 303 |
+| `GET /reader/static/reader.css` | The stylesheet; any other name is a plain-text 404 | 200, 404 |
+
+Any other reader address is an HTML 404 page for a signed-in browser.
+
+**Errors are pages here**, with the status the API gives for the same condition: 404 unknown article; 422 a query over
+500 characters or an unknown `mode`; 503 no snapshot yet, or the index could not answer. A `semantic` or `hybrid`
+search that cannot be served is a 503 page with the reason, never keyword results. The lab is 200 with each column
+saying its own state (503 only when no snapshot is served). The cross-site refusal below, `401`, `405` and `500`
+stay JSON.
+
+**Signing in.**
+
+1. A `GET` or `HEAD` of a reader page without a key is redirected to `/reader/sign-in?next=<the page>`. `next` is
+   followed only if it points inside `/reader/`.
+2. The person pastes a client key. It must be a key made with `wiki-mirror key add` ([Client keys](#client-keys)); a
+   wrong key is 401, and the primary key is refused with 403.
+3. The reply sets `wm_reader`, holding that key (percent-encoded): `HttpOnly`, `SameSite=Lax`, `Path=/reader`, kept 30
+   days, and `Secure` only when the request reached the service over https.
+4. Revoking the key (`wiki-mirror key revoke <name>`) signs the browser out within about five seconds. Sign out
+   works even with a revoked key.
+
+The cookie **is** the key: there is no session store. The service is plain HTTP, so the cookie crosses the LAN in clear,
+as a bearer key does, and someone who copies it holds a full client key that also works as a bearer token on `/v1` and
+`/mcp`. Give the reader a key of its own, so that it can be revoked alone. Browsers do not separate cookies by port:
+another web service on the same hostname is sent the cookie on its own `/reader` paths.
+
+**Cross-site posts.** A request to a reader path with any method but `GET` or `HEAD`, whose `Origin` header names a
+host other than the request's `Host`, is refused before authentication: `403`
+`{"error": "forbidden", "detail": "cross-site request"}`. A request with no `Origin` passes. A reverse proxy in front
+of the service must pass the `Host` the browser used, or every form post is refused.
+
+**Headers on every reader page:**
+
+```
+Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'
+X-Content-Type-Options: nosniff
+Referrer-Policy: same-origin
+Cache-Control: no-store
+```
+
+The stylesheet is the exception to the last: it may be cached for an hour. Wikipedia text reaches a page only through
+autoescaped templates.
+
+The pages are built from the stored plain text, so they have no links between articles, no references and no images.
+Those are planned, not built ([ROADMAP.md](ROADMAP.md#the-reader)).
+
 ## Errors
 
 Every error is JSON, `{"error": "<code>", "detail": "<short sentence>"}`, and never carries the offending input
-(a query can be personal).
+(a query can be personal). The one exception is [the reader](#the-reader), whose pages show most errors as HTML.
 
 | Status | `error` | When |
 |---|---|---|
 | 401 | `unauthorized` | Missing, wrong or revoked key. Also sets `WWW-Authenticate: Bearer`. |
+| 403 | `forbidden` | A reader form post (any method but `GET` and `HEAD` on a reader path) from another origin; `detail`: `cross-site request`. |
 | 404 | `not_found` | No such route (`detail`: `no such route`), or the article route found no article (`no article matches`). |
 | 405 | `method_not_allowed` | Wrong method for the route. |
 | 422 | `invalid_request` | A parameter or body field broke a bound, an unknown body field was sent, or both or neither of `page_id` and `title` were given. `detail` names the fields and rules, never the values, e.g. `limit: Input should be less than or equal to 20`. |
@@ -427,6 +500,9 @@ There are two kinds of key.
 
   A client name is 1 to 32 characters: a lowercase letter, then lowercase letters, digits or `-`. A lost key
   cannot be shown again; revoke the name and add it again. A name can only be added once at a time.
+- **A browser signs in to [the reader](#the-reader) with a client key, never the primary key**, which cannot be
+  revoked and sits in every agent's configuration. Make one for it: `wiki-mirror key add reader`. The primary key
+  still works as a bearer token on every route, reader paths included.
 
 **How keys are stored.** Only SHA-256 hashes, in `/etc/wiki-mirror/clients.json`
 (`{"<name>": "<hex>"}`, root:wikimirror 0640), so the API user can check a key but cannot learn one. A plain unsalted
@@ -456,6 +532,17 @@ would print query strings):
 | MCP tool call | tool name, client name, request id, `query_chars` or page id, result count |
 | Unauthorized | request id only |
 | Unhandled error | request id, client name, traceback |
+| Reader search (`reader_search`) | request id, client name, `mode`, `query_chars`, result count. An exact title that goes straight to its article is logged as the article read that follows, not as a search |
+| Reader article (`reader_article`) | request id, client name, page id |
+| Reader search lab (`reader_lab`) | request id, client name, `query_chars`, result count per mode (-1 for a mode that failed) |
+| Reader sign-in (`reader_sign_in`) | request id, client name |
+| Reader sign-in refused (`reader_sign_in_failed`) | request id, reason (`key`, `primary`, or why the form could not be read) |
+| Reader page asked for without a key (`reader_sign_in_required`) | request id only |
+| Reader cross-site post refused (`reader_cross_site_refused`) | request id only |
+
+A reader search that cannot be served logs `semantic_unavailable`, an index failure `index_error`, and a settings page
+whose health report failed `reader_health_error`. The names in brackets are the records' `event` fields; the journal
+prints the message text, which [OPERATIONS.md](OPERATIONS.md#the-reader) shows how to search.
 
 **Query text, titles asked for, article text, keys and key hashes are never logged.** Errors name fields and
 rules, not values.

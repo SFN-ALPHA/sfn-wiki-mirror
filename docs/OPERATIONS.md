@@ -345,9 +345,12 @@ name the caller and one key can be revoked alone:
 
 ```bash
 # wiki-mirror key add my-application
+# wiki-mirror key add reader          # for people who read the mirror in a browser (The reader)
 ```
 
-The key is printed once. See [API.md](API.md#client-keys) and [MCP.md](MCP.md#client-setup) for what clients do
+A browser cannot sign in with the primary key, so [the reader](#the-reader) needs a key of its own.
+
+Each key is printed once. See [API.md](API.md#client-keys) and [MCP.md](MCP.md#client-setup) for what clients do
 with it. If you must move the primary key to another machine without displaying it, compare fingerprints rather
 than values (the two 12-character strings must match):
 
@@ -405,6 +408,61 @@ Other checks:
 # nft list counters                   # in_refused / out_refused / service_refused
 $ curl -s -o /dev/null -w '%{http_code}\n' http://<mirror-host>:8300/v1/wiki/health   # 401 without a key: up, key required
 ```
+
+## The reader
+
+Web pages for searching and reading the mirror, served by the API process on its own port. There is nothing to
+install, enable or open in the firewall: it arrives with the code, and input to :8300 from `LAN_CIDR` is already
+allowed. Routes and statuses: [API.md](API.md#the-reader). The decision: [D19](DECISIONS.md#d19).
+
+**Sign a browser in.**
+
+1. On the box, make a key for it (printed once):
+
+   ```bash
+   # wiki-mirror key add reader
+   ```
+
+2. Open `http://<mirror-host>:8300/reader/`. The sign-in page appears; paste the key. The primary key is refused.
+3. The browser stays signed in for 30 days.
+
+**Sign out** with the button on the settings page. **Revoke** with `wiki-mirror key revoke reader`: every browser
+using that key is signed out within about five seconds. Make a new one with `wiki-mirror key add reader`. To be able
+to withdraw one person's access alone, give each a key under a name of their own.
+
+The service is plain HTTP, so the key crosses the LAN in clear and sits in the browser's cookie. Whoever copies it can
+also call the API with it; revoke it if that could have happened.
+
+**What is there.** The home page and the header search box ("Go" opens an article with that exact title or redirect,
+"Search" lists results), article pages, "Random article", and:
+
+* **Search lab** (`/reader/lab`): one question through `lexical`, `semantic` and `hybrid` side by side, with each
+  mode's latency and a marker on articles more than one mode found. Use it to see what each mode finds and misses.
+* **Settings** (`/reader/settings`): this browser's preferences (theme, text size, default search mode, results per
+  search); the mirror's status, reasons, snapshot, article and passage counts, search modes and, if not all modes are
+  usable, why; and sign out.
+
+**When semantic search is unavailable**, a `semantic` or `hybrid` search shows "This search mode is unavailable" with
+the reason (the same sentences as in [When a search says `semantic_unavailable`](#when-a-search-says-semantic_unavailable))
+and no results. It does not fall back to keywords: the person picks another mode. The lab shows the reason in that
+column and still answers in the others.
+
+Article pages are built from the stored text, so they have no links, references or images. Those are planned
+([ROADMAP.md](ROADMAP.md#the-reader)).
+
+**In the log.** Query text, titles and keys are never written.
+
+```bash
+# journalctl -u wiki-mirror | grep -E 'wiki_mirror\.reader|sign-in|cross-site'
+```
+
+| The line says | Means |
+|---|---|
+| `reader sign-in request=... client=<name>` | A browser signed in |
+| `reader sign-in failed request=... reason=key` (or `primary`) | A wrong or revoked key, or the primary key, was pasted |
+| `sign-in required request=...` | A page was asked for without a usable key |
+| `cross-site request refused request=...` | A form post was answered 403 ([Failure modes](#failure-modes-and-recovery)) |
+| `search request=...`, `article request=...`, `lab request=...` | Use of the pages, with the client's name and counts |
 
 ## The first build
 
@@ -1387,7 +1445,7 @@ usually find the build running and defer.
 Root-run, fast-forward only, from `main`. It refuses while a build runs or if the checkout has local changes,
 reinstalls the package under the pins in `constraints.txt`, syncs changed systemd units, restarts the **API** (not
 Qdrant, not a build), waits for health, and **rolls back** to the previous commit if the new one does not come
-up within 60 seconds. A firewall change in the checkout is reported, not applied (the template is rendered for your
+up within 60 seconds. [The reader](#the-reader) is part of the API process, so it needs no step of its own. A firewall change in the checkout is reported, not applied (the template is rendered for your
 `site.env` first, so only a real difference is reported): apply it deliberately with
 `/opt/wiki-mirror/deploy/install.sh`. If `site.env` cannot be rendered, the update says so and carries on.
 
@@ -1595,6 +1653,9 @@ is not a fault. If you want to know when it pauses or fails, add a second check 
 | Health `degraded` with "the maintenance job last ran at ..., N minutes ago; its timer or the job has stopped", or `wiki-mirror status` warns that the timer is not enabled | The record is more than 60 minutes old: the timer is off, or every run is failing (exit 1: the record cannot be written) | `systemctl list-timers wiki-mirror-maintain`; `systemctl enable --now wiki-mirror-maintain.timer` if it is off; `wiki-mirror logs maintain` for a failing run (a full or unwritable `/var/lib/wiki-mirror/state`). The warning clears on the next successful run. |
 | A client says the mirror is unavailable or gets 401 | Key mismatch or revoked, wrong URL, or the firewall | `curl -s -o /dev/null -w '%{http_code}\n' http://<mirror-host>:8300/v1/wiki/health` from the client should print 401 (reachable, key required); then check its key with `wiki-mirror key list`. |
 | An agent gets 401 on `/mcp` | Key mistyped, revoked, or not added on this box | `wiki-mirror key list` shows who has a key. A lost key cannot be shown again: `wiki-mirror key revoke <name>`, then `wiki-mirror key add <name>`. |
+| The reader's sign-in page says "The primary key cannot be used here" (403) | The primary key was pasted. It cannot be revoked and every agent's configuration holds it, so a browser is not allowed to keep it | `wiki-mirror key add reader` on the box and paste that key ([The reader](#the-reader)). |
+| A browser that was signed in is sent back to the reader's sign-in page | Its key was revoked, or 30 days passed, or its cookies were cleared | `wiki-mirror key list`. If the name is gone and the person should still have access, `wiki-mirror key add reader` and sign in with the new key. |
+| Sign-in, "Save preferences" or sign-out answers `403` `{"error": "forbidden", "detail": "cross-site request"}` | A reverse proxy in front of the service rewrites `Host`, so it no longer matches the browser's `Origin` | Have the proxy pass the original `Host` (nginx: `proxy_set_header Host $http_host;`). Without a proxy, it was a post from another site's page, which is refused on purpose. |
 | `wiki-mirror status` says `degraded`; `wiki-mirror logs api` says "the article store for snapshot <date tag> (collection wikipedia_lexical_...) cannot be opened" | A build moved the alias (or the collection's `applied_snapshot` moved) but that snapshot's store is missing, unfinished or damaged | The old snapshot is still serving. `ls /var/lib/wiki-mirror/articles`; `wiki-mirror build-now` repeats parse and index (it resumes). The API picks the result up within 30 seconds. |
 | `wiki-mirror status` says `degraded`, or the serving section has a `problem`; `wiki-mirror logs api` says "wikipedia_lexical_... has no usable index state" | `state/index_lexical_<born>.json` is missing, unreadable or unfinished: the collection has no record of which store it matches. The API will not guess "the newest store": a snippet cut from the wrong text would be cited with the wrong revision | Restore the file from a backup of `/var/lib/wiki-mirror/state/`; failing that delete the collection (`curl -X DELETE http://127.0.0.1:6333/collections/wikipedia_lexical_<born>` in the container; search is down until the rebuild ends) and run `wiki-mirror build-now`. |
 | `wiki-mirror.service` fails at start, exit status 2, the log names `clients.json` | The clients file is not valid (a hand edit) | Fix or move it aside; it holds only key hashes. Restore agents with `wiki-mirror key add <name>` (a new key each). While running, a bad edit is ignored: the log says "keeping the last good client list". |
@@ -1685,5 +1746,7 @@ dedicated, deleting the container or VM is simpler and removes the firewall too.
 * **Never put the Enterprise credentials in this repository**, in a log, or in a message. They live in
   `enterprise.env` on the box.
 * **Never edit `clients.json` by hand**; use `wiki-mirror key`.
+* **Never sign a browser in to the reader with the primary key.** The service refuses it; make a key with
+  `wiki-mirror key add reader`.
 * **Do not run a build and heavy searches together** on a long semantic build; they compete for Qdrant's memory.
 * A `held` update is a decision for a person, and `--accept-format-change` commits to a rebuild.

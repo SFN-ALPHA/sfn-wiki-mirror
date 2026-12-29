@@ -49,6 +49,7 @@ flowchart LR
 | Search | `search.py` | The three search modes (`lexical`, `semantic`, `hybrid`) behind one result shape: query encoding, passage ranking from one or both collections, reciprocal rank fusion keyed on (point id, `text_hash`), article folding, exact-title priority, snippets cut from the store, windowed article reads. |
 | Query embedding | `query_embed.py` | A synchronous client that embeds one question through the embedding server, with the model and vector length the semantic index recorded in its state. One typed error, no retries, a 3 s connect and 15 s read timeout, one shared HTTP client, at most four embeddings at once and a 30 s pause after three unanswered calls in a row, the API's own key from `EMBEDDING_API_KEY`. |
 | API and MCP door | `api.py`, `mcp_server.py`, `keys.py` | FastAPI app with a pure-ASGI guard in front: authentication, request ids, JSON errors. `/mcp` is the MCP SDK's Streamable HTTP endpoint behind the same guard. |
+| Reader | `reader/` (`auth.py`, `pages.py`, `article.py`, `prefs.py`, `forms.py`, `templating.py`, `templates/`, `static/`) | Web pages under `/reader/` in the API process: sign-in, search, search lab, article pages from the stored text, settings. Jinja2 templates, autoescaped; no JavaScript; reads the store and index, writes nothing ([D19](DECISIONS.md#d19)). |
 | CLI | `__main__.py`, `deploy/wiki-mirror` | `python -m wiki_mirror <download|parse|index|build|embed|maintain|serve|status|key>` (`embed` takes `--full`, `--dry-run`, `--catch-up-only` or `--repair`, and `--repair` takes `--dry-run`); `wiki-mirror` is the operator wrapper (`wiki-mirror embed-now [--dry-run|--full|--repair [--dry-run]]`). |
 | Update path | `deploy/update.sh`, `update_record.py` | Self-update from `main` (nightly, if the operator opted in) with a format guard and rollback; writes `state/update.json`. |
 
@@ -289,6 +290,25 @@ wire contract is in [API.md](API.md) and [MCP.md](MCP.md).
   The report also carries `semantic` (the semantic collection as Qdrant reports it now, with `searchable_reason`),
   `search_modes` (the modes a search can use now) and `maintenance` (the record); none changes the status by itself.
 
+### The reader
+
+`create_app` includes the reader's two routers (`reader.auth.build_auth_router`, then
+`reader.pages.build_pages_router`, whose last route catches unknown reader addresses), so its pages sit behind the same
+`_Guard` as the API. There is no second search path: a page leases the served (collection, store) pair and calls the
+same `WikiSearch` as REST and MCP, and the settings page shows a selection of the same health report.
+
+* **The guard's two doors.** A bearer header works everywhere. On `/reader` paths the key may also come in the
+  `wm_reader` cookie; sign-in, sign-out and `/reader/static/` need none; a `GET` or `HEAD` without a key is redirected
+  to sign-in; and any other method whose `Origin` is not this service is refused (403) before a key is looked at.
+* **Every page is made by `templating.render`**, which adds the security headers. Articles are shaped from the stored
+  plain text (`reader/article.py`) into plain values that the templates escape. `store.random_title` serves "Random
+  article" by primary-key lookups.
+* **Nothing is stored on the box.** There is no session store (the cookie holds the client key) and preferences are in
+  the browser's `wm_prefs` cookie.
+
+Real article pages from stored HTML (links, tables, references) and images are planned, not built
+([ROADMAP.md](ROADMAP.md#the-reader)). The wire contract is in [API.md](API.md#the-reader).
+
 ## The update path
 
 `wiki-mirror-update.timer` runs `update.sh --unattended` at 02:20 local time ([D4](DECISIONS.md#d4)); the container's time zone decides when that is.
@@ -328,6 +348,13 @@ Details and the reasoning are in [DESIGN.md §6](DESIGN.md#6-security).
   compares the presented hash against every stored hash without stopping at the first match. The file is
   re-read when it changes, so a key added or revoked takes effect within about five seconds. See
   [API.md](API.md#client-keys).
+* **The reader's cookie** ([D19](DECISIONS.md#d19)). A browser holds a client key in `wm_reader` (`HttpOnly`,
+  `SameSite=Lax`, `Path=/reader`, `Secure` only over https), accepted on `/reader` paths only. The primary key is
+  refused, at sign-in and in a cookie. Only sign-in, sign-out and the static files are public. Cross-origin form posts
+  are refused, and `next` after sign-in stays inside `/reader/`. Every page carries a `Content-Security-Policy` that
+  allows no script (`default-src 'none'`), `nosniff`, `Referrer-Policy: same-origin` and `no-store`. Wikipedia text
+  reaches a page only through autoescaped templates. Accepted: over plain HTTP the cookie crosses the LAN in clear;
+  it is a full client key; and browsers do not separate cookies by port.
 * **The Enterprise sign-in** (`enterprise.env`) is readable by `wikimirror-sync` only. The API process never holds it.
   The access token is never sent to the presigned S3 URL (S3 answers 400), and the presigned URL is never logged:
   its query string is a credential.
