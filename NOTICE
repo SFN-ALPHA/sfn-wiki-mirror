@@ -25,6 +25,13 @@ Wikipedia content in the test fixtures
   with this notice, or leave them out (the service itself does not need them;
   only the test suite reads them).
 
+Wikipedia content in the screenshots
+  The three images under docs/images/ show the web reader displaying text from
+  three of those fixture articles ("Adaptive beamformer", "2018-19 England
+  Korfball League" and "1947-48 Klass B season"). That text is under the same
+  CC BY-SA 4.0 licence, attributed to Wikipedia contributors; each article's
+  page history is at the url in its fixture record.
+
 The Wikipedia mirror this software builds holds Wikipedia text under the same
 CC BY-SA 4.0 licence. Quote it with attribution: the snapshot date and the
 oldid permalink in every search and article reply identify the exact revision.

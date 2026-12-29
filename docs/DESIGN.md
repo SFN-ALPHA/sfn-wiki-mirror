@@ -113,6 +113,11 @@ because they are often the answer.
 - **An MCP server** at `/mcp` (Streamable HTTP, stateless) offers the same two read-only tools, `wiki_search` and
   `wiki_read`, to any MCP client on the LAN. It calls the same search code as the REST routes, so results rank
   identically. Each client has its own key, so logs name the caller and one key can be revoked alone.
+- **A web reader** at `/reader/` (added 2026-12-29, [D19](DECISIONS.md#d19)) gives a person with a browser the
+  same search and the stored articles as pages: server-rendered, no JavaScript, behind the same guard, signed in
+  with a client key kept in a cookie that counts on `/reader` paths only. It is a third door onto the one search
+  path, not a second service. What it shows today and what is planned (the real article HTML with links, then
+  images): [ROADMAP.md](ROADMAP.md#the-reader).
 
 **Citations.** A reply carries `url`, a permanent link to the exact revision the mirror holds
 (`https://en.wikipedia.org/wiki/<Title>?oldid=<revision_id>`), the snapshot date, and the licence (CC BY-SA 4.0).
@@ -135,6 +140,12 @@ build-beside path, which remains the route for rare full rebuilds (section 12.7)
 - **Network.** The container accepts its service port and SSH from the LAN only, and every caller needs its own
   key. The data is public Wikipedia, so a leaked key exposes nothing private to a LAN host; the key still limits
   who can use the service and tells the logs who asked.
+- **A browser signs in with a client key** ([D19](DECISIONS.md#d19)). The reader keeps the key in a cookie that
+  the guard accepts on `/reader` paths only; the primary key is refused there, form posts from another origin are
+  refused, and only the sign-in page, sign-out and the stylesheet answer without a key. Every reader page forbids
+  scripts and inline styles and is built from autoescaped templates, because it shows untrusted text to a
+  signed-in browser. Accepted costs: the cookie is a full client key, it crosses the LAN in clear like any bearer
+  key here, and browsers do not scope cookies by port.
 - **Per-site settings, not per-site code.** Three values differ between networks: the LAN (`LAN_CIDR`), the
   embedding server's address (`EMBEDDING_HOST`) and its port (`EMBEDDING_PORT`); the last two are optional (both or
   neither) and open two egress rules, each for that one address and port: the build user's, for the semantic
@@ -171,7 +182,8 @@ What is built and what is next: [ROADMAP.md](ROADMAP.md#where-it-is-now).
 
 ## 8. Not in scope (now)
 
-- Images (Kiwix with images, or Commons): later, if wanted.
+- A bulk mirror of images. Since 2026-12-29 the plan is for the reader to cache the images of the articles that
+  are visited ([ROADMAP.md](ROADMAP.md#phase-3-images-cached-as-articles-are-visited)); it is not built.
 - Other languages, Wiktionary, Wikidata. Wikidata is a strong later candidate for facts (dates, populations,
   constants).
 - Talk, user and project pages.

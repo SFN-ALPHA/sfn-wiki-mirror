@@ -7,7 +7,8 @@ command, the systemd units, the firewall (a template) and the config templates, 
 from.
 
 **How it fits:** the mirror host is the only machine that downloads from Wikimedia; clients on the
-LAN reach its API and MCP server on :8300 with a bearer key. The reference deployment is an LXC
+LAN reach its API and MCP server on :8300 with a bearer key, and its web reader on the same port by signing in
+with a key. The reference deployment is an LXC
 (hostname `wikipedia-mirror`, Debian 12, 24 vCPU, 32 GB RAM; 6 cores are enough) on a Proxmox host. The addresses in the
 examples below (LAN `192.168.1.0/24`, router and resolver `192.168.1.1`, this box `192.168.1.50`) are
 examples; substitute your own. The values that the firewall needs are set in one place, the site file
@@ -58,6 +59,8 @@ download, about 14 hours for the first build. You also need a free Wikimedia Ent
    every client a key of its own: `wiki-mirror key add <name>`, then point the client at
    `http://<mirror-host>:8300/mcp` or the HTTP API (docs/MCP.md, docs/API.md). The service picks the
    key up without a restart.
+8. For a person with a browser: `wiki-mirror key add reader`, then open `http://<mirror-host>:8300/reader/` and
+   paste that key at sign-in (the primary key is refused there). docs/OPERATIONS.md, "The reader".
 
 ## Files
 
