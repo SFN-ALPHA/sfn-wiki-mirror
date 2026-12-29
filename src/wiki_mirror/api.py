@@ -1111,7 +1111,7 @@ def create_app(
 
     app = FastAPI(
         title="Wikipedia Mirror Service",
-        version="0.2.0",
+        version="0.3.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,

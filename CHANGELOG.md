@@ -5,9 +5,13 @@ All notable changes are listed here, newest first. The format follows
 
 ## [Unreleased]
 
-The first full embedding run finished on 2026-10-22, and Qdrant was killed for memory the next night while building
-the semantic index's graphs. The index now lives on disk, and a maintenance job keeps it healthy. Search answers from
-the keyword index by default; semantic and hybrid search are now available as opt-in modes.
+## [0.3.0] - 2026-12-29
+
+Semantic and hybrid search, a monthly catch-up that keeps the semantic index current by itself, and a web reader for
+people. The first full embedding run finished on 2026-10-22, and Qdrant was killed for memory the next night while
+building the semantic index's graphs. The index now lives on disk, and a maintenance job keeps it healthy. The API
+and MCP answer from the keyword index by default, with semantic and hybrid search as opt-in modes; the reader
+searches automatically.
 
 ### Added
 
@@ -300,9 +304,11 @@ the keyword index by default; semantic and hybrid search are now available as op
 
 ### Documented
 
-- **The README is rewritten** to say what the project is for, how it works and where it stands, and
-  [docs/PERFORMANCE.md](docs/PERFORMANCE.md) is new: where the time goes on the reference box, with every figure
-  marked measured or estimated, and what to tune first.
+- **The README is rewritten** to say what the project is for, how it works and where it stands, with diagrams of
+  the architecture, the build, the monthly cycle, the search modes, health, the update path and the security zones,
+  and screenshots of the reader. [docs/PERFORMANCE.md](docs/PERFORMANCE.md) is new: where the time goes on the
+  reference box, with every figure marked measured or estimated, what to tune first, and how to estimate your own
+  embedding run (days = about 480 / passages per second).
 - How to change Qdrant's version, the repair, and the exact counts ([docs/OPERATIONS.md](docs/OPERATIONS.md#changing-qdrants-version),
   [D18](docs/DECISIONS.md#d18)).
 - The measured memory breakdown of the in-RAM layout, the 2026-10-23 incident, the alternatives and the order of
@@ -366,6 +372,7 @@ Initial public release.
 
 See [docs/ROADMAP.md](docs/ROADMAP.md).
 
-[Unreleased]: https://github.com/SFN-ALPHA/sfn-wiki-mirror/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/SFN-ALPHA/sfn-wiki-mirror/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/SFN-ALPHA/sfn-wiki-mirror/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/SFN-ALPHA/sfn-wiki-mirror/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/SFN-ALPHA/sfn-wiki-mirror/releases/tag/v0.1.0
