@@ -433,19 +433,26 @@ to withdraw one person's access alone, give each a key under a name of their own
 The service is plain HTTP, so the key crosses the LAN in clear and sits in the browser's cookie. Whoever copies it can
 also call the API with it; revoke it if that could have happened.
 
-**What is there.** The home page and the header search box ("Go" opens an article with that exact title or redirect,
-"Search" lists results), article pages, "Random article", and:
+**What is there.** The home page and the header search box (one "Search" button: an exact title or redirect opens its
+article, anything else lists results), article pages, "Random article", and:
 
 * **Search lab** (`/reader/lab`): one question through `lexical`, `semantic` and `hybrid` side by side, with each
   mode's latency and a marker on articles more than one mode found. Use it to see what each mode finds and misses.
-* **Settings** (`/reader/settings`): this browser's preferences (theme, text size, default search mode, results per
+* **Settings** (`/reader/settings`): this browser's preferences (theme, text size, search method, results per
   search); the mirror's status, reasons, snapshot, article and passage counts, search modes and, if not all modes are
   usable, why; and sign out.
 
-**When semantic search is unavailable**, a `semantic` or `hybrid` search shows "This search mode is unavailable" with
-the reason (the same sentences as in [When a search says `semantic_unavailable`](#when-a-search-says-semantic_unavailable))
-and no results. It does not fall back to keywords: the person picks another mode. The lab shows the reason in that
-column and still answers in the others.
+**Search is automatic** ([D20](DECISIONS.md#d20)). Nobody picks a mode: a search runs `hybrid` (keyword and meaning
+together), and the results page says "Searched by keyword and by meaning". A browser can fix one method instead on the
+settings page ("Search method": Automatic, Keyword, Semantic or Hybrid).
+
+**When semantic search is unavailable**, an automatic search still answers: it shows keyword results under the line
+"Keyword results only. Search by meaning is unavailable right now:" and the reason (the same sentences as in
+[When a search says `semantic_unavailable`](#when-a-search-says-semantic_unavailable)). Expect that line for a few
+hours after each monthly build, until the catch-up has finished and Qdrant has indexed it, and always on a box with no
+semantic index. A browser that fixed `semantic` or `hybrid` in its settings gets "This search method is unavailable"
+with the reason, no results, and a link to search automatically; a fixed method is never replaced. The lab shows the
+reason in that column and still answers in the others.
 
 Article pages are built from the stored text, so they have no links, references or images. Those are planned
 ([ROADMAP.md](ROADMAP.md#the-reader)).
@@ -462,7 +469,8 @@ Article pages are built from the stored text, so they have no links, references 
 | `reader sign-in failed request=... reason=key` (or `primary`) | A wrong or revoked key, or the primary key, was pasted |
 | `sign-in required request=...` | A page was asked for without a usable key |
 | `cross-site request refused request=...` | A form post was answered 403 ([Failure modes](#failure-modes-and-recovery)) |
-| `search request=...`, `article request=...`, `lab request=...` | Use of the pages, with the client's name and counts |
+| `search request=...`, `article request=...`, `lab request=...` | Use of the pages, with the client's name and counts; a search line names the mode asked for and the one that answered (`used=`) |
+| `automatic search fell back request=... client=... kind=...` | An automatic search could not use `hybrid` and answered with keywords; `kind` says what failed (`unpaired`: the semantic index is not usable now; the others are the embedding server's) |
 
 ## The first build
 

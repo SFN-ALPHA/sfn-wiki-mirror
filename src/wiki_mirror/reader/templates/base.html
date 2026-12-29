@@ -6,8 +6,9 @@ How it fits: the other templates extend it; `reader.pages` renders them, always 
 Design pointer: docs/ROADMAP.md "The reader".
 
 Constraints: no script, no inline style (the Content-Security-Policy would ignore them). `query`
-and `mode` are optional here, so a page with no search of its own need not pass them. "Go" must
-stay the first submit button, which is the one Enter presses.
+and `mode` are optional here, so a page with no search of its own need not pass them. The search
+form has one submit button; it names a mode only when one was chosen, so that automatic search,
+the default, leaves the browser's preference to apply.
 -#}
 <!doctype html>
 <html lang="en"{% if prefs.theme != "auto" %} data-theme="{{ prefs.theme }}"{% endif %}{% if prefs.text_size != "normal" %} data-text="{{ prefs.text_size }}"{% endif %}>
@@ -27,12 +28,11 @@ stay the first submit button, which is the one Enter presses.
   <form class="search-form header-search" role="search" action="/reader/search" method="get">
     <label class="visually-hidden" for="header-q">Search Wikipedia</label>
     <input id="header-q" type="search" name="q" value="{{ query|default('') }}" maxlength="500" placeholder="Search Wikipedia" autocomplete="off">
-    {# Only a search page names its mode; elsewhere the browser's preference applies. #}
-    {% if mode is defined %}
+    {# Only a search by a chosen method names it; elsewhere the browser's preference applies. #}
+    {% if mode is defined and mode != "auto" %}
     <input type="hidden" name="mode" value="{{ mode }}">
     {% endif %}
-    <button type="submit">Go</button>
-    <button type="submit" name="fulltext" value="1">Search</button>
+    <button type="submit">Search</button>
   </form>
   <nav class="site-nav" aria-label="Reader">
     <a href="/reader/lab">Search lab</a>

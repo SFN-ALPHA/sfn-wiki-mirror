@@ -29,6 +29,7 @@ only the conclusion, and say what was accepted as a cost.
 | [D17](#d17) | 2026-12-04 | Semantic search is ready when nothing significant is left to index; Qdrant keeps 28G outside builds; the optimizer gets 8 threads |
 | [D18](#d18) | 2026-12-04 | Qdrant 1.12.6, because 1.12.4 loses deletes made during an optimization; a repair sweep and a count check guard the data |
 | [D19](#d19) | 2026-12-29 | The reader signs a browser in with a cookie that holds a client key, accepted on `/reader` paths only; the primary key cannot sign in, and cross-site form posts are refused |
+| [D20](#d20) | 2026-12-29 | The reader searches automatically by default: hybrid when it can be served, else keyword results with a line saying so; a mode asked for by name, and the API and MCP, still never fall back |
 
 <a id="d1"></a>
 ## D1 - 2026-10-16 - A local Wikipedia mirror
@@ -1174,3 +1175,59 @@ exploitable and its defects are closed in this change.
   `deploy/constraints.txt`) and, before that, the newer versions the workstation had drifted to (0.148.0,
   1.9.0); 3,334 tests passed on both. The interpreter was Python 3.14 both times; the box runs 3.13, which no
   run covered.
+
+## D20 - 2026-12-29 - The reader searches automatically, and says when it could only use keywords
+
+**Context.** The reader's first version made a person pick a search mode: radio buttons on the home page, a tab per
+mode on the results page, and two buttons ("Go" for an exact title, "Search" for results). The maintainer asked for a
+search that just works: one box, and the reader runs the best search it can. Two rules stand in the way of doing
+that naively. [D10](#d10) says a `semantic` or `hybrid` search that cannot be served is an error, never keyword
+results under another mode's name, and [CLAUDE.md](../CLAUDE.md) counts a silent fallback as a defect. And hybrid is
+not the API's default yet, because its fusion weights are untuned: on the evaluation sample equal-weight fusion's
+hit@1 (0.713) trailed dense alone (0.823) with hard negatives ([ROADMAP.md](ROADMAP.md#w2-the-semantic-build), items
+5 and 6).
+
+**Decision.**
+
+* **The reader has a fourth choice, `auto`, and it is the default.** It exists in the reader only
+  (`reader.prefs.READER_MODES`); `SEARCH_MODES`, the HTTP API and the MCP tools are unchanged, and their default
+  stays `lexical`.
+* **Automatic runs `hybrid`, and falls back to `lexical` in the same request when hybrid cannot be served.** The
+  results page then says so in one line with the reason (`Keyword results only. Search by meaning is unavailable
+  right now: ...`), and answers 200. The fallback is announced, never silent: a person sees which search answered.
+* **A mode asked for by name keeps D10's rule.** `lexical`, `semantic` or `hybrid` from the settings page or a
+  `mode=` parameter behaves as before: unavailable means the reason, no results and 503, with a link to search
+  automatically instead.
+* **One button.** An exact title or redirect opens its article, anything else lists results. The mode radios and
+  tabs are gone; the search lab still compares the three modes side by side, and the settings page still lets a
+  browser fix one.
+* **No guessing from the wording of the question.** Automatic does not sort questions from names to pick a mode:
+  hybrid already ranks an exact title match first, and such a rule would be a guess nobody has measured.
+
+**Alternatives considered.**
+
+* **Make hybrid the reader's default and keep the error.** Rejected: for hours after every monthly swap, until the
+  catch-up finishes and Qdrant has indexed it ([D15](#d15), [D17](#d17)), every search would show an error to
+  someone who chose nothing.
+* **Fall back for the API and MCP too.** Rejected: an agent cannot read a line of text above the results, and a
+  caller that asked for `hybrid` must be able to trust that it got it.
+* **Wait for the fusion-weight check.** Not chosen: the check decides what the best search is, not whether a
+  person should have to choose. Because the reader promises only "automatic", what runs behind it can change with
+  that result and nothing a person sees changes.
+
+**Consequences.**
+
+* **Automatic is only as good as untuned hybrid until the fusion-weight check is run.** That check now decides
+  two things: the API's default and what automatic runs.
+* **Every reader search embeds the question** on the embedding server when the semantic index is usable, where
+  before only a search in `semantic` or `hybrid` did. It is the API user's one permitted connection
+  ([D10](#d10)); no new egress.
+* **A reader search takes about half a second instead of about 27 ms** when hybrid answers. When the embedding
+  server is down, the first searches wait for its timeout before falling back; the query embedder's breaker then
+  opens and they fall back at once, apart from the trial call it lets through after each pause.
+* **On a box with no semantic index, every automatic search carries the "keyword results only" line.** Accepted:
+  it is true, and it is quiet.
+* **Full results for a phrase that is also a title** are no longer one click away: the search opens the article.
+  The search lab lists results for any phrase.
+* **The log** names the mode that answered (`used`) and counts fallbacks (`reader_search_fallback`, with the
+  kind of failure), never the question.

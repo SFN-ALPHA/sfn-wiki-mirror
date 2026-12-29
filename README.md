@@ -165,18 +165,19 @@ JavaScript, follow the browser's light or dark theme, and fit a phone.
        alt="An article page in the web reader: a contents list on the left, the article's sections on the right">
 </p>
 
-| Search, with a tab for each mode | On a phone, in dark mode |
+| Search results | On a phone, in dark mode |
 |---|---|
-| <img src="docs/images/reader-search.png" width="560" alt="Search results in the web reader, with tabs for keyword, semantic and hybrid"> | <img src="docs/images/reader-phone.png" width="230" alt="The same article at phone width in dark mode"> |
+| <img src="docs/images/reader-search.png" width="560" alt="Search results in the web reader: ranked passages, with a line saying which search answered"> | <img src="docs/images/reader-phone.png" width="230" alt="The same article at phone width in dark mode"> |
 
-*The screenshots come from the test suite's eight sample articles, where only keyword search exists; on a full mirror
-the semantic and hybrid tabs work too.*
+*The screenshots come from the test suite's eight sample articles, where only keyword search exists, so the results
+page carries its "keyword results only" line; on a full mirror the search also matches by meaning.*
 
-- **Search box:** "Go" opens the article with that exact title, "Search" lists ranked passages.
+- **One search box.** An exact title opens its article; anything else lists ranked passages. The reader picks the
+  method itself: keyword and meaning together when the semantic index is usable, keyword results otherwise, with a
+  line saying so ([D20](docs/DECISIONS.md#d20)).
 - **Search lab:** one question through `lexical`, `semantic` and `hybrid` side by side, with each mode's latency, to
   see what each finds and misses.
-- **Settings:** theme, text size, default search mode and results per search for this browser, and the mirror's
-  status.
+- **Settings:** theme, text size, search method and results per search for this browser, and the mirror's status.
 - **Signing in:** make a key with `wiki-mirror key add reader` and paste it once; the browser stays signed in for 30
   days. The primary key is refused.
 

@@ -297,6 +297,11 @@ wire contract is in [API.md](API.md) and [MCP.md](MCP.md).
 `_Guard` as the API. There is no second search path: a page leases the served (collection, store) pair and calls the
 same `WikiSearch` as REST and MCP, and the settings page shows a selection of the same health report.
 
+* **Automatic search** ([D20](DECISIONS.md#d20)). By default a reader search runs `hybrid` and, when that raises
+  `SemanticUnavailableError`, runs `lexical` under the same lease and shows the reason above the results. The
+  choice lives in `reader/pages.py` and the `auto` value in `reader/prefs.py`; `search.py` has no such mode, and a
+  mode named outright is never replaced.
+
 * **The guard's two doors.** A bearer header works everywhere. On `/reader` paths the key may also come in the
   `wm_reader` cookie; sign-in, sign-out and `/reader/static/` need none; a `GET` or `HEAD` without a key is redirected
   to sign-in; and any other method whose `Origin` is not this service is refused (403) before a key is looked at.

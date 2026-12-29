@@ -16,6 +16,11 @@ the keyword index by default; semantic and hybrid search are now available as op
   sidebar), a search lab that runs one question through all three modes side by side, "Random article", and a settings
   page with per-browser preferences and the mirror's status. No JavaScript; nothing is written on the box. Links,
   references and images are planned ([docs/ROADMAP.md](docs/ROADMAP.md#the-reader)).
+- **Automatic search in the reader** ([D20](docs/DECISIONS.md#d20)): one box and one button. A search runs `hybrid`
+  and, when that cannot be served, shows keyword results under a line that says so and why. The mode radios, the mode
+  tabs and the separate "Go" button are gone; a browser can still fix one method on the settings page, and a method
+  fixed there is never replaced. The HTTP API and MCP are unchanged: their default stays `lexical` and they never fall
+  back.
 - **Browser sign-in with a dedicated key** ([D19](docs/DECISIONS.md#d19)): `wiki-mirror key add reader`, paste it at
   `/reader/sign-in`. The key is kept in a cookie honoured on `/reader` paths only; the primary key is refused.
   Sign-in, sign-out and the static files are the only paths open without a key.

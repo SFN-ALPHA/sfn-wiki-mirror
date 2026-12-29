@@ -20,16 +20,18 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
-from typing import Final, cast
+from typing import Final
 from urllib.parse import parse_qs, quote, unquote, urlencode
 
 from starlette.requests import Request, cookie_parser
 from starlette.responses import Response
 
-from wiki_mirror.search import SEARCH_MODES, SearchMode
+from wiki_mirror.search import SEARCH_MODES
 
 __all__ = [
+    "AUTO_MODE",
     "PREFS_COOKIE",
+    "READER_MODES",
     "RESULT_COUNTS",
     "TEXT_SIZES",
     "THEMES",
@@ -57,6 +59,11 @@ THEMES: Final = ("auto", "light", "dark")
 TEXT_SIZES: Final = ("small", "normal", "large")
 #: Results on a search page; 20 is the most the API allows (`SearchBody.limit`).
 RESULT_COUNTS: Final = (10, 20)
+#: The reader's own search method, which picks the best one it can run. It is not one of
+#: `search.SEARCH_MODES`: the API and MCP do not offer it.
+AUTO_MODE: Final = "auto"
+#: Every search method the reader accepts, in a URL or a preference.
+READER_MODES: Final = (AUTO_MODE, *SEARCH_MODES)
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,8 +72,8 @@ class Prefs:
 
     theme: str = "auto"
     text_size: str = "normal"
-    #: The mode of a search whose URL names none.
-    mode: SearchMode = "lexical"
+    #: The method of a search whose URL names none; `auto` lets the reader choose.
+    mode: str = AUTO_MODE
     #: Results on a search page.
     results: int = 20
 
@@ -85,7 +92,7 @@ def prefs_from_form(fields: Mapping[str, str]) -> Prefs:
     return Prefs(
         theme=theme if theme in THEMES else default.theme,
         text_size=text_size if text_size in TEXT_SIZES else default.text_size,
-        mode=cast("SearchMode", mode) if mode in SEARCH_MODES else default.mode,
+        mode=mode if mode in READER_MODES else default.mode,
         results=results.get(fields.get("results", ""), default.results),
     )
 

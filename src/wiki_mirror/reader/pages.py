@@ -15,6 +15,9 @@ Non-obvious constraints:
 * **Nothing is written on the box.** Preferences live in the browser's cookie. Nothing here opens
   a connection of its own; a `semantic` or `hybrid` search embeds its query inside `WikiSearch`,
   as the API's does.
+* **Automatic search is the reader's own** (`prefs.AUTO_MODE`, the default): it runs `hybrid`,
+  and where that cannot be served it shows `lexical` results and says so. A method a person chose
+  is never replaced by another.
 * **Query text and titles are never logged**, and an invalid search is not echoed back.
 * **`/reader/static/` is reachable without signing in** (the sign-in page uses the stylesheet),
   so it serves the files that are directly in `STATIC_DIR` by exact name and nothing else.
@@ -40,6 +43,8 @@ from starlette.responses import PlainTextResponse, RedirectResponse, Response
 from wiki_mirror.reader.article import anchor_for, parse_article
 from wiki_mirror.reader.forms import FormError, read_form
 from wiki_mirror.reader.prefs import (
+    AUTO_MODE,
+    READER_MODES,
     RESULT_COUNTS,
     TEXT_SIZES,
     THEMES,
@@ -53,6 +58,7 @@ from wiki_mirror.records import normalise_title, oldid_url
 from wiki_mirror.search import (
     SEARCH_MODES,
     SearchMode,
+    SearchReply,
     SearchResult,
     SemanticUnavailableError,
     WikiSearch,
@@ -98,20 +104,6 @@ _STATIC_MISS_HEADERS: Final = {
 
 #: For redirects that must not be remembered: a new random article, the freshly saved settings.
 _NO_STORE: Final = {"Cache-Control": "no-store"}
-
-
-@dataclass(frozen=True, slots=True)
-class _Mode:
-    """One search mode as a page offers it."""
-
-    name: str
-    label: str
-    #: Whether a search can use it now; an unavailable one is still shown, and says why on use.
-    available: bool
-    #: Whether it is the mode of the page being shown.
-    current: bool
-    #: The same search in this mode; empty on the home page, where the mode is a form field.
-    url: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,22 +187,6 @@ def _search_url(query: str, mode: str | None = None, *, fulltext: bool = False) 
     return "/reader/search?" + urlencode(fields)
 
 
-def _modes(
-    available: Sequence[str], current: str, *, query: str = "", fulltext: bool = False
-) -> list[_Mode]:
-    """Every search mode, marked for availability, with links that keep `query` and `fulltext`."""
-    return [
-        _Mode(
-            name=name,
-            label=_MODE_LABELS[name],
-            available=name in available,
-            current=name == current,
-            url=_search_url(query, name, fulltext=fulltext) if query else "",
-        )
-        for name in SEARCH_MODES
-    ]
-
-
 def _result(result: SearchResult) -> _Result:
     """Shape a search reply's result, linking to the innermost heading of its section path."""
     heading = result.section.rsplit(SECTION_SEPARATOR, 1)[-1]
@@ -274,7 +250,8 @@ def _too_long(request: Request) -> Response:
         request,
         422,
         "That search cannot be run",
-        f"A search is at most {_MAX_QUERY_CHARS} characters, in keyword, semantic or hybrid mode.",
+        f"A search is at most {_MAX_QUERY_CHARS} characters, "
+        "by automatic, keyword, semantic or hybrid search.",
     )
 
 
@@ -298,6 +275,60 @@ def _log_unavailable(
             "kind": unavailable.kind,
         },
     )
+
+
+def _log_fallback(unavailable: SemanticUnavailableError, request_id: str, client: str) -> None:
+    """Note that an automatic search fell back to keywords; no query text.
+
+    At INFO and without the reason's sentence, unlike `_log_unavailable`: nobody asked for the
+    method that is missing, and it is missing for every search during the monthly catch-up.
+    """
+    logger.info(
+        "automatic search fell back request=%s client=%s kind=%s",
+        request_id,
+        client,
+        unavailable.kind,
+        extra={
+            "component": "reader",
+            "event": "reader_search_fallback",
+            "request_id": request_id,
+            "client": client,
+            "kind": unavailable.kind,
+        },
+    )
+
+
+def _search_chosen(
+    search: WikiSearch, query: str, limit: int, chosen: str, request_id: str, client: str
+) -> tuple[SearchReply, SearchMode, str | None]:
+    """Run a search by the method the reader was asked for.
+
+    Args:
+        search: The served snapshot's search; the caller holds its lease.
+        query: What to search for.
+        limit: The most results to return.
+        chosen: One of `READER_MODES`.
+        request_id: The request's id, carried into the search's log lines.
+        client: The signed-in client's name, for the log.
+
+    Returns:
+        The reply, the mode that answered, and why an automatic search fell back to keywords
+        (None when it did not).
+
+    Raises:
+        SemanticUnavailableError: An explicitly chosen mode cannot be served. Never for
+            `AUTO_MODE`.
+    """
+    if chosen != AUTO_MODE:
+        # The caller checked `chosen` against `READER_MODES`, which mypy cannot follow.
+        mode = cast("SearchMode", chosen)
+        return search.search(query, limit, mode, request_id=request_id), mode, None
+    try:
+        return search.search(query, limit, "hybrid", request_id=request_id), "hybrid", None
+    except SemanticUnavailableError as unavailable:
+        _log_fallback(unavailable, request_id, client)
+        reply = search.search(query, limit, "lexical", request_id=request_id)
+        return reply, "lexical", unavailable.reason
 
 
 def _log_index_error(request_id: str, client: str) -> None:
@@ -429,7 +460,13 @@ def _choices(prefs: Prefs) -> list[_Choice]:
             "Text size",
             options(prefs.text_size, [(value, value.capitalize()) for value in TEXT_SIZES]),
         ),
-        _Choice("mode", "Default search mode", options(prefs.mode, list(_MODE_LABELS.items()))),
+        _Choice(
+            "mode",
+            "Search method",
+            options(
+                prefs.mode, [(AUTO_MODE, "Automatic (recommended)"), *_MODE_LABELS.items()]
+            ),
+        ),
         _Choice(
             "results",
             "Results per search",
@@ -472,14 +509,12 @@ def build_pages_router(
 
     @router.get("/reader/")
     def home_route(request: Request) -> Response:
-        """The search box, the snapshot's date and the modes usable now."""
+        """The search box and the snapshot's date."""
         with served.lease() as serving:
             if serving is None:
                 return _not_ready(request)
             snapshot = serving.store.snapshot.date
-            available = serving.search.modes
-        modes = _modes(available, _prefs(request).mode)
-        return _render(request, "home.html", {"snapshot": snapshot, "modes": modes})
+        return _render(request, "home.html", {"snapshot": snapshot})
 
     @router.get("/reader/search")
     def search_route(
@@ -492,10 +527,12 @@ def build_pages_router(
         if not q.strip():
             return RedirectResponse("/reader/", status_code=303)
         chosen = prefs.mode if mode is None else mode
-        if len(q) > _MAX_QUERY_CHARS or chosen not in SEARCH_MODES:
+        if len(q) > _MAX_QUERY_CHARS or chosen not in READER_MODES:
             return _too_long(request)
         full = fulltext == "1"
         results: list[_Result] = []
+        used: SearchMode | None = None
+        fallback: str | None = None
         reason: str | None = None
         try:
             with served.lease() as serving:
@@ -505,10 +542,8 @@ def build_pages_router(
                     exact = serving.store.by_title(q)
                     if exact is not None:
                         return RedirectResponse(article_url(exact.title), status_code=303)
-                available = serving.search.modes
-                # `chosen` was checked against `SEARCH_MODES` above, which mypy cannot follow.
-                reply = serving.search.search(
-                    q, prefs.results, cast("SearchMode", chosen), request_id=request_id
+                reply, used, fallback = _search_chosen(
+                    serving.search, q, prefs.results, chosen, request_id, client
                 )
                 results = [_result(result) for result in reply.results]
         except SemanticUnavailableError as unavailable:
@@ -522,10 +557,11 @@ def build_pages_router(
             )
         else:
             logger.info(
-                "search request=%s client=%s mode=%s query_chars=%d results=%d",
+                "search request=%s client=%s mode=%s used=%s query_chars=%d results=%d",
                 request_id,
                 client,
                 chosen,
+                used,
                 len(q),
                 len(results),
                 extra={
@@ -534,6 +570,7 @@ def build_pages_router(
                     "request_id": request_id,
                     "client": client,
                     "mode": chosen,
+                    "used": used,
                     "query_chars": len(q),
                     "results": len(results),
                 },
@@ -544,10 +581,13 @@ def build_pages_router(
             {
                 "query": q,
                 "mode": chosen,
-                "modes": _modes(available, chosen, query=q, fulltext=full),
+                "mode_label": _MODE_LABELS.get(chosen, ""),
+                "used": used,
+                "fallback": fallback,
                 "results": results,
                 "unavailable": reason,
-                "fulltext_url": None if full else _search_url(q, chosen, fulltext=True),
+                "auto_url": _search_url(q, AUTO_MODE, fulltext=full),
+                "lab_url": "/reader/lab?" + urlencode({"q": q}),
             },
             status=200 if reason is None else 503,
         )

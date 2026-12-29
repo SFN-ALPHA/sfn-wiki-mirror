@@ -5,8 +5,9 @@ over a real finalized store and an in-memory index (with a fake embedding server
 needs all three modes), or a stub search for the index errors. The clock and the random pick
 are injected.
 Failure paths named: a blank query (redirect, or the lab's empty form), an unknown mode and an
-over-long query (422, not echoed), no snapshot (503), semantic search unavailable (its reason,
-never other results), Qdrant refusing or unreachable (503, or one failed lab column), an unknown
+over-long query (422, not echoed), no snapshot (503), a chosen semantic search unavailable (its
+reason, never other results), an automatic one unable to search by meaning (keyword results,
+saying why), Qdrant refusing or unreachable (503, or one failed lab column), an unknown
 article (404), an empty store (404), a settings post that is not a form (400), a health report
 that is empty, wrongly typed or raising, an unknown or escaping static name (404), markup in
 Wikipedia's text or the health report (escaped), and query or title text reaching a log (never).
@@ -39,7 +40,7 @@ from wiki_mirror.reader.pages import article_url, build_pages_router
 from wiki_mirror.reader.prefs import Prefs, encode
 from wiki_mirror.reader.templating import SECURITY_HEADERS
 from wiki_mirror.records import Article
-from wiki_mirror.search import SearchReply, SearchResult
+from wiki_mirror.search import SearchReply, SearchResult, SemanticUnavailableError
 from wiki_mirror.serving import ServedSnapshot
 
 pytestmark = pytest.mark.contract
@@ -144,13 +145,17 @@ def test_reader_bare_prefix_redirects_to_home(reader: TestClient) -> None:
     assert (response.status_code, response.headers["location"]) == (308, "/reader/")
 
 
-def test_home_page_shows_the_snapshot_date_and_the_modes(reader: TestClient) -> None:
+def test_home_page_shows_the_snapshot_date_and_one_button_per_search_box(
+    reader: TestClient,
+) -> None:
     response = reader.get("/reader/")
     assert response.status_code == 200
     assert "Snapshot of 2026-10-01" in response.text
-    for label in ("Keyword", "Semantic", "Hybrid"):
-        assert label in response.text
-    assert response.text.count("(unavailable now)") == 2
+    # Two search boxes, the header's and the page's own.
+    assert response.text.count("<button") == 2
+    assert response.text.count('<button type="submit">Search</button>') == 2
+    for absent in ('type="radio"', 'name="mode"', 'name="fulltext"'):
+        assert absent not in response.text
 
 
 @pytest.mark.parametrize("url", ["/reader/search", "/reader/search?q=%20%20"])
@@ -170,14 +175,12 @@ def test_search_fulltext_suppresses_going_to_the_article(reader: TestClient) -> 
     response = reader.get("/reader/search", params={"q": "Zeppelin airship", "fulltext": "1"})
     assert response.status_code == 200
     assert 'href="/reader/wiki/Zeppelin_airship' in response.text
-    assert "Search for pages containing" not in response.text
 
 
 def test_search_results_link_to_the_article_at_the_section(reader: TestClient) -> None:
     response = reader.get("/reader/search", params={"q": "mooringmast"})
     assert response.status_code == 200
     assert 'href="/reader/wiki/Zeppelin_airship#Early_history"' in response.text
-    assert "fulltext=1" in response.text
     assert 'value="mooringmast"' in response.text
 
 
@@ -186,12 +189,11 @@ def test_search_disambiguation_result_is_tagged(reader: TestClient) -> None:
     assert '<span class="tag">disambiguation</span>' in response.text
 
 
-def test_search_no_results_says_so_and_offers_the_other_modes(reader: TestClient) -> None:
+def test_search_no_results_says_so_and_offers_the_search_lab(reader: TestClient) -> None:
     response = reader.get("/reader/search", params={"q": "qqqunknownword"})
     assert response.status_code == 200
     assert "No results for" in response.text
-    assert "mode=semantic" in response.text
-    assert "mode=hybrid" in response.text
+    assert 'href="/reader/lab?q=qqqunknownword"' in response.text
 
 
 @pytest.mark.parametrize(
@@ -229,6 +231,114 @@ def test_search_semantic_unavailable_is_503_with_its_reason_and_no_results(
     assert response.status_code == 503
     assert "no semantic index yet" in response.text
     assert 'class="results"' not in response.text
+    assert 'href="/reader/search?q=mercury+planet&amp;mode=auto"' in response.text
+
+
+class _AutoSearch:
+    """A stub search that records the modes asked of it and fails the ones it is told to."""
+
+    modes = ("lexical", "semantic", "hybrid")
+
+    def __init__(self, **failures: Exception) -> None:
+        self._failures = failures
+        self.asked: list[str] = []
+
+    def search(self, query: str, limit: int, mode: str, *, request_id: str) -> SearchReply:
+        self.asked.append(mode)
+        if mode in self._failures:
+            raise self._failures[mode]
+        found = SearchResult(1, 11, f"Found by {mode}", "", "text", 1.0, "", False)
+        return SearchReply(snapshot="2026-10-01", mode=mode, results=(found,))
+
+
+def _stub_search(search: _AutoSearch, **params: str) -> httpx.Response:
+    """A results page over a stub search, which has no store for the exact-title check."""
+    client = _app(StubServed(search))
+    return client.get("/reader/search", params={"q": "planet", "fulltext": "1", **params})
+
+
+@pytest.mark.parametrize("params", [{}, {"mode": "auto"}], ids=["preference", "url"])
+def test_search_automatic_with_hybrid_available_searches_by_keyword_and_meaning(
+    params: dict[str, str],
+) -> None:
+    search = _AutoSearch()
+    response = _stub_search(search, **params)
+    assert response.status_code == 200
+    assert search.asked == ["hybrid"]
+    assert "Found by hybrid" in response.text
+    assert "Searched by keyword and by meaning." in response.text
+
+
+@pytest.mark.parametrize("kind", ["unpaired", "timeout"])
+def test_search_automatic_with_hybrid_unavailable_shows_keyword_results_and_why(
+    kind: str,
+) -> None:
+    search = _AutoSearch(hybrid=SemanticUnavailableError("the meaning index is away", kind))
+    response = _stub_search(search)
+    assert response.status_code == 200
+    assert search.asked == ["hybrid", "lexical"]
+    assert "Found by lexical" in response.text
+    assert "Keyword results only." in response.text
+    assert "unavailable right now: the meaning index is away." in response.text
+
+
+def test_search_automatic_over_an_unpaired_snapshot_shows_keyword_results(
+    reader: TestClient,
+) -> None:
+    response = reader.get("/reader/search", params={"q": "mooringmast"})
+    assert response.status_code == 200
+    assert 'class="results"' in response.text
+    assert "Keyword results only." in response.text
+    assert "no semantic index yet" in response.text
+
+
+@pytest.mark.parametrize(
+    "failures",
+    [
+        {"hybrid": ResponseHandlingException(OSError("refused"))},
+        {
+            "hybrid": SemanticUnavailableError("away", "timeout"),
+            "lexical": ResponseHandlingException(OSError("refused")),
+        },
+    ],
+    ids=["hybrid_call", "fallback_call"],
+)
+def test_search_automatic_qdrant_error_is_the_503_page(failures: dict[str, Exception]) -> None:
+    response = _stub_search(_AutoSearch(**failures))
+    assert response.status_code == 503
+    assert "passage index could not answer" in response.text
+
+
+def test_search_chosen_keyword_mode_is_named_and_links_to_automatic(
+    reader: TestClient,
+) -> None:
+    response = reader.get("/reader/search", params={"q": "mooringmast", "mode": "lexical"})
+    assert response.status_code == 200
+    assert "Search method: Keyword." in response.text
+    assert 'href="/reader/search?q=mooringmast&amp;mode=auto">Use automatic' in response.text
+    assert '<input type="hidden" name="mode" value="lexical">' in response.text
+
+
+def test_search_automatic_results_leave_the_header_form_without_a_mode(
+    reader: TestClient,
+) -> None:
+    response = reader.get("/reader/search", params={"q": "mooringmast", "mode": "auto"})
+    assert response.status_code == 200
+    assert 'name="mode"' not in response.text
+
+
+def test_search_logs_an_automatic_fallback_without_the_query(
+    reader: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    reader.get("/reader/search", params={"q": "mooringmast"})
+    (record,) = [
+        r for r in caplog.records if getattr(r, "event", "") == "reader_search_fallback"
+    ]
+    assert (record.levelname, record.kind) == ("INFO", "unpaired")
+    assert (record.request_id, record.client) == ("req-1", "tester")
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert "mooringmast" not in _logged(caplog)
 
 
 @pytest.mark.parametrize(
@@ -363,17 +473,20 @@ def test_reader_every_page_has_the_security_headers_and_no_script_or_style(
         "/reader/settings",
     ],
 )
-def test_header_on_every_page_has_the_navigation_and_both_search_buttons(
+def test_header_on_every_page_has_the_navigation_and_one_search_button(
     reader: TestClient, url: str
 ) -> None:
     text = reader.get(url).text
+    header = text[text.index("<header") : text.index("</header>")]
     for href in ("/reader/lab", "/reader/random", "/reader/settings"):
-        assert f'<a href="{href}">' in text
-    go = text.index('<button type="submit">Go</button>')
-    assert go < text.index('<button type="submit" name="fulltext" value="1">Search</button>')
+        assert f'<a href="{href}">' in header
+    assert header.count("<button") == 1
+    assert '<button type="submit">Search</button>' in header
+    assert 'name="fulltext"' not in header
+    assert 'name="mode"' not in header
 
 
-def test_header_search_button_shows_results_for_an_exact_title(reader: TestClient) -> None:
+def test_search_fulltext_shows_results_for_an_exact_title(reader: TestClient) -> None:
     response = reader.get("/reader/search?q=Mercury&fulltext=1")
     assert response.status_code == 200
     assert 'class="results"' in response.text
@@ -415,6 +528,20 @@ def test_settings_post_sets_the_cookie_and_redirects(base_url: str, secure: bool
     assert {a.lower() for a in attributes} == expected | ({"secure"} if secure else set())
 
 
+def test_settings_page_offers_automatic_search_selected_by_default(reader: TestClient) -> None:
+    text = reader.get("/reader/settings").text
+    assert "Search method" in text
+    assert 'value="auto" checked> Automatic (recommended)' in text
+    assert ("mode", "auto") in _checked(text)
+
+
+def test_settings_post_of_automatic_mode_is_saved(reader: TestClient) -> None:
+    response = reader.post("/reader/settings", data={"mode": "auto"})
+    assert response.status_code == 303
+    assert response.headers["set-cookie"].startswith(f"wm_prefs={encode(Prefs(mode='auto'))};")
+    assert ("mode", "auto") in _checked(reader.get("/reader/settings").text)
+
+
 def test_settings_post_that_is_not_a_form_is_400_and_sets_nothing(reader: TestClient) -> None:
     response = reader.post("/reader/settings", json={"theme": "dark"})
     assert response.status_code == 400
@@ -438,7 +565,6 @@ def test_search_without_a_mode_uses_the_preferred_one_even_when_unavailable(
     response = reader.get("/reader/search?q=planet", headers=headers)
     assert response.status_code == 503
     assert "no semantic index yet" in response.text
-    assert 'value="semantic" checked disabled' in reader.get("/reader/", headers=headers).text
 
 
 def test_search_mode_in_the_url_wins_over_the_preference(reader: TestClient) -> None:
@@ -715,7 +841,8 @@ def test_search_logs_the_query_length_and_never_the_query(
     reader.get("/reader/search", params={"q": "mooringmast"})
     (record,) = [r for r in caplog.records if getattr(r, "event", "") == "reader_search"]
     assert (record.levelname, record.name) == ("INFO", "wiki_mirror.reader")
-    assert (record.query_chars, record.results, record.mode) == (11, 1, "lexical")
+    assert (record.query_chars, record.results) == (11, 1)
+    assert (record.mode, record.used) == ("auto", "lexical")
     assert (record.request_id, record.client) == ("req-1", "tester")
     assert "mooringmast" not in _logged(caplog)
 

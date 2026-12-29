@@ -1,10 +1,11 @@
 {#
-The reader's home page: a large search box with a mode choice, and the snapshot's date.
+The reader's home page: a large search box, and the snapshot's date.
 
-How it fits: rendered by `reader.pages` for GET /reader/ with `snapshot` and `modes`.
+How it fits: rendered by `reader.pages` for GET /reader/ with `snapshot`.
 Design pointer: docs/ROADMAP.md "The reader".
 
-Constraints: an unavailable mode is shown, disabled, so a reader knows it exists.
+Constraints: the form names no search method, so the browser's preference applies (automatic
+unless another was saved).
 -#}
 {% extends "base.html" %}
 {% block content %}
@@ -15,20 +16,8 @@ Constraints: an unavailable mode is shown, disabled, so a reader knows it exists
     <div class="search-form">
       <label class="visually-hidden" for="home-q">Search the encyclopedia</label>
       <input id="home-q" type="search" name="q" maxlength="500" placeholder="Search for an article or a question" autocomplete="off" autofocus>
-      {# As in the header: "Go" opens an exact title, "Search" always lists results. #}
-      <button type="submit">Go</button>
-      <button type="submit" name="fulltext" value="1">Search</button>
+      <button type="submit">Search</button>
     </div>
-    <fieldset class="mode-choice">
-      <legend>Search mode</legend>
-      {% for item in modes %}
-      <label>
-        <input type="radio" name="mode" value="{{ item.name }}"{% if item.current %} checked{% endif %}{% if not item.available %} disabled{% endif %}>
-        {{ item.label }}{% if not item.available %} <span class="muted">(unavailable now)</span>{% endif %}
-
-      </label>
-      {% endfor %}
-    </fieldset>
   </form>
   <p class="muted">Snapshot of {{ snapshot }}</p>
 </div>

@@ -85,10 +85,10 @@ Phases 1 and 2, no firewall change before Phase 3.
 
 ### Phase 1: the reader on today's stored text
 
-Built 2026-12-29 on the branch `reader`, reviewed, and not yet merged to `main`. No data changes. The suite
-passed on the box's pinned dependency set, on Python 3.14; the box's Python 3.13 is not covered
-([D19](DECISIONS.md#d19)). Nobody has used it against the real snapshot yet: it has been looked at only over the
-eight fixture records.
+Built, reviewed, merged and deployed on 2026-12-29. No data changes. The suite passed on the box's pinned
+dependency set, on Python 3.14; the box's Python 3.13 is not covered ([D19](DECISIONS.md#d19)). On the box the
+sign-in page, the redirect to it and the stylesheet answer; nobody has signed in against the real snapshot yet,
+so the pages themselves have been looked at only over the eight fixture records.
 
 * **Sign-in** ([D19](DECISIONS.md#d19)). A browser cannot send a bearer header on a click, so `/reader/sign-in`
   takes a client key issued for the reader (`wiki-mirror key add reader`; the primary key is refused) and sets an
@@ -98,12 +98,17 @@ eight fixture records.
   session: revoking the key signs the browser out within seconds and the box gains no server secret to manage,
   at the cost of a key at rest in the browser. A form post from another site is refused. The service is plain HTTP on
   the LAN, so the cookie is not marked `Secure` unless the request came over HTTPS.
-* **Pages.** `/reader/` (a search box, the snapshot date, the modes available), `/reader/search?q=&mode=`
-  (results with title, section, snippet and score; a mode picker; an exact title goes straight to its article,
+* **Pages.** `/reader/` (a search box and the snapshot date), `/reader/search?q=&mode=`
+  (results with title, section, snippet and score; an exact title goes straight to its article,
   as on Wikipedia, unless `fulltext=1`), and `/reader/wiki/<Title>` (the article from the stored text: headings,
   paragraphs, lists, the infobox beside the lead, data tables, figure captions, a contents sidebar, "redirected
   from", a disambiguation note, and a footer with the snapshot date, the `?oldid=` link to the exact revision and
   the licence). A page answers with the status the API would give for the same condition (404, 422, 503).
+* **Automatic search** ([D20](DECISIONS.md#d20), added the same day). One box and one button: the reader runs
+  `hybrid`, and when that cannot be served it shows keyword results under a line saying so and why. Nobody picks
+  a mode to search; a browser can still fix one on the settings page, and a mode fixed that way is never
+  replaced. What automatic runs is to be revisited with the fusion-weight check
+  ([W2, item 6](#w2-the-semantic-build)).
 * **The search lab.** `/reader/lab?q=` runs one question through `lexical`, `semantic` and `hybrid` side by side,
   each column showing rank, title, section, snippet, score and the mode's own latency, with hits that appear in
   more than one column marked, so a person can see what each mode finds and misses. It calls the same search
@@ -111,7 +116,7 @@ eight fixture records.
   pending). A semantic or hybrid question is embedded through the API's existing egress
   ([D10](DECISIONS.md#d10)); nothing new opens.
 * **The settings page.** `/reader/settings` holds three things. Preferences, kept per browser in a cookie so
-  nothing is written on the box: light or dark theme, text size, default search mode, results per page. The
+  nothing is written on the box: light or dark theme, text size, search method, results per page. The
   mirror's status: snapshot date, article and passage counts, search modes, health. Tools: the search lab, a
   random article, sign out.
 * **Recognisable as Wikipedia.** A hand-written stylesheet modelled on Wikipedia's desktop skin: serif headings

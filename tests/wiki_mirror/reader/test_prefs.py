@@ -12,6 +12,7 @@ from itertools import product
 import pytest
 
 from wiki_mirror.reader.prefs import (
+    READER_MODES,
     RESULT_COUNTS,
     TEXT_SIZES,
     THEMES,
@@ -20,7 +21,6 @@ from wiki_mirror.reader.prefs import (
     prefs_from_form,
     read_prefs,
 )
-from wiki_mirror.search import SEARCH_MODES
 
 pytestmark = pytest.mark.unit
 
@@ -29,13 +29,22 @@ _DARK = Prefs(theme="dark", text_size="large", mode="hybrid", results=10)
 
 @pytest.mark.parametrize("header", ["", "wm_reader=abc"])
 def test_read_prefs_without_the_cookie_gives_the_defaults(header: str) -> None:
-    assert read_prefs(header) == Prefs("auto", "normal", "lexical", 20)
+    assert read_prefs(header) == Prefs("auto", "normal", "auto", 20)
 
 
 def test_read_prefs_every_valid_value_round_trips() -> None:
-    for values in product(THEMES, TEXT_SIZES, SEARCH_MODES, RESULT_COUNTS):
-        prefs = Prefs(*values)  # type: ignore[arg-type]
+    for values in product(THEMES, TEXT_SIZES, READER_MODES, RESULT_COUNTS):
+        prefs = Prefs(*values)
         assert read_prefs(f"wm_prefs={encode(prefs)}") == prefs
+
+
+@pytest.mark.parametrize("mode", ["auto", "lexical", "semantic", "hybrid"])
+def test_prefs_from_form_known_mode_is_kept(mode: str) -> None:
+    assert prefs_from_form({"mode": mode}).mode == mode
+
+
+def test_prefs_from_form_unknown_mode_is_automatic() -> None:
+    assert prefs_from_form({"mode": "psychic"}).mode == "auto"
 
 
 def test_encode_value_needs_no_cookie_quoting() -> None:

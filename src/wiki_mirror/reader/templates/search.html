@@ -1,8 +1,10 @@
 {#
-Search results: mode tabs, then one entry per article, or why there are none.
+Search results: how they were found, then one entry per article, or why there are none.
 
-How it fits: rendered by `reader.pages` for GET /reader/search with `query`, `mode`, `modes`,
-`results`, `unavailable` (the reason a mode cannot be served, or None) and `fulltext_url`.
+How it fits: rendered by `reader.pages` for GET /reader/search with `query`, `mode` (the method
+asked for, `auto` or a mode), `mode_label` (a chosen mode's name), `used` (the mode that
+answered, or None), `fallback` (why automatic search gave keyword results only, or None),
+`results`, `unavailable` (why a chosen mode cannot be served, or None), `auto_url` and `lab_url`.
 Design pointer: docs/ROADMAP.md "The reader".
 
 Constraints: titles, sections and snippets are Wikipedia's text and reach the page only as
@@ -13,24 +15,20 @@ escaped variables. When `unavailable` is set there are no results, by design.
 {% block content %}
 <div class="search-page">
   <h1>Search results</h1>
-  <nav class="mode-tabs" aria-label="Search mode">
-    <ul>
-      {% for item in modes %}
-      <li>
-        <a href="{{ item.url }}"{% if item.current %} aria-current="page"{% endif %}>{{ item.label }}{% if not item.available %} <span class="muted">(unavailable)</span>{% endif %}</a>
-      </li>
-      {% endfor %}
-    </ul>
-  </nav>
-  {% if fulltext_url %}
-  <p><a href="{{ fulltext_url }}">Search for pages containing “{{ query }}”</a></p>
-  {% endif %}
   {% if unavailable %}
   <div class="alert" role="alert">
-    <p><strong>This search mode is unavailable:</strong> {{ unavailable }}.</p>
-    <p>Choose another mode above to search now.</p>
+    <p><strong>This search method is unavailable:</strong> {{ unavailable }}.</p>
+    <p><a href="{{ auto_url }}">Search automatically instead</a></p>
   </div>
-  {% elif results %}
+  {% else %}
+  {% if mode != "auto" %}
+  <p class="search-method muted">Search method: {{ mode_label }}. <a href="{{ auto_url }}">Use automatic search</a></p>
+  {% elif fallback %}
+  <p class="search-method notice">Keyword results only. Search by meaning is unavailable right now: {{ fallback }}.</p>
+  {% else %}
+  <p class="search-method muted">Searched by keyword and by meaning.</p>
+  {% endif %}
+  {% if results %}
   <ol class="results">
     {% for result in results %}
     <li class="result">
@@ -49,12 +47,8 @@ escaped variables. When `unavailable` is set there are no results, by design.
   </ol>
   {% else %}
   <p>No results for “{{ query }}”.</p>
-  <p>Try another search mode:</p>
-  <ul>
-    {% for item in modes if not item.current %}
-    <li><a href="{{ item.url }}">{{ item.label }}</a>{% if not item.available %} <span class="muted">(unavailable now)</span>{% endif %}</li>
-    {% endfor %}
-  </ul>
+  <p><a href="{{ lab_url }}">Compare search methods in the search lab</a></p>
+  {% endif %}
   {% endif %}
 </div>
 {% endblock %}

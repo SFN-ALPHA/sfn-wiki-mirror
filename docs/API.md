@@ -405,12 +405,12 @@ preferences and its sign-in live in cookies. How to set it up is in [OPERATIONS.
 | Method and path | What it shows | Statuses |
 |---|---|---|
 | `GET /reader` | Redirect to `/reader/` | 308 |
-| `GET /reader/` | A search box, the mode choice and the snapshot date | 200, 503 |
-| `GET /reader/search?q=&mode=&fulltext=` | Ranked results (10 or 20, a preference). `mode` defaults to the browser's preference. Unless `fulltext=1`, a `q` that is an article's title or redirect goes straight to the article. A blank `q` goes home. | 200, 303, 422, 503 |
+| `GET /reader/` | A search box and the snapshot date | 200, 503 |
+| `GET /reader/search?q=&mode=&fulltext=` | Ranked results (10 or 20, a preference). `mode` is `auto`, `lexical`, `semantic` or `hybrid` and defaults to the browser's preference, which is `auto` unless changed (below). Unless `fulltext=1`, a `q` that is an article's title or redirect goes straight to the article. A blank `q` goes home. | 200, 303, 422, 503 |
 | `GET /reader/wiki/<Title>` | The article from the stored text: headings, paragraphs, lists, the infobox beside the lead, data tables, figure captions, a contents sidebar, "Redirected from", a disambiguation note, and a footer with the snapshot date, the `?oldid=` link and the licence | 200, 404, 503 |
 | `GET /reader/lab?q=` | One question through `lexical`, `semantic` and `hybrid` side by side, 10 results each, with each mode's latency and a marker on articles another mode also found | 200, 422, 503 |
 | `GET /reader/random` | Redirect to some article | 303, 404, 503 |
-| `GET /reader/settings` | Preferences (theme, text size, default search mode, results per search), the mirror's status, links to the tools, sign out | 200 |
+| `GET /reader/settings` | Preferences (theme, text size, search method, results per search), the mirror's status, links to the tools, sign out | 200 |
 | `POST /reader/settings` | Saves the preferences in the `wm_prefs` cookie (one year) | 303, 400 |
 | `GET /reader/sign-in` | The sign-in form; a browser already signed in is sent on | 200, 303 |
 | `POST /reader/sign-in` | Checks the posted key and sets the cookie | 303, 400, 401, 403 |
@@ -420,10 +420,16 @@ preferences and its sign-in live in cookies. How to set it up is in [OPERATIONS.
 Any other reader address is an HTML 404 page for a signed-in browser.
 
 **Errors are pages here**, with the status the API gives for the same condition: 404 unknown article; 422 a query over
-500 characters or an unknown `mode`; 503 no snapshot yet, or the index could not answer. A `semantic` or `hybrid`
-search that cannot be served is a 503 page with the reason, never keyword results. The lab is 200 with each column
-saying its own state (503 only when no snapshot is served). The cross-site refusal below, `401`, `405` and `500`
-stay JSON.
+500 characters or an unknown `mode`; 503 no snapshot yet, or the index could not answer. The lab is 200 with each
+column saying its own state (503 only when no snapshot is served). The cross-site refusal below, `401`, `405` and
+`500` stay JSON.
+
+**Automatic search ([D20](DECISIONS.md#d20)).** `auto` is the reader's own mode; `POST /v1/wiki/search` and the MCP
+tools do not have it. It runs `hybrid`, and when hybrid cannot be served it runs `lexical` in the same request and
+answers 200 with the keyword results under one line that says so and why (`Keyword results only. Search by meaning is
+unavailable right now: ...`, with the same reason sentences as `503 semantic_unavailable`). A mode named outright is
+never replaced: a `semantic` or `hybrid` search that cannot be served is a 503 page with the reason, no results, and a
+link to search automatically.
 
 **Signing in.**
 
