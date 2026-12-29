@@ -377,6 +377,10 @@ pie
   which holds two article stores and two keyword indexes side by side for a few hours.
 - **Searching needs no GPU, but embedding the corpus does;** on a CPU the first run takes weeks. Qdrant keeps about
   7.5 GB of memory pinned with both indexes loaded and uses the rest of its allowance as cache.
+- **How long will embedding all of Wikipedia take you?** About 480 days divided by the passages a second your
+  embedding server sustains: the reference cluster's 220 a second makes it about two days, 50 a second about ten.
+  The run reports its own rate and time left within minutes of starting
+  ([estimating your own run](docs/PERFORMANCE.md#embedding)).
 
 Every figure, with how it was measured: [docs/SIZING.md](docs/SIZING.md). What limits each stage and what hardware
 helps: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).

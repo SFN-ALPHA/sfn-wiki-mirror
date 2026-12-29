@@ -204,13 +204,41 @@ embeds 41,848,746 passages once; a monthly catch-up embeds about 1.64 million (D
 
 | Sustained passages/s | First full run | One month's catch-up embeddings |
 |---|---|---|
+| 10 | 48 days | 46 hours |
+| 25 | 19 days | 18 hours |
 | 50 | 9.7 days | 9.1 hours |
 | 100 | 4.8 days | 4.6 hours |
 | 220 (measured, first run) | 2.2 days | 2.1 hours |
 | 240 (measured ceiling, five nodes) | 2.0 days | 1.9 hours |
+| 500 | 23 hours | 55 minutes |
+| 1,000 | 12 hours | 27 minutes |
 
 The first run also needs about a further day for Qdrant's graph build ([OPERATIONS.md](OPERATIONS.md#the-semantic-index-w2-the-first-embedding-run)).
 A box that only needs the keyword index has no use for any of this.
+
+**Estimating your own run.** One number decides it: the passages a second your embedding server sustains on real
+passages.
+
+> days for the whole of English Wikipedia = about **480 / passages per second**
+
+(41,848,746 passages / 86,400 seconds a day = 484; arithmetic.) Three ways to get that number, cheapest first:
+
+1. **Start the run and read it.** `wiki-mirror embed-now`, then `wiki-mirror logs embed`: every minute the run logs
+   its passages a second over the last minute and overall, and its own estimate of the time left. The reader's
+   settings page shows the same percent complete and time remaining ([OPERATIONS.md](OPERATIONS.md#the-reader)).
+   The run is checkpointed, so stopping it after a few minutes loses nothing
+   ([interruptions and resuming](OPERATIONS.md#interruptions-and-resuming)). Read it after a few minutes, not the
+   first: the reference run began at about 175 passages/s and averaged 220 over the whole corpus, because the rate
+   depends on passage length.
+2. **From tokens a second**, if your server reports them: passages/s = tokens/s / 209 (the average real passage,
+   measured above). The reference cluster's 45,000 to 50,000 tokens/s is 215 to 239 passages/s.
+3. **From effective TFLOPS**, if you have calibrated them: hours = about 1,300 / effective TFLOPS
+   ([SIZING.md](SIZING.md#compute-to-embed-the-corpus-estimates)). Do not use a GPU's rated peak: small-batch
+   embedding serving reached 20-40% of it here.
+
+The only hardware this was measured on is the reference cluster: four nodes with consumer GPUs gave 220 passages/s
+(about 55 a node), and a fifth node took the ceiling to about 240. No figure for a particular GPU model is given
+because none was measured in isolation; measure yours with the first method.
 
 **Knobs.**
 
