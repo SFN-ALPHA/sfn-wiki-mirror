@@ -52,6 +52,10 @@ dependencies = [
     # Article text compression in the store (about 3x on prose). Python 3.14 has zstd in the
     # standard library; the project floor is 3.12.
     "zstandard>=0.23",
+    # The reader's pages (src/wiki_mirror/reader/): templates with autoescaping on, because
+    # every page shows untrusted Wikipedia text. BSD-3; MarkupSafe, its one dependency, has
+    # manylinux wheels.
+    "jinja2>=3.1",
 ]
 
 [project.optional-dependencies]
