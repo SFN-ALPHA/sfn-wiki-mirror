@@ -20,7 +20,8 @@ As of 2026-12-09.
   the same day; the count is back to the expected one and health is `ok`.
 * **Not built:** the rest of W3 (carry-forward parse, validation, the keyword in-place apply, the audit), the
   golden-set check at full scale, the fusion-weight check and the focused snippet.
-* **Next:** the web reader with a search lab, then article annotations (the table and sections below).
+* **Next:** [the reader](#the-reader), in three phases decided 2026-12-29; Phase 1 is being built on the branch
+  `reader`. Then article annotations for agents (the table and sections below).
 
 | Phase | What | Status |
 |---|---|---|
@@ -31,8 +32,8 @@ As of 2026-12-09.
 | Nightly self-update | `update.sh` with deferral, format guard, rollback ([D4](DECISIONS.md#d4)) | Built 2026-10-17; opt-in for an installation (`--auto-update`), on for the maintainer's |
 | Monthly build | The timer's full build beside the live collection, then the alias swap | **The first unattended run (2026-11-02) failed** on Qdrant out-of-memory kills and went unseen for 25 days ([OPERATIONS.md](OPERATIONS.md#the-monthly-build)); fixed 2026-11-27 ([D11](DECISIONS.md#d11), `Wants=` on Qdrant, killed builds marked `failed`) and the November build resumed by hand on a 32 GB container; it finished and swapped in on 2026-11-27 (7,256,393 articles, 41,709,533 passages, no OOM kill). The build of the 2026-12-01 snapshot, the first test of the fix, ran unattended and passed: timer 2026-12-01 23:40 CST, serving 2026-12-02 09:22 (download about 40 min, parse 1 h 46 min, index 7 h 16 min; 7,270,257 articles, 41,848,744 passages; no OOM kill, no Qdrant restart) |
 | **Alerts** | Health's `status` is the one signal: it turns `degraded` on a failed build, a stale snapshot, a held, failed or rolled-back update, a long deferral, a stalled build and the maintenance causes, and an external monitor polls it ([D12](DECISIONS.md#d12), [OPERATIONS.md](OPERATIONS.md#alerts)) | **Built 2026-11-28** (pull, not push). The operator points a monitor at health with `wiki-mirror key add monitor`. Moved up from "later" by the November failure |
-| **Annotations** | What the parser drops today, kept beside the text: links, images, references, infobox fields, tables, math, quality signals and more; article reads return them | **Planned 2026-10-19**, [below](#article-annotations-and-the-reader); missed the 2026-11-02 build, target the 2027-01-02 build (or a hand-started rebuild) |
-| **Reader** | A web portal on the LAN: search, results, article text with clickable links, and a search lab that runs one question through `lexical`, `semantic` and `hybrid` side by side | **Next** (the operator's priority, 2026-11-28). Planned 2026-10-19, [below](#part-3-the-reader); it can start against today's article reads |
+| **Annotations** | What the parser drops today, kept beside the text: links, images, references, infobox fields, tables, math, quality signals and more; article reads return them | **Planned 2026-10-19**, [below](#article-annotations); not started. It missed the 2026-11-02 build and will miss the 2027-01-02 one; since 2026-12-29 it is no longer tied to a build date, because the reader's stored pages give it a source to read |
+| **Reader** | A web portal on the LAN that looks and works like Wikipedia: search in every mode, the real article with local links, tables, infobox and references, images cached as articles are visited, a search lab and a settings page | **In progress** (the operator's priority since 2026-11-28; plan revised 2026-12-29, [below](#the-reader)). Phase 1, the reader on today's stored text, is being built on the branch `reader`; Phase 2 (real pages) and Phase 3 (images) follow |
 | **W2** | Semantic index, hybrid search, query-focused snippet | **In progress.** Built: the embedding run ([D7](DECISIONS.md#d7)), the `semantic` and `hybrid` search modes, opt-in with the default still `lexical` ([D10](DECISIONS.md#d10)), and the [semantic catch-up](#the-semantic-catch-up) ([D14](DECISIONS.md#d14)); the first catch-up, October to November, ran on 2026-11-29, and until a catch-up completes (and Qdrant has indexed it, [D17](DECISIONS.md#d17)) `semantic` and `hybrid` answer 503, which is the case from each monthly swap on. Not done: the golden-set check at full scale, the fusion-weight check, the focused snippet, and making hybrid the default. History: the cut was decided 2026-10-19 ([D5](DECISIONS.md#d5)), the first full run finished 2026-10-22, and the index moved to disk with a 24G cap on 2026-10-23 ([D8](DECISIONS.md#d8)) |
 | **W3** | Monthly in-place updates | Designed ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)). Partly built: the semantic half, the in-place catch-up ([D14](DECISIONS.md#d14)), started by itself after each successful build since 2026-12-03 ([D15](DECISIONS.md#d15); untested on the box until the 2027-01-02 build). Not started: carry-forward parse, validation, the keyword in-place apply and the audit |
 
@@ -45,7 +46,7 @@ only the text that changed.
 **The order, and why (revised 2026-11-28).** Neither annotations nor the catch-up was built before the November
 build, which then failed. The order now: (1) the monthly build made safe and its failures visible (done
 2026-11-27); (2) alerts, so a failure is seen in hours, not weeks (built 2026-11-28, [D12](DECISIONS.md#d12); the
-operator has put setting up the monitor aside for now); (3) **the [reader](#part-3-the-reader), next, by the
+operator has put setting up the monitor aside for now); (3) **the [reader](#the-reader), next, by the
 operator's choice**: a web portal to browse the library and to try keyword, semantic and hybrid search by hand
 (the search lab); it needs neither annotations nor the catch-up to start; (4) the semantic catch-up, bringing the semantic index from 2026-10-01 to 2026-11-01 (its first increment, the
 store it needs, shipped 2026-11-28 as [D13](DECISIONS.md#d13); the engine and the `embed` command that calls it were
@@ -54,14 +55,189 @@ follows the build of the 2026-12-01 snapshot (the timer fired 2026-12-02 05:00 U
 `semantic` and `hybrid` answer 503, so the search lab can try them only after it; (5) annotations, for the 2027-01-02 build, since they change the
 parser and so need a full parse; (6) the rest of W3.
 
-## Article annotations and the reader
+**Revised 2026-12-29.** Items 1, 2 and 4 are done. The reader (3) is now three phases with its own section,
+[below](#the-reader), and it no longer waits for annotations: it stores the real article HTML itself. Annotations
+(5) follow the reader and will read those stored pages, so they no longer need a parser change or a build date.
+
+## The reader
+
+**Goal.** A person on the LAN searches and reads the mirror in a browser, on pages that look and work like
+Wikipedia: the real article with its links, tables, infobox, references and images, every link leading to the
+local copy of its target, and keyword, semantic and hybrid search one click apart. **Done when** an article found
+by search shows as Wikipedia shows it, its links open local articles, its images appear, and the settings page
+says what the image cache holds.
+
+**Decided 2026-12-29 with the operator.** This replaces the reader plan of 2026-10-19, which rebuilt each page
+from the stored plain text plus link annotations captured in a monthly build, and showed images as placeholders.
+Three decisions changed it:
+
+1. **The real article HTML is stored.** The stored text has tables and infoboxes flattened and links and
+   references dropped (`src/wiki_mirror/parse.py`), so no page rebuilt from it can look like Wikipedia. The
+   Enterprise records carry the full Parsoid HTML, and their chunks stay on the NAS for the two newest snapshots
+   (`retain_snapshots`), so a pass over them fills a new file with no download and no rebuild.
+2. **Images are cached for the articles that are visited, not mirrored in bulk.** Only a tiny share of the
+   mirror is ever read, and a bulk copy is weeks of polite downloading (the assessment is under Phase 3).
+3. **It is built in three phases**, each usable by itself: the reader on today's stored text, then real pages,
+   then images.
+
+The pages are server-rendered by the existing API process on its own port: no JavaScript, no new service for
+Phases 1 and 2, no firewall change before Phase 3.
+
+### Phase 1: the reader on today's stored text
+
+In progress since 2026-12-29 on the branch `reader`. No data changes, so it can ship as soon as it passes review.
+
+* **Sign-in.** A browser cannot send a bearer header on a click, so `/reader/sign-in` takes a client key (best:
+  one issued for the reader with `wiki-mirror key add reader`) and sets an `HttpOnly`, `SameSite=Strict` cookie
+  limited to `/reader`. The guard (`_Guard` in `api.py`) accepts that cookie on `/reader` paths only; the
+  sign-in page and the stylesheet are the only paths open without a key, and every other route keeps requiring
+  the bearer header. The cookie holds the key itself, not a signed session: revoking the key signs the browser
+  out at once and the box gains no server secret to manage, at the cost of a key at rest in the browser. The
+  service is plain HTTP on the LAN, so the cookie is not marked `Secure` unless the request came over HTTPS.
+  This is a security change and gets a `reviewer` and a decision row when it merges.
+* **Pages.** `/reader/` (a search box, the snapshot date, the modes available), `/reader/search?q=&mode=`
+  (results with title, section, snippet and score; a mode picker; an exact title goes straight to its article,
+  as on Wikipedia, unless `fulltext=1`), and `/reader/wiki/<Title>` (the article from the stored text: headings,
+  paragraphs, lists, the infobox beside the lead, data tables, figure captions, a contents sidebar, "redirected
+  from", a disambiguation note, and a footer with the snapshot date, the `?oldid=` link to the exact revision and
+  the licence). A page answers with the status the API would give for the same condition (404, 422, 503).
+* **The search lab.** `/reader/lab?q=` runs one question through `lexical`, `semantic` and `hybrid` side by side,
+  each column showing rank, title, section, snippet, score and the mode's own latency, with hits that appear in
+  more than one column marked, so a person can see what each mode finds and misses. It calls the same search
+  path as the API and MCP. A mode that cannot run shows its plain reason (for example that a catch-up is
+  pending). A semantic or hybrid question is embedded through the API's existing egress
+  ([D10](DECISIONS.md#d10)); nothing new opens.
+* **The settings page.** `/reader/settings` holds three things. Preferences, kept per browser in a cookie so
+  nothing is written on the box: light or dark theme, text size, default search mode, results per page. The
+  mirror's status: snapshot date, article and passage counts, search modes, health. Tools: the search lab, a
+  random article, sign out.
+* **Recognisable as Wikipedia.** A hand-written stylesheet modelled on Wikipedia's desktop skin: serif headings
+  with the thin rule, the link colours, the infobox floated right, the contents on the left, light and dark.
+  Wikipedia's own stylesheets, logo and images are not copied. Usable on a phone, semantic markup, visible
+  keyboard focus.
+* **Untrusted text.** Every string from Wikipedia reaches a page through a template with autoescaping on
+  (Jinja2), never by joining strings. Every page carries a `Content-Security-Policy` that allows no script and no
+  inline style, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`
+  (`src/wiki_mirror/reader/templating.py`).
+* **Privacy, as for the API.** Query text and titles are never logged; a reader request logs its route, client
+  name and counts only.
+* **Existing tools considered (2026-11-28); none fits, so the reader is built:**
+  * **Kiwix** (`kiwix-serve`) serves ZIM files: the HTML and images of a separate Wikipedia export, of its own
+    date (121 GB with images, 49 GB without, for the editions listed in December 2026). It is a different
+    library, not a browser for this one, and cannot call this search. zim-pro is a front end over
+    `kiwix-serve`, so the same applies.
+  * **Qdrant's built-in dashboard** inspects collections and points, but it cannot embed a question or show an
+    article's text. It is reachable today, read-only, through an SSH tunnel to the loopback port
+    (`ssh -L 6333:localhost:6333 <box>`, then `http://localhost:6333/dashboard`); never open Qdrant's port.
+  * **Meilisearch and Manticore** are other search engines, not a UI for this one.
+
+### Phase 2: real pages
+
+The article as Wikipedia renders it, with local links. It starts with a measurement and ends with a pass the
+operator runs.
+
+1. **Measure on one chunk of the served snapshot** (about 100,000 articles): bytes per article of cleaned HTML
+   after compression (with and without a trained zstd dictionary), the pass's speed, and how much of the HTML is
+   `style` attributes and template style blocks. The eight fixture records average 41 KB of HTML and compress
+   about 5 times with zlib, which is too small a sample to size the file from; the parse stage of the December
+   build took 1 h 46 min with five workers, which is the order of time to expect for the pass.
+2. **A pages file per snapshot**, beside the article store and sharing its life: built beside, swapped together,
+   deleted together. It is a separate SQLite file with its own schema version, one compressed row per article,
+   so the text store stays at schema 2, `deploy/FORMAT` does not change, the nightly update is not held and the
+   snapshot being served is untouched. A snapshot without the file falls back to Phase 1's text view, and the
+   page says so rather than pretend.
+3. **The cleaner**, run when the file is built: an allow-list of elements, attributes and URL schemes, written
+   against real records. Everything else is dropped: scripts, event attributes, forms, embedded objects, the
+   template style blocks, Parsoid's `data-mw` and ids the reader does not use. The reader's own stylesheet
+   covers the classes Wikipedia's templates rely on (infobox, wikitable, hatnote, navbox, reference list,
+   thumbnail, message box). Whether `style` attributes are dropped or passed through a property allow-list is
+   decided on the measurement. The HTML is untrusted, so this is security code: top coder tier, a `reviewer`,
+   and the no-script policy at serving time stays as the second line.
+4. **Links.** `a[rel="mw:WikiLink"]` becomes `/reader/wiki/<Title>`, with its section fragment; a target the
+   store does not hold shows as plain text; an external link keeps its address and opens with no referrer.
+   Search results land on the matching section's anchor.
+5. **The stage.** A resumable `pages` stage with a checkpoint per chunk, one run at a time under the build lock,
+   reading the chunks already on the NAS. The operator starts the first run by hand for the snapshot then
+   served; afterwards it starts by itself after each successful build, as the semantic catch-up does
+   ([D15](DECISIONS.md#d15)).
+6. **Mathematics** needs nothing from Wikimedia: current Parsoid HTML carries native MathML with no image
+   fallback (checked on a live page, 2026-12-29).
+
+The pages file and the cleaner get a decision row with the measurement when they are built.
+
+### Phase 3: images, cached as articles are visited
+
+**What was assessed (2026-12-29).**
+
+* **There is no usable full copy to download.** Wikimedia publishes no current media dump: the last media
+  tarballs (the your.org mirror) are from 2013, and a proposal to produce them again has no date
+  ([Wikipedia:Database download](https://en.wikipedia.org/wiki/Wikipedia:Database_download)). Wikimedia Commons
+  as a whole is about 152 million files and 1.05 PB. English Wikipedia's articles used about 5 million distinct
+  images in 2021; no newer count was found.
+* **Fetching is rate-limited.** Wikimedia asks for at most two connections, 25 Mbps and one cache miss a second
+  on its media servers, and a User-Agent with contact details. A sample of 112 thumbnail size checks at one
+  every 1.5 seconds, with a generic User-Agent, was refused with 429 three times and cut short.
+* **Only standard thumbnail widths are served**: 20, 40, 60, 120, 250, 330, 500, 960, 1280, 1920 and 3840
+  pixels. The stored HTML asks for others: the 220-pixel URL of a fixture image answered 400, the 250 and 330
+  ones 200. Every image URL must be rewritten to a standard width.
+* **Size per image and per article** (280 random articles, 56 thumbnails measured): a 250-pixel thumbnail
+  averaged 20 KB (median 13.5 KB), a 500-pixel one 57 KB (median 38 KB), and an article uses about six images,
+  icons included: about 0.35 MB an article at 500 pixels, so 10,000 articles read is about 3.5 GB.
+* **A copy can be kept current cheaply.** The media server sends a content fingerprint (`ETag`) and answers a
+  request that quotes it with 304 and no body (checked). Its `Last-Modified` is the time the thumbnail was
+  generated, not the upload time, so only the fingerprint is compared.
+* **Licences.** Images are not all free. About 829,000 files hosted on English Wikipedia itself are non-free
+  (fair use), and Wikimedia's own page says use outside Wikipedia "may be illegal". Each image links to its
+  file page, which carries its author and licence.
+
+**The design.**
+
+* **First visit:** the page shows its images from Wikimedia in the browser, at standard widths, and hands the
+  list to a fetcher on the box. **Back-fill:** the fetcher saves one standard-size thumbnail of each to local
+  disk at Wikimedia's pace. **Later visits:** an image with a local copy is served by the box; only the missing
+  ones come from Wikimedia. Pages are illustrated at once even when the fetcher is throttled or down.
+* **The fetcher is its own service and Unix user** with one firewall rule, to Wikimedia's media servers. It
+  sends a User-Agent with a contact address taken from the box's configuration (never from the repository), and
+  backs off as `Retry-After` says. **The API still opens no new outbound connection and writes nothing to the
+  store or the index** (constraint 6 in [CLAUDE.md](../CLAUDE.md)): it hands the list to the fetcher locally and
+  serves the cached files read-only. Loading images in the browser adds Wikimedia's media hosts to the pages'
+  `img-src`. All of this is a security change: top coder tier, a `reviewer`, a decision row.
+* **Bounded.** The cache has a size cap (20 GB is generous by the figures above) and drops the images viewed
+  longest ago when it is full.
+* **Kept current.** Each image is stored with its fingerprint and the date it was last checked. When an article
+  is opened and a cached image has not been checked for 30 days, the fetcher asks whether it changed: unchanged
+  updates the date, changed replaces the copy, gone upstream (deleted or renamed) removes the copy too. A changed
+  image therefore shows stale once. Images are the latest as of their last check, not matched to the snapshot's
+  date; Wikipedia behaves the same way.
+* **Privacy.** With remote loading on, Wikimedia sees the reading device's address and which images it loads.
+  The pages send only their origin as the referrer, never the article's address; hiding the referrer altogether
+  is reported to draw throttling ([T413570](https://phabricator.wikimedia.org/T413570)). A per-browser setting
+  chooses between local copies plus Wikimedia (the default), local copies only, and no images.
+* **In the settings page:** articles visited, images shown, served locally against from Wikimedia, files and
+  bytes downloaded, re-checked, updated and removed upstream, the cache's size against its cap, the queue, the
+  failures and the last throttle. Counts only: no list of visited articles is kept, and the cached files are the
+  only trace of what was read. Two tools: refresh this article's images, and re-check every cached image at the
+  fetcher's normal pace.
+* **Open, to settle before this phase is built:** whether the non-free files hosted on English Wikipedia are
+  cached like the rest or always loaded from Wikimedia.
+
+**Out of scope for the reader:** a bulk image mirror, original-size files, editing, any route that writes to the
+store or the index, and Wikipedia's own stylesheets and logo.
+
+## Article annotations
+
+**Revised 2026-12-29.** The reader no longer depends on this work and is no longer part of it (it has its own
+section, [above](#the-reader)). What remains is for agents: the kinds, payloads and reply shapes below stand.
+What changes is where capture reads from. Once the reader's Phase 2 stores each article's cleaned HTML, the
+annotations can be read from that file, at build time or at read time, instead of by a parser change that only a
+full build delivers; Part 1's capture and store layout are to be redesigned on that basis when the work is taken
+up, and the build dates below are history.
 
 **Goal.** An article read gives the full picture, not just the prose: an agent can follow its links and its
 editors' "main article" pointers without a new search, check which source backs a sentence, read infobox facts
-and table data as structure, see which images the article shows, and judge how far to trust what it read. A
-person on the LAN can search and read the mirror in a browser with the same links. **Done when** a `wiki_read`
-reply carries the window's annotations (bounded), following a link is a plain `wiki_read` of its target, and the
-reader shows a searched article with working local links.
+and table data as structure, see which images the article shows, and judge how far to trust what it read.
+**Done when** a `wiki_read` reply carries the window's annotations (bounded) and following a link is a plain
+`wiki_read` of its target.
 
 **Why now.** The parser keeps clean text only (`src/wiki_mirror/parse.py`): it drops link targets, references,
 hatnotes, "See also", cleanup banners and `[citation needed]`, flattens infoboxes and tables, and ignores record
@@ -69,7 +245,8 @@ fields such as the Wikidata id. All of it can only be captured when an article i
 build. The monthly timer runs a full build on the 2nd of each month at 05:00 UTC (until W3, every monthly job is a
 full build), so whatever capture is installed on the box before a build arrives with that build at no extra cost.
 Missing a build means a hand-started rebuild (about 14 hours) or waiting for the next one. The first target, the
-2026-11-02 build, was missed; **the target is now the 2027-01-02 build.**
+2026-11-02 build, was missed, and the second, the 2027-01-02 build, was given up on 2026-12-29 when capture
+stopped depending on a build (the revision note above).
 
 ### Part 1: capture (parser and store)
 
@@ -185,82 +362,13 @@ banner and a `[citation needed]` position.
 * [API.md](API.md) and [MCP.md](MCP.md) document every kind; the MCP tool description tells the agent the links
   are there to follow and the quality signals are there to weigh.
 
-### Part 3: the reader
-
-A few server-rendered pages served by the existing API process on the same port; no JavaScript, no new
-service, no firewall change.
-
-**Next, by the operator's choice (2026-11-28):** the operator wants a clean, intelligent portal to browse the
-library and to try keyword and semantic search directly, ahead of alerts and monitoring. It starts against today's
-article reads (headings, paragraphs, lists and lead from the stored text), and gains links, infobox, references and
-the rest when annotations land.
-
-* **The search lab** (added 2026-11-28): `/reader/lab?q=` runs one question through `lexical`, `semantic` and
-  `hybrid` side by side, each column showing rank, title, section, snippet, score and the mode's own latency, with
-  hits that appear in more than one column marked, so a person can see what each mode finds and misses. It calls
-  the same search path as the API and MCP (one path behind every door). When `semantic` and `hybrid` are
-  unavailable it shows their plain reason (for example that the semantic index is of an earlier snapshot, or that a catch-up is in
-  progress).
-  A semantic or hybrid query embeds the question through the API's existing egress to the embedding server
-  ([D10](DECISIONS.md#d10)); nothing new opens. The ordinary search page takes a mode too, `lexical` by default.
-* **Existing tools considered (2026-11-28); none fits, so the reader is built:**
-  * **Kiwix** (`kiwix-serve`) serves ZIM files: the HTML and images of a separate Wikipedia export, of its own date.
-    It is a different library, not a browser for this one, and cannot call this search. It can sit beside the
-    mirror in its own container for illustrated reading, and the reader can link to it; that is an option, not a
-    dependency. zim-pro is a front end over `kiwix-serve`, so the same applies.
-  * **Qdrant's built-in dashboard** inspects collections and points, but it cannot embed a question or show an
-    article's text. It is reachable today, read-only, through an SSH tunnel to the loopback port
-    (`ssh -L 6333:localhost:6333 <box>`, then `http://localhost:6333/dashboard`); never open Qdrant's port.
-  * **Meilisearch and Manticore** are other search engines, not a UI for this one.
-  * What is borrowed instead: a small classless stylesheet (for example Pico CSS, MIT), vendored and served from
-    `'self'`, so the pages look clean without hand-written CSS; decide in review.
-
-* **Pages:** `/reader/` (a search box), `/reader/search?q=` (results: title, section, snippet, snapshot date),
-  `/reader/wiki/<Title>` (the article: headings from the stored `##` lines, paragraphs, lists, the flattened
-  infobox, links from Part 1 as local `/reader/wiki/` links, unresolved ones as plain text; each image as a
-  captioned placeholder with an "open on Wikimedia Commons" link, never loaded automatically, so a page view
-  sends nothing to Wikimedia and `img-src 'self'` holds; loading thumbnails inline could be a later opt-in
-  setting). With Part 1's data the article page also shows: the short description under the title, cleanup
-  banners and the article's status at the top, "Main article" pointers under their headings, the infobox as a
-  table of its fields, wikitables as tables, footnote markers linking to a reference list at the end with each
-  citation's DOI or URL, math as its LaTeX source, and the coordinates. The page footer
-  carries the snapshot date, the `?oldid=` link to the exact revision on Wikipedia and the CC BY-SA 4.0 licence
-  line. Long articles page by section or by window, using the existing windowed read.
-* **Clean and easy to navigate.** A readable single column (comfortable line length, system fonts, light and
-  dark following the device), usable on a phone. A persistent search box on every page; results with title,
-  short description, section and snippet. On the article page: a table of contents from the section anchors
-  (a sidebar on wide screens, a collapsible list on narrow ones), the infobox beside the lead on wide screens,
-  "Main article" and "See also" pointers where the editors put them, and a related panel at the end (See also,
-  then the pages that link here when that table exists). A redirect lands on the target with "redirected from"
-  shown; a disambiguation page renders as a list of choices with their short descriptions. Every page is a
-  plain link-addressable URL, so the browser's back button, bookmarks and new tabs just work. Keyboard focus is
-  visible and the markup is semantic (headings, lists, `<table>`, `<nav>`) so screen readers work too.
-* **Untrusted text.** Everything from Wikipedia is HTML-escaped on output; a strict `Content-Security-Policy`
-  (`default-src 'self'`, no scripts) and `X-Content-Type-Options: nosniff` on every reader page. One small
-  stylesheet, light and dark. Pages are rendered from templates with autoescaping on by default (Jinja2, a new
-  dependency to pin, or the standard library's `html.escape` behind one small rendering helper; decide in
-  review), never by string concatenation of untrusted text.
-* **Login.** A browser cannot send a bearer header on a click, so the reader gets a sign-in page: the person
-  pastes a client key (best: one issued for the reader with `wiki-mirror key add reader`), and the response sets
-  an `HttpOnly`, `SameSite=Strict` cookie limited to `/reader`. The guard (`_Guard` in `api.py`) accepts that
-  cookie on `/reader/*` routes only; the sign-in page and its form are the only unauthenticated paths, they leak
-  nothing about other paths, and every other route keeps requiring the bearer header. Revoking the key signs
-  the browser out at once. Sign-out clears the cookie. Decide in review whether the cookie holds the key itself
-  or a signed session token (the trade is a server secret to manage against a key at rest in the browser).
-* **Privacy, as for the API.** Query text and titles are never logged; a reader request logs its route, client
-  name and result count only.
-* **Out of scope:** image files, rendered math, full Wikipedia styling (Kiwix does that well; see the README),
-  editing, and any route that writes.
-
 ### Order and ownership
 
-Part 1 first, because of the build date, and it starts with the measurement on one snapshot chunk (annotation
-size, parse slowdown) that settles the store design. Part 1 is large enough to split between coders by kind once
-the mechanism and the store exist: the mechanism, `link`, `section` and the article fields first, then the other
-kinds in parallel. Part 3 can be built at the same time in separate files (a new `reader` module and its
-templates, against today's article reads, with annotations switched on when Parts 1 and 2 land); Part 2 after
-Part 1. Parts 1 and 2 touch the parser, the store and the API's read path, so they get a reviewer; Part 3 gets
-one for the sign-in and the guard change.
+After the reader's Phase 2, which gives capture its source. Part 1 starts with a measurement on one snapshot
+chunk (annotation size, the cost of reading it from the stored pages) that settles the store design, and is
+large enough to split between coders by kind once the mechanism exists: the mechanism, `link`, `section` and the
+article fields first, then the other kinds in parallel. Part 2 follows Part 1. Both touch the API's read path,
+so they get a reviewer.
 
 ## W2: the semantic build
 
@@ -559,7 +667,7 @@ differ.
 
 ## Later, and not planned
 
-* Image files themselves (references to them are planned above), other languages, Wiktionary, Wikidata (a strong candidate for dates, populations and constants),
+* A bulk mirror of image files (the reader caches the images of visited articles, [above](#the-reader)), other languages, Wiktionary, Wikidata (a strong candidate for dates, populations and constants),
   talk and user pages ([DESIGN.md §8](DESIGN.md#8-not-in-scope-now)).
 * A category filter on search. [DESIGN.md §5](DESIGN.md#5-the-design) proposed one; the store keeps categories,
   but the API does not offer it yet.
