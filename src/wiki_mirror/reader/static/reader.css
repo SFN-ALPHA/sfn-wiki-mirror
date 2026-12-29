@@ -626,6 +626,19 @@ button:hover {
   padding-left: 1.2em;
 }
 
+.status dd p {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.status progress {
+  width: 100%;
+  max-width: 20em;
+  margin-right: 0.5em;
+  accent-color: var(--link);
+  vertical-align: middle;
+}
+
 /* Sign-in (reader/templates/sign_in.html) */
 
 main.signin {

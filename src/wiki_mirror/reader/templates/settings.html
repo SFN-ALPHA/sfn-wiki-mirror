@@ -2,8 +2,9 @@
 Settings: this browser's preferences, the mirror's status, and the tools.
 
 How it fits: rendered by `reader.pages` for GET /reader/settings with `choices` (the four
-preferences and their options) and `status` (a selection of the health report, or None when the
-report failed). The preferences form posts back to the same path; sign-out is `reader.auth`'s.
+preferences and their options), `status` (a selection of the health report) and `semantic` (the
+semantic index's state from it); the last two are None when the report failed. The preferences
+form posts back to the same path; sign-out is `reader.auth`'s.
 Design pointer: docs/ROADMAP.md "The reader".
 
 Constraints: the status values are shown as text only; the report is never dumped whole.
@@ -57,6 +58,46 @@ Constraints: the status values are shown as text only; the report is never dumpe
       {% if status.modes_reason %}
       <dt>Why not all modes</dt>
       <dd>{{ status.modes_reason }}</dd>
+      {% endif %}
+    </dl>
+    {% else %}
+    <p>Status unavailable.</p>
+    {% endif %}
+  </section>
+
+  <section>
+    <h2>Semantic index</h2>
+    {% if semantic %}
+    <dl class="status">
+      <dt>State</dt>
+      <dd>{{ semantic.state }}
+        {% if semantic.detail %}
+        <p class="muted">{{ semantic.detail }}</p>
+        {% endif %}
+        {% if semantic.indexing_note %}
+        <p class="muted">After a catch-up Qdrant usually needs 1 to 2 hours to index the new passages.</p>
+        {% endif %}
+      </dd>
+      {% if semantic.progress %}
+      <dt>Progress</dt>
+      <dd>
+        {% if semantic.progress.value is not none %}
+        <progress value="{{ semantic.progress.value }}" max="100">{{ semantic.progress.value }}%</progress>
+        {% endif %}
+        {{ semantic.progress.text }}
+      </dd>
+      {% if semantic.progress.remaining is not none %}
+      <dt>Time remaining</dt>
+      <dd>{{ semantic.progress.remaining }}</dd>
+      {% endif %}
+      <dt>Updated</dt>
+      <dd>{{ semantic.progress.updated }}</dd>
+      {% endif %}
+      {% if semantic.passages is not none %}
+      <dt>Passages</dt>
+      <dd>{{ semantic.passages }}</dd>
+      <dt>Indexed by Qdrant</dt>
+      <dd>{{ semantic.indexed }}</dd>
       {% endif %}
     </dl>
     {% else %}

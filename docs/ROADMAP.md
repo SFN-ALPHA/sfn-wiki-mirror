@@ -117,8 +117,10 @@ so the pages themselves have been looked at only over the eight fixture records.
   ([D10](DECISIONS.md#d10)); nothing new opens.
 * **The settings page.** `/reader/settings` holds three things. Preferences, kept per browser in a cookie so
   nothing is written on the box: light or dark theme, text size, search method, results per page. The
-  mirror's status: snapshot date, article and passage counts, search modes, health. Tools: the search lab, a
-  random article, sign out.
+  mirror's status: snapshot date, article and passage counts, search modes, health, and the semantic index's
+  state, with percent complete and time remaining while an embedding run, a catch-up or a repair is going (the
+  runs publish their progress to `state/semantic_progress.json`). Tools: the search lab, a random article, sign
+  out.
 * **Recognisable as Wikipedia.** A hand-written stylesheet modelled on Wikipedia's desktop skin: serif headings
   with the thin rule, the link colours, the infobox floated right, the contents on the left, light and dark.
   Wikipedia's own stylesheets, logo and images are not copied. Usable on a phone, semantic markup, visible

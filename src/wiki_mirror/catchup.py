@@ -34,6 +34,9 @@ file (`state/index_semantic_<born>.json`, the `catchup_*` fields of `embed._Embe
    catch-up waits `_SETTLE_SECONDS` and counts again before it finishes.
 4. **Finish.** The state moves to `applied_snapshot` T and the catch-up fields are cleared.
 
+The apply, the verify and the repair also publish how far they are in `state/semantic_progress.json`
+(module `progress`), an advisory file for health that no run reads and a finished run removes.
+
 Non-obvious constraints of the engine:
 
 * **Verify always starts from the first listed page, and `applied_snapshot` moves only after a
@@ -278,6 +281,7 @@ from wiki_mirror.embed import (
     semantic_state_file,
 )
 from wiki_mirror.index import _UPSERT_ATTEMPTS, _UPSERT_RETRY_SECONDS, chunker_fingerprint
+from wiki_mirror.progress import ProgressPublisher
 from wiki_mirror.records import (
     PASSAGE_STRIDE,
     Article,
@@ -1759,7 +1763,8 @@ class _CatchUpProgress:
     """Writes a progress line at most every `interval` seconds: counts, rates and stage times.
 
     Never text. The stage times (`_StageTimes`) are busy seconds since the previous line, and are
-    reset when a line is written.
+    reset when a line is written. The same counts and time left are published for health, if a
+    publisher is given.
     """
 
     def __init__(
@@ -1770,6 +1775,8 @@ class _CatchUpProgress:
         done: int,
         state: _EmbedState,
         times: _StageTimes,
+        *,
+        publisher: ProgressPublisher | None = None,
     ) -> None:
         """Start measuring from now, and zero the stage times.
 
@@ -1780,6 +1787,8 @@ class _CatchUpProgress:
             done: Listed pages already done when this run began (a resume).
             state: The state when this run began.
             times: The run's stage times, shared with the pipeline that fills them.
+            publisher: Where to publish the progress; it is published at once, so that a
+                percentage can be shown before the first line.
         """
         self._clock = clock
         self._interval = interval
@@ -1789,6 +1798,9 @@ class _CatchUpProgress:
         times.reset()
         self._began = self._last_time = clock()
         self._last_written = _written(state)
+        self._publisher = publisher
+        if publisher is not None:
+            publisher.publish(done, total, None)
 
     def report(self, name: str, state: _EmbedState, done: int, what: str) -> None:
         """Log a line if the interval has passed: pages done, counts, rates, stage times, time left.
@@ -1805,11 +1817,8 @@ class _CatchUpProgress:
         written = _written(state)
         span = max(now - self._last_time, 1e-9)
         pages_per_second = (done - self._done0) / max(now - self._began, 1e-9)
-        left = (
-            _duration((self._total - done) / pages_per_second)
-            if pages_per_second > 0
-            else "unknown"
-        )
+        seconds = (self._total - done) / pages_per_second if pages_per_second > 0 else None
+        left = "unknown" if seconds is None else _duration(seconds)
         logger.info(
             "catch-up %s: %s %d of %d listed pages (%.1f%%); %d embedded, %d moved, %d kept, "
             "%d deleted; %.0f passages/s over the last %.0f s; about %s left; busy: build %.0f s, "
@@ -1833,6 +1842,8 @@ class _CatchUpProgress:
         self._times.reset()
         self._last_time = now
         self._last_written = written
+        if self._publisher is not None:
+            self._publisher.publish(done, self._total, seconds)
 
 
 def _written(state: _EmbedState) -> int:
@@ -2529,6 +2540,7 @@ async def _apply(ctx: _CatchUpContext) -> None:
         ctx.pages_done,
         ctx.state,
         ctx.times,
+        publisher=ProgressPublisher(ctx.config.data_dir, ctx.name, "catch-up-apply", "pages"),
     )
     logger.info(
         "catch-up %s: applying %d listed pages, %d already done",
@@ -2738,6 +2750,7 @@ async def _verify(ctx: _CatchUpContext) -> int:
         done,
         ctx.state,
         ctx.times,
+        publisher=ProgressPublisher(ctx.config.data_dir, ctx.name, "catch-up-verify", "pages"),
     )
     logger.info("catch-up %s: verifying %d listed pages", ctx.name, ctx.header.total)
     with contextlib.closing(_iter_list(ctx.list_path)) as entries:
@@ -2872,6 +2885,7 @@ def _finish(ctx: _CatchUpContext, count: int) -> None:
         catchup_deleted=0,
     )
     _write_state(ctx.state_path, done)
+    ProgressPublisher(ctx.config.data_dir, ctx.name, "catch-up-verify", "pages").clear()
     _sweep_lists(ctx.list_path.parent, state.born)
     logger.info(
         "catch-up %s complete: now reflects snapshot %s with %d points (%d embedded, %d moved, "
@@ -3118,7 +3132,8 @@ class _SweepProgress:
     """Writes a progress line at most every `interval` seconds: counts, rates and stage times.
 
     Never text. The stage times (`_StageTimes`) are busy seconds since the previous line, and are
-    reset when a line is written.
+    reset when a line is written. The same counts and time left are published for health, if a
+    publisher is given (never by a dry run, which writes nothing).
     """
 
     def __init__(
@@ -3128,6 +3143,8 @@ class _SweepProgress:
         total: int,
         state: _EmbedState,
         times: _StageTimes,
+        *,
+        publisher: ProgressPublisher | None = None,
     ) -> None:
         """Start measuring from now, and zero the stage times.
 
@@ -3137,6 +3154,8 @@ class _SweepProgress:
             total: The store's pages.
             state: The state when the pass began (a resume counts from its pages done).
             times: The run's stage times, shared with the pipeline that fills them.
+            publisher: Where to publish the progress; it is published at once, so that a
+                percentage can be shown before the first line.
         """
         self._clock = clock
         self._interval = interval
@@ -3145,6 +3164,9 @@ class _SweepProgress:
         self._times = times
         times.reset()
         self._began = self._last_time = clock()
+        self._publisher = publisher
+        if publisher is not None:
+            publisher.publish(state.repair_pages, total, None)
 
     def report(self, name: str, state: _EmbedState) -> None:
         """Log a line if the interval has passed: pages done, counts, rate, times, time left."""
@@ -3153,11 +3175,8 @@ class _SweepProgress:
             return
         done = state.repair_pages
         pages_per_second = (done - self._done0) / max(now - self._began, 1e-9)
-        left = (
-            _duration((self._total - done) / pages_per_second)
-            if pages_per_second > 0
-            else "unknown"
-        )
+        seconds = (self._total - done) / pages_per_second if pages_per_second > 0 else None
+        left = "unknown" if seconds is None else _duration(seconds)
         logger.info(
             "repair %s: %d of %d pages (%.1f%%), %d needed work; %d embedded, %d moved, %d kept, "
             "%d deleted; %.0f pages/s; about %s left; busy: build %.0f s, embed wait %.0f s, "
@@ -3179,6 +3198,8 @@ class _SweepProgress:
         )
         self._times.reset()
         self._last_time = now
+        if self._publisher is not None:
+            self._publisher.publish(done, self._total, seconds)
 
 
 @dataclass
@@ -3376,7 +3397,12 @@ async def _sweep(ctx: _SweepContext) -> None:
     after = ctx.state.repair_last_page_id
     total = ctx.target_store.count()
     ctx.sweep_progress = _SweepProgress(
-        ctx.tuning.clock, ctx.tuning.progress_seconds, total, ctx.state, ctx.times
+        ctx.tuning.clock,
+        ctx.tuning.progress_seconds,
+        total,
+        ctx.state,
+        ctx.times,
+        publisher=ProgressPublisher(ctx.config.data_dir, ctx.name, "repair", "pages"),
     )
     logger.info(
         "repair %s: sweeping the %d pages of snapshot %s after page id %d",
@@ -3515,6 +3541,7 @@ def _finish_repair(ctx: _SweepContext, count: int) -> None:
         repair_deleted=0,
     )
     _write_state(ctx.state_path, done)
+    ProgressPublisher(ctx.config.data_dir, ctx.name, "repair", "pages").clear()
     logger.info(
         "repair %s complete: %d points as the store of snapshot %s says (%d pages needed work: "
         "%d embedded, %d moved, %d kept, %d deleted)",

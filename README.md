@@ -177,7 +177,9 @@ page carries its "keyword results only" line; on a full mirror the search also m
   line saying so ([D20](docs/DECISIONS.md#d20)).
 - **Search lab:** one question through `lexical`, `semantic` and `hybrid` side by side, with each mode's latency, to
   see what each finds and misses.
-- **Settings:** theme, text size, search method and results per search for this browser, and the mirror's status.
+- **Settings:** theme, text size, search method and results per search for this browser; the mirror's status; and
+  the semantic index's state, with percent complete and time remaining while an embedding run or the monthly
+  catch-up is going.
 - **Signing in:** make a key with `wiki-mirror key add reader` and paste it once; the browser stays signed in for 30
   days. The primary key is refused.
 

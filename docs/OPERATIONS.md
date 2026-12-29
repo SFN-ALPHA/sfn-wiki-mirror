@@ -440,7 +440,22 @@ article, anything else lists results), article pages, "Random article", and:
   mode's latency and a marker on articles more than one mode found. Use it to see what each mode finds and misses.
 * **Settings** (`/reader/settings`): this browser's preferences (theme, text size, search method, results per
   search); the mirror's status, reasons, snapshot, article and passage counts, search modes and, if not all modes are
-  usable, why; and sign out.
+  usable, why; the semantic index (below); and sign out.
+
+**The semantic index on the settings page.** One section says where the semantic index stands:
+
+| It says | Means |
+|---|---|
+| Ready | `semantic` and `hybrid` searches can be served |
+| Embedding the corpus, with a progress bar, percent, counts, time remaining and when it was last updated | The first embedding run is going ([the first embedding run](#the-semantic-index-w2-the-first-embedding-run)) |
+| Catching up to the new snapshot (applying changes, then verifying), with the same figures | The monthly catch-up is going ([the monthly catch-up](#the-monthly-catch-up)). The percentage is of the pages the catch-up has to change, and starts again from 0 for the verify phase |
+| Repairing, with the same figures | `embed-now --repair` is going |
+| No progress since a time | A run published progress and then nothing for 10 minutes: it stopped, or is between steps. `wiki-mirror status` and `wiki-mirror logs embed` say which |
+| Not searchable now, with the reason | The index exists but cannot be used with the snapshot served, for one of the reasons in [When a search says `semantic_unavailable`](#when-a-search-says-semantic_unavailable). After a catch-up Qdrant indexes the new passages for 1 to 2 hours; "Indexed by Qdrant" shows how far that is, and no time is computed for it |
+| Not available, with the reason | There is no semantic index, or Qdrant could not be asked |
+
+The time remaining is the run's own estimate, the one in its log line, so it is as rough as that: early in a run it
+swings, and it knows nothing of the steps a run does after its last page (the final count, Qdrant's indexing).
 
 **Search is automatic** ([D20](DECISIONS.md#d20)). Nobody picks a mode: a search runs `hybrid` (keyword and meaning
 together), and the results page says "Searched by keyword and by meaning". A browser can fix one method instead on the
@@ -656,6 +671,12 @@ What it reads and writes:
 
 * **It reads** the article store that the live keyword collection serves, and cuts the same passages the keyword
   build cut.
+* **It publishes its progress** to `state/semantic_progress.json` whenever it logs a progress line: the collection,
+  what it is doing, done of total and the seconds left at its own rate. The catch-up (apply, then verify) and the
+  repair do the same. Health shows it as `semantic_progress` ([API.md](API.md#get-v1wikihealth)) and the reader's
+  settings page as percent complete and time remaining ([The reader](#the-reader)). The file is advisory: nothing
+  decides anything from it, a failure to write it never stops a run, a run that completes removes it, and one that
+  fails or is killed leaves its last record, which health reports as `stalled` after 10 minutes.
 * **It writes** the collection `wikipedia_semantic_<born>` and its state file `state/index_semantic_<born>.json`
   (`<born>` is the date tag of that store's snapshot). When every passage is in, it switches HNSW on and moves the
   alias `wikipedia_semantic` to the collection, with the graph and the binary copy on disk. Qdrant then builds the

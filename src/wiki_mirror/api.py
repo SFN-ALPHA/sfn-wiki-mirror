@@ -77,6 +77,10 @@ Non-obvious constraints:
   `EMBEDDING_API_KEY`; the firewall allows nothing else.
 * **Health also lists `search_modes`**, the modes a search can use right now, and the reason
   semantic is off in the `semantic` block (`searchable_reason`).
+* **Health also shows how far a long semantic run has got** (`semantic_progress`, read from the
+  file `progress` leaves): collection, activity, done, total, unit, percent, the time of the last
+  record, whether it has stalled and the seconds left. It is `null` unless the run's own state says
+  something is still pending, and it never changes the status.
 * **Health also carries the last code update** (`update`: when, from and to which commit, and
   the outcome: `updated`, `current`, `deferred`, `held`, `failed` or `rolled_back`, and
   `deferred_since`, when a run of deferrals began), read from the file `deploy/update.sh` leaves.
@@ -130,6 +134,7 @@ from wiki_mirror.maintenance_record import (
     record_as_dict,
 )
 from wiki_mirror.mcp_server import MCP_PATH, build_mcp_door
+from wiki_mirror.progress import read_progress
 from wiki_mirror.reader.auth import (
     build_auth_router,
     client_from_cookie,
@@ -206,6 +211,12 @@ SEMANTIC_BEHIND_DAYS: Final = 2
 #: build state (`embed.semantic_repair_stamp`).
 REPAIR_STALLED_HOURS: Final = 2
 
+#: Minutes after a semantic run's last progress record beyond which health calls the progress
+#: `stalled` and stops giving an estimate. A run publishes about once a minute while it commits
+#: work, and its quiet stretches (planning, the final audit and count, the 60 s settle) last a few
+#: minutes.
+PROGRESS_STALLED_MINUTES: Final = 10
+
 #: The time format of the maintenance record (`maintenance_record`): UTC, second resolution.
 _RECORD_TIME_FORMAT: Final = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -247,6 +258,10 @@ class ServiceHealth:
       `status`: an unpaired semantic index is not a fault, because nothing depends on it by
       default. Only a complete one of an older snapshot than the one served for more than
       `SEMANTIC_BEHIND_DAYS` makes `status` `degraded`; a box with no semantic index never is.
+    * `semantic_progress`: how far a pending embedding, catch-up or repair run has got
+      (`collection`, `activity`, `done`, `total`, `unit`, `percent`, `updated_at`, `stalled`,
+      `eta_seconds`), or null when there is no record or its run has nothing pending. It is
+      `stalled` after `PROGRESS_STALLED_MINUTES` without a record, and never changes `status`.
     * `maintenance`: the maintenance job's last record (`maintenance_record`), or null when there
       is no trustworthy one (the normal state before the timer is first enabled). Its age, a
       recent Qdrant crash, Qdrant's memory against its cap, a collection held by the crash-loop
@@ -365,6 +380,7 @@ class ServiceHealth:
             # (update_record).
             "update": update,
             "semantic": semantic,
+            "semantic_progress": self._semantic_progress(),
             "maintenance": None if record is None else record_as_dict(record),
             "search_modes": modes,
         }
@@ -709,6 +725,56 @@ class ServiceHealth:
                         "run wiki-mirror embed-now --repair (docs/OPERATIONS.md)"
                     )
         return self._track_all({"repair_pending": stalled})
+
+    def _semantic_progress(self) -> dict[str, Any] | None:
+        """How far a pending semantic run has got, from the record it publishes.
+
+        Reporting only: it adds no `degraded` cause, since a stalled repair and a semantic index
+        left behind have their own. A failed or killed run leaves its record behind, and so can a
+        completed one, so a record counts only while the state of its collection says something
+        is still pending (the run not complete, a catch-up or a repair outstanding); otherwise it
+        would be shown for a month.
+
+        Returns:
+            The record with `percent`, `stalled` and a whole number of `eta_seconds` (None when
+            unknown or stalled), or None when there is no usable record or nothing is pending.
+        """
+        data_dir = self._config.data_dir
+        record = read_progress(data_dir)
+        if record is None:
+            return None
+        info = semantic_index_info(data_dir, record.collection, quiet=True)
+        if info is None or not (
+            not info.complete
+            or info.catchup_target
+            or semantic_repair_stamp(data_dir, record.collection, quiet=True) is not None
+        ):
+            return None
+        try:
+            updated = datetime.fromtimestamp(record.updated_at, UTC)
+        except (OverflowError, OSError, ValueError):
+            # A finite number that is no date is a damaged advisory file, like any other.
+            return None
+        stalled = self._clock() - updated > timedelta(minutes=PROGRESS_STALLED_MINUTES)
+        if record.total == 0:
+            percent = 0.0
+        elif record.done >= record.total:
+            # Capped before dividing: a far larger `done` would overflow a float.
+            percent = 100.0
+        else:
+            percent = round(100 * record.done / record.total, 1)
+        eta = None if stalled or record.eta_seconds is None else round(record.eta_seconds)
+        return {
+            "collection": record.collection,
+            "activity": record.activity,
+            "done": record.done,
+            "total": record.total,
+            "unit": record.unit,
+            "percent": percent,
+            "updated_at": updated.strftime(_RECORD_TIME_FORMAT),
+            "stalled": stalled,
+            "eta_seconds": eta,
+        }
 
     def _track_all(self, causes: Mapping[str, str | None]) -> list[str]:
         """Track each cause (`_track`) under the lock and return the reasons now in force."""

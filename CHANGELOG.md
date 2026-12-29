@@ -21,6 +21,12 @@ the keyword index by default; semantic and hybrid search are now available as op
   tabs and the separate "Go" button are gone; a browser can still fix one method on the settings page, and a method
   fixed there is never replaced. The HTTP API and MCP are unchanged: their default stays `lexical` and they never fall
   back.
+- **The semantic index's status, with percent complete and time remaining**, on the reader's settings page
+  ([docs/OPERATIONS.md](docs/OPERATIONS.md#the-reader)) and in health as `semantic_progress`
+  ([docs/API.md](docs/API.md#get-v1wikihealth)). The embedding run, the catch-up (apply and verify) and the repair
+  now publish the figures of their progress line to `state/semantic_progress.json`: advisory, never able to fail a
+  run, removed when the run completes, and reported as `stalled` when a run stops publishing for 10 minutes. It does
+  not change `status`. Not a `deploy/FORMAT` change.
 - **Browser sign-in with a dedicated key** ([D19](docs/DECISIONS.md#d19)): `wiki-mirror key add reader`, paste it at
   `/reader/sign-in`. The key is kept in a cookie honoured on `/reader` paths only; the primary key is refused.
   Sign-in, sign-out and the static files are the only paths open without a key.

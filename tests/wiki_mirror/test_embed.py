@@ -20,7 +20,9 @@ See docs/DESIGN.md sections 5 and 12.
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -60,6 +62,13 @@ from wiki_mirror.embed import (
     run_embed,
 )
 from wiki_mirror.index import indexable_chunks, passage_payload, run_index
+from wiki_mirror.progress import (
+    PROGRESS_FILE_NAME,
+    ProgressPublisher,
+    SemanticProgress,
+    progress_file,
+    read_progress,
+)
 from wiki_mirror.records import Article, passage_point_id, text_hash
 from wiki_mirror.text.sanitize import ChunkConfig
 
@@ -1610,6 +1619,135 @@ def test_run_embed_progress_lines_give_counts_and_rates_but_no_text(
     assert "left" in lines[-1]
     assert "Title" not in caplog.text
     assert "committee" not in caplog.text
+
+
+# -- the published progress -------------------------------------------------------------------
+
+
+def _minutes() -> Callable[[], float]:
+    """A clock that has moved past the progress interval at every look."""
+    ticks = itertools.count(step=70)
+    return lambda: float(next(ticks))
+
+
+def _spy_progress(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> list[SemanticProgress | None]:
+    """What the progress file holds after each publish of the runs to come."""
+    seen: list[SemanticProgress | None] = []
+    real = ProgressPublisher.publish
+
+    def publish(self: ProgressPublisher, done: int, total: int, eta: float | None) -> None:
+        real(self, done, total, eta)
+        seen.append(read_progress(data_dir))
+
+    monkeypatch.setattr(ProgressPublisher, "publish", publish)
+    return seen
+
+
+def _refuse_progress_writes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Make every write of the progress file fail, as on a full disk; return the tries."""
+    tries: list[str] = []
+    real = Path.write_text
+
+    def write_text(self: Path, *args: Any, **kwargs: Any) -> int:
+        if self.name.startswith(PROGRESS_FILE_NAME):
+            tries.append(self.name)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    return tries
+
+
+def test_run_embed_publishes_its_progress_and_leaves_no_file_when_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _spy_progress(monkeypatch, tmp_path / "data")
+    _run(
+        _config(tmp_path),
+        memory_client(),
+        FakeSource(_articles()),
+        _Embedder(),
+        clock=_minutes(),
+        window_articles=2,
+    )
+    records = [record for record in seen if record is not None]
+    assert len(records) == len(seen) == 5  # at the start, then one for each window
+    assert {(r.collection, r.activity, r.unit, r.total) for r in records} == {
+        (_COLLECTION, "embed", "articles", 8)
+    }
+    assert [r.done for r in records] == [0, 2, 4, 6, 8]
+    assert records[0].eta_seconds is None
+    assert all(r.eta_seconds is not None and r.eta_seconds >= 0 for r in records[1:])
+    assert not progress_file(tmp_path / "data").exists()
+
+
+def test_run_embed_clears_the_progress_only_once_completion_is_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded: list[Any] = []
+    real = ProgressPublisher.clear
+
+    def clear(self: ProgressPublisher) -> None:
+        recorded.append(_state(tmp_path)["complete"])  # what is on disk at this moment
+        real(self)
+
+    monkeypatch.setattr(ProgressPublisher, "clear", clear)
+    _run(_config(tmp_path), memory_client(), FakeSource(_articles()), _Embedder())
+    assert recorded == [True]
+
+
+def test_run_embed_failed_run_leaves_its_last_record_and_the_resumed_run_clears_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    articles = _articles()
+    options = {"window_articles": 1, "windows_queued": 2}
+    config = _config(tmp_path, embedding_concurrency=1)
+    client = memory_client()
+    with pytest.raises(EmbedError, match="went away"):
+        _run(config, client, FakeSource(articles), _FailsAt(5), clock=_minutes(), **options)
+    left = read_progress(config.data_dir)
+    assert left is not None
+    assert (left.activity, left.done, left.total) == ("embed", _state(tmp_path)["articles"], 8)
+
+    seen = _spy_progress(monkeypatch, config.data_dir)
+    _run(config, client, FakeSource(articles), _Embedder(), **options)
+    assert seen[0] is not None
+    assert seen[0].done == left.done  # what was done before the resume counts
+    assert not progress_file(config.data_dir).exists()
+
+
+def test_run_embed_progress_that_cannot_be_written_changes_nothing_about_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    whole = memory_client()
+    plain = _run(
+        _config(tmp_path / "a"),
+        whole,
+        FakeSource(_articles()),
+        _Embedder(),
+        clock=_minutes(),
+        window_articles=2,
+    )
+    tries = _refuse_progress_writes(monkeypatch)
+    faulty = memory_client()
+    with caplog.at_level(logging.WARNING, logger="wiki_mirror.progress"):
+        total = _run(
+            _config(tmp_path / "b"),
+            faulty,
+            FakeSource(_articles()),
+            _Embedder(),
+            clock=_minutes(),
+            window_articles=2,
+        )
+    assert len(tries) == 5
+    assert total == plain
+    assert _state(tmp_path / "b") == _state(tmp_path / "a")
+    assert [(p.id, p.payload, p.vector) for p in _points(faulty, _COLLECTION)] == [
+        (p.id, p.payload, p.vector) for p in _points(whole, _COLLECTION)
+    ]
+    assert [r.name for r in caplog.records].count("wiki_mirror.progress") == 1
 
 
 # -- the source and the shared guarantees -----------------------------------------------------

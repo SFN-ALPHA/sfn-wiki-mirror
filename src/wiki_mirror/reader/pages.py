@@ -33,6 +33,7 @@ import random
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Final, cast
 from urllib.parse import quote, urlencode
 
@@ -78,6 +79,20 @@ _LAB_RESULTS: Final = 10
 
 #: What the pages call each of `SEARCH_MODES`.
 _MODE_LABELS: Final = {"lexical": "Keyword", "semantic": "Semantic", "hybrid": "Hybrid"}
+
+#: What the settings page calls each activity of a semantic run (`progress.ACTIVITIES`).
+_ACTIVITY_STATES: Final = {
+    "embed": "Embedding the corpus",
+    "catch-up-apply": "Catching up to the new snapshot (applying changes)",
+    "catch-up-verify": "Catching up to the new snapshot (verifying)",
+    "repair": "Repairing",
+}
+
+#: What the settings page adds under a run that has stopped publishing its progress.
+_STALLED_DETAIL: Final = (
+    "The run may have stopped, or be between steps. On the box, wiki-mirror status and "
+    "wiki-mirror logs embed say which."
+)
 
 #: What the pages say when Qdrant refuses or cannot be reached.
 _INDEX_FAILED: Final = "The passage index could not answer"
@@ -143,6 +158,33 @@ class _Status:
     modes: str
     #: Why not every mode is available; None when all are, or when which are is unknown.
     modes_reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Progress:
+    """How far a semantic run has got, every value ready to print."""
+
+    #: The `<progress>` element's value, 0 to 100 with one decimal; None when there is none.
+    value: str | None
+    text: str
+    #: The time left; None for a stalled run, which shows no estimate.
+    remaining: str | None
+    updated: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Semantic:
+    """What the settings page says about the semantic index, every value ready to print."""
+
+    state: str
+    #: A sentence about the state; None when it needs none.
+    detail: str | None
+    progress: _Progress | None
+    #: None, as is `indexed`, when the report describes no semantic collection.
+    passages: str | None
+    indexed: str | None
+    #: Whether to say how long Qdrant usually takes to index after a catch-up.
+    indexing_note: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -441,6 +483,133 @@ def _status_view(report: Mapping[str, Any], served_reason: Callable[[], str | No
     )
 
 
+def _natural(value: object) -> int | None:
+    """A whole number from the health report that is not negative, or None."""
+    # As in `_count`, a bool is not a number here.
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _duration(seconds: object) -> str:
+    """A time left in seconds as `1d 3h`, `5h 12m`, `7m` or `under a minute`.
+
+    Args:
+        seconds: The report's `eta_seconds`; None means the run has no estimate yet.
+    """
+    if seconds is None:
+        return "not known yet"
+    if (
+        not isinstance(seconds, int | float)
+        or isinstance(seconds, bool)
+        or not 0 <= seconds < float("inf")
+    ):
+        return "unknown"
+    minutes = int(seconds) // 60
+    if minutes < 1:
+        return "under a minute"
+    if minutes < 60:
+        return f"{minutes}m"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours}h {minutes}m"
+    days, hours = divmod(hours, 24)
+    return f"{days}d {hours}h"
+
+
+def _utc_time(value: object) -> str:
+    """A report's ISO time as `2026-12-29 14:02 UTC`, or `unknown`."""
+    if not isinstance(value, str):
+        return "unknown"
+    try:
+        moment = datetime.fromisoformat(value)
+        # The report's times are UTC; one that names no zone is not the box's local time.
+        moment = moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return "unknown"
+    return moment.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _progress_view(progress: Mapping[str, Any], *, stalled: bool) -> _Progress:
+    """Shape the report's `semantic_progress` for printing.
+
+    Args:
+        progress: The block, whose activity the caller has recognised.
+        stalled: Whether the run has stopped publishing, which leaves out the estimate.
+    """
+    value = None
+    percent = progress.get("percent")
+    # The range test also refuses NaN and infinity.
+    if (
+        isinstance(percent, int | float)
+        and not isinstance(percent, bool)
+        and 0 <= percent <= 100
+    ):
+        value = f"{percent:.1f}"
+    counts = (
+        f"{_count(progress.get('done'))} of {_count(progress.get('total'))} "
+        f"{_text(progress.get('unit'))}"
+    )
+    return _Progress(
+        value=value,
+        text=f"{'unknown' if value is None else value + '%'} ({counts})",
+        remaining=None if stalled else _duration(progress.get("eta_seconds")),
+        updated=_utc_time(progress.get("updated_at")),
+    )
+
+
+def _semantic_view(
+    report: Mapping[str, Any], served_reason: Callable[[], str | None]
+) -> _Semantic:
+    """Pick the semantic index's state out of a health report, whatever it holds or lacks.
+
+    A run's progress comes first, then what the collection itself says.
+
+    Args:
+        report: The body of `/v1/wiki/health`.
+        served_reason: Why the served snapshot has no semantic search; asked only when the
+            report gives no reason.
+    """
+    block = report.get("semantic")
+    semantic = block if isinstance(block, dict) else None
+    passages = indexed = None
+    points = vectors = None
+    if semantic is not None:
+        points = _natural(semantic.get("points"))
+        vectors = _natural(semantic.get("indexed_vectors"))
+        passages = _count(points)
+        indexed = "unknown"
+        if points and vectors is not None:
+            # Capped before dividing, as health caps its own percent.
+            percent = 100.0 if vectors >= points else 100 * vectors / points
+            indexed = f"{percent:.1f}% ({vectors:,} of {points:,})"
+    state = "Not available"
+    detail = None
+    progress = None
+    indexing_note = False
+    running = report.get("semantic_progress")
+    activity = running.get("activity") if isinstance(running, dict) else None
+    if isinstance(running, dict) and isinstance(activity, str) and activity in _ACTIVITY_STATES:
+        stalled = running.get("stalled") is True
+        progress = _progress_view(running, stalled=stalled)
+        state = _ACTIVITY_STATES[activity]
+        if stalled:
+            state = f"No progress since {progress.updated}"
+            detail = _STALLED_DETAIL
+    elif semantic is not None:
+        modes = report.get("search_modes")
+        if isinstance(modes, list) and "semantic" in modes:
+            state = "Ready"
+        else:
+            state = "Not searchable now"
+            given = semantic.get("searchable_reason")
+            detail = given if isinstance(given, str) and given else _text(served_reason())
+            indexing_note = points is not None and vectors is not None and vectors < points
+    else:
+        detail = _text(served_reason())
+    return _Semantic(state, detail, progress, passages, indexed, indexing_note)
+
+
 def _choices(prefs: Prefs) -> list[_Choice]:
     """The settings form's four preferences, with the current values selected."""
 
@@ -647,8 +816,11 @@ def build_pages_router(
     def settings_route(request: Request) -> Response:
         """Preferences, the mirror's status and the tools."""
         status = None
+        semantic = None
         try:
-            status = _status_view(health_source(), served_reason)
+            report = health_source()
+            status = _status_view(report, served_reason)
+            semantic = _semantic_view(report, served_reason)
         except Exception:
             # Deliberately broad: the preferences and tools must stay usable whatever is wrong
             # with the report, and the page says that it is missing.
@@ -663,7 +835,11 @@ def build_pages_router(
                     "client": request.state.client,
                 },
             )
-        context = {"choices": _choices(_prefs(request)), "status": status}
+        context = {
+            "choices": _choices(_prefs(request)),
+            "status": status,
+            "semantic": semantic,
+        }
         return _render(request, "settings.html", context)
 
     @router.post("/reader/settings")

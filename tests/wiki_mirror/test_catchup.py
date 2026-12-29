@@ -83,6 +83,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import itertools
 import json
@@ -133,6 +134,13 @@ from wiki_mirror.embed import (
     passage_embedding_text,
     run_embed,
     semantic_payload,
+)
+from wiki_mirror.progress import (
+    PROGRESS_FILE_NAME,
+    ProgressPublisher,
+    SemanticProgress,
+    progress_file,
+    read_progress,
 )
 from wiki_mirror.records import PASSAGE_STRIDE, Article, passage_point_id
 from wiki_mirror.serving import open_store_for_snapshot
@@ -5160,3 +5168,236 @@ def test_repair_reads_every_point_once_over_blocks_of_any_size(
     # Every point of the collection was in some block, once: the blocks cut the id space.
     assert sorted(seen) == sorted(point_id for point_id, _, _ in _dump(world.client, _COLLECTION))
     assert (report.fixed, report.passages) == (0, _OCTOBER_PASSAGES)
+
+
+# -- the published progress -----------------------------------------------------------------------
+
+
+def _seconds() -> Callable[[], float]:
+    """A clock that has moved a second at every look, from any thread."""
+    ticks = itertools.count()
+    return lambda: float(next(ticks))
+
+
+def _spy_progress(
+    monkeypatch: pytest.MonkeyPatch, data_dir: Path
+) -> list[SemanticProgress | None]:
+    """What the progress file holds after each publish of the runs to come."""
+    seen: list[SemanticProgress | None] = []
+    real = ProgressPublisher.publish
+
+    def publish(self: ProgressPublisher, done: int, total: int, eta: float | None) -> None:
+        real(self, done, total, eta)
+        seen.append(read_progress(data_dir))
+
+    monkeypatch.setattr(ProgressPublisher, "publish", publish)
+    return seen
+
+
+def _refuse_progress_writes(patched: pytest.MonkeyPatch) -> list[str]:
+    """Make every write of the progress file fail, as on a full disk; return the tries."""
+    tries: list[str] = []
+    real = Path.write_text
+
+    def write_text(self: Path, *args: Any, **kwargs: Any) -> int:
+        if self.name.startswith(PROGRESS_FILE_NAME):
+            tries.append(self.name)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, *args, **kwargs)
+
+    patched.setattr(Path, "write_text", write_text)
+    return tries
+
+
+def _assert_phase(records: list[SemanticProgress], activity: str, total: int) -> None:
+    """One phase's records: from nothing done to all of it, with a time left once it moves."""
+    assert {(r.collection, r.activity, r.unit, r.total) for r in records} == {
+        (_COLLECTION, activity, "pages", total)
+    }
+    done = [r.done for r in records]
+    assert done == sorted(done)
+    assert (done[0], done[-1]) == (0, total)
+    assert records[0].eta_seconds is None
+    assert all(r.eta_seconds is not None and r.eta_seconds >= 0 for r in records[1:])
+
+
+@pytest.mark.contract
+def test_catch_up_publishes_apply_then_verify_and_leaves_no_file_when_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _world(tmp_path)
+    seen = _spy_progress(monkeypatch, world.config.data_dir)
+    _run(world, window_pages=2, progress_seconds=0.0, clock=_seconds())
+    records = [record for record in seen if record is not None]
+    assert len(records) == len(seen)
+    phases = [list(group) for _, group in itertools.groupby(records, lambda r: r.activity)]
+    assert [phase[0].activity for phase in phases] == ["catch-up-apply", "catch-up-verify"]
+    for phase in phases:
+        _assert_phase(phase, phase[0].activity, sum(_LISTED.values()))
+    assert not progress_file(world.config.data_dir).exists()
+
+
+def _spy_clear(monkeypatch: pytest.MonkeyPatch, read: Callable[[], Any]) -> list[Any]:
+    """What `read` returns at the moment of each removal of the progress file to come."""
+    seen: list[Any] = []
+    real = ProgressPublisher.clear
+
+    def clear(self: ProgressPublisher) -> None:
+        seen.append(read())
+        real(self)
+
+    monkeypatch.setattr(ProgressPublisher, "clear", clear)
+    return seen
+
+
+@pytest.mark.contract
+def test_catch_up_clears_the_progress_only_once_completion_is_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _world(tmp_path)  # its full run clears too, so it is not watched
+    pending = _spy_clear(monkeypatch, lambda: _state(world)["catchup_target"])
+    _run(world)
+    assert pending == [""]
+
+
+@pytest.mark.contract
+def test_repair_clears_the_progress_only_once_completion_is_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _world(tmp_path)
+    pending = _spy_clear(monkeypatch, lambda: _state(world)["repair_phase"])
+    _repair(world)
+    assert pending == [""]
+
+
+@pytest.mark.contract
+def test_catch_up_killed_in_apply_leaves_its_last_record_and_the_resumed_run_clears_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _world(tmp_path)
+    with monkeypatch.context() as patched:
+        _kill_before_state_write(patched, 3)  # the plan's, window 1's, then window 2's
+        with pytest.raises(_KilledError):
+            _run(world, window_pages=2, progress_seconds=0.0, clock=_seconds())
+    left = read_progress(world.config.data_dir)
+    assert left is not None
+    assert (left.activity, left.done, left.total) == ("catch-up-apply", 2, sum(_LISTED.values()))
+
+    seen = _spy_progress(monkeypatch, world.config.data_dir)
+    _run(world, window_pages=2, progress_seconds=0.0, clock=_seconds())
+    assert seen[0] is not None
+    assert (seen[0].activity, seen[0].done) == ("catch-up-apply", 2)
+    assert not progress_file(world.config.data_dir).exists()
+
+
+@pytest.mark.contract
+def test_catch_up_killed_in_verify_leaves_the_verify_record_and_the_resumed_run_clears_it(
+    tmp_path: Path,
+) -> None:
+    world = _world(tmp_path)
+    chaos = _Chaos(world.client)
+    chaos.kill_after = ("count", 2)  # the plan's base count is the first; verify's is the second
+    with pytest.raises(_KilledError):
+        _run(world, client=chaos, window_pages=2, progress_seconds=0.0, clock=_seconds())
+    left = read_progress(world.config.data_dir)
+    assert left is not None
+    assert (left.activity, left.done) == ("catch-up-verify", sum(_LISTED.values()))
+
+    _run(world, window_pages=2)
+    assert not progress_file(world.config.data_dir).exists()
+
+
+@pytest.mark.contract
+def test_catch_up_progress_that_cannot_be_written_changes_nothing_about_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    whole = _world(tmp_path / "a")
+    plain = _run(whole, window_pages=2, progress_seconds=0.0, clock=_seconds())
+    faulty = _world(tmp_path / "b")
+    tries = _refuse_progress_writes(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="wiki_mirror.progress"):
+        report = _run(faulty, window_pages=2, progress_seconds=0.0, clock=_seconds())
+    assert len(tries) > 2
+    assert replace(report, seconds=0.0) == replace(plain, seconds=0.0)
+    assert _state(faulty) == _state(whole)
+    assert _dump(faulty.client, _COLLECTION) == _dump(whole.client, _COLLECTION)
+    # One for the apply's publisher, one for the verify's: never one per line.
+    assert [r.name for r in caplog.records].count("wiki_mirror.progress") == 2
+
+
+@pytest.mark.contract
+def test_catch_up_dry_run_publishes_no_progress_and_keeps_the_record_it_finds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _world(tmp_path)
+    # What a killed run would have left.
+    publisher = ProgressPublisher(world.config.data_dir, _COLLECTION, "catch-up-apply", "pages")
+    publisher.publish(2, 8, 30.0)
+    written = progress_file(world.config.data_dir).read_bytes()
+    seen = _spy_progress(monkeypatch, world.config.data_dir)
+    _run(world, dry_run=True, progress_seconds=0.0, clock=_seconds())
+    assert seen == []
+    assert progress_file(world.config.data_dir).read_bytes() == written
+
+
+@pytest.mark.contract
+def test_repair_publishes_its_progress_and_leaves_no_file_when_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _world(tmp_path)
+    seen = _spy_progress(monkeypatch, world.config.data_dir)
+    _repair(world, window_pages=2, scroll_pages=3, progress_seconds=0.0, clock=_seconds())
+    records = [record for record in seen if record is not None]
+    assert len(records) == len(seen)
+    _assert_phase(records, "repair", len(world.old))
+    assert not progress_file(world.config.data_dir).exists()
+
+
+@pytest.mark.contract
+def test_repair_killed_leaves_its_record_a_dry_run_keeps_it_and_the_resumed_repair_clears_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _world(tmp_path)
+    with monkeypatch.context() as patched:
+        _kill_before_state_write(patched, 3)  # "sweeping", window 1's, then window 2's
+        with pytest.raises(_KilledError):
+            _repair(world, window_pages=2, scroll_pages=3, progress_seconds=0.0, clock=_seconds())
+    left = read_progress(world.config.data_dir)
+    assert left is not None
+    assert (left.activity, left.done, left.total) == ("repair", 2, len(world.old))
+
+    written = progress_file(world.config.data_dir).read_bytes()
+    _repair(world, dry_run=True, window_pages=2, progress_seconds=0.0, clock=_seconds())
+    assert progress_file(world.config.data_dir).read_bytes() == written
+
+    _repair(world, window_pages=2, scroll_pages=3)
+    assert not progress_file(world.config.data_dir).exists()
+
+
+@pytest.mark.contract
+def test_repair_dry_run_publishes_no_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _world(tmp_path)
+    seen = _spy_progress(monkeypatch, world.config.data_dir)
+    _repair(world, dry_run=True, window_pages=2, progress_seconds=0.0, clock=_seconds())
+    assert seen == []
+    assert not progress_file(world.config.data_dir).exists()
+
+
+@pytest.mark.contract
+def test_repair_progress_that_cannot_be_written_changes_nothing_about_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    options: dict[str, Any] = {"window_pages": 2, "scroll_pages": 3, "progress_seconds": 0.0}
+    whole, faulty = _world(tmp_path / "a"), _world(tmp_path / "b")
+    _damage(whole, legacy=False)
+    _damage(faulty, legacy=False)
+    plain = _repair(whole, clock=_seconds(), **options)
+    with monkeypatch.context() as patched:
+        tries = _refuse_progress_writes(patched)
+        report = _repair(faulty, clock=_seconds(), **options)
+    assert len(tries) > 1
+    assert replace(report, seconds=0.0) == replace(plain, seconds=0.0)
+    assert _state(faulty) == _state(whole)
+    assert _dump(faulty.client, _COLLECTION) == _dump(whole.client, _COLLECTION)

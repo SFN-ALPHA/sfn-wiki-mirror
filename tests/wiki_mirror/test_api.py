@@ -75,6 +75,7 @@ from tests.fixtures.wiki_mirror_fakes import (
 from wiki_mirror.api import (
     BUILD_STALLED_HOURS,
     MAINTENANCE_STALE_MINUTES,
+    PROGRESS_STALLED_MINUTES,
     QDRANT_CRASH_REPORT_HOURS,
     REPAIR_STALLED_HOURS,
     SEMANTIC_BEHIND_DAYS,
@@ -94,6 +95,7 @@ from wiki_mirror.keys import (
     add_client,
     revoke_client,
 )
+from wiki_mirror.progress import ProgressPublisher, progress_file
 from wiki_mirror.records import MAX_PAGE_ID, Article
 from wiki_mirror.search import SearchReply, SemanticUnavailableError
 from wiki_mirror.serving import ALIAS_RECHECK_SECONDS, ServedSnapshot
@@ -915,6 +917,7 @@ def test_health_serving_snapshot_is_ok_with_counts_and_the_build_state(
         "status",
         "reasons",
         "semantic",
+        "semantic_progress",
         "maintenance",
         "snapshot",
         "applied_snapshot",
@@ -2795,6 +2798,143 @@ def test_health_a_stalled_repair_is_logged_once_when_it_starts_and_once_when_it_
     messages = [record.getMessage() for record in caplog.records]
     assert sum("a repair of the semantic index was started" in line for line in messages) == 1
     assert sum("the repair_pending cause of degraded has cleared" in line for line in messages) == 1
+
+
+# -- how far a long semantic run has got ----------------------------------------------------------
+#
+# A run publishes a small file (`progress`); health shows it only while the run's state says
+# something is still pending, and it never changes the status.
+
+
+def _publish(
+    drift: _DriftBox,
+    *,
+    ago: timedelta = timedelta(minutes=1),
+    done: int = 624,
+    total: int = 1000,
+    collection: str = _SEMANTIC,
+) -> None:
+    """Leave a catch-up's progress record written `ago` before the health clock's time."""
+    moment = _RAN_AT + timedelta(minutes=5) - ago
+    ProgressPublisher(
+        drift.config.data_dir,
+        collection,
+        "catch-up-apply",
+        "pages",
+        wall_clock=moment.timestamp,
+    ).publish(done, total, 90.6)
+
+
+def test_health_without_a_progress_record_reports_semantic_progress_null(
+    drift: _DriftBox,
+) -> None:
+    drift.change_semantic_state(catchup_target="20261101")
+    assert drift.health()["semantic_progress"] is None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"catchup_target": "20261101"}, {"repair_phase": "sweep"}, {"complete": False}],
+    ids=["catch-up-pending", "repair-pending", "run-unfinished"],
+)
+def test_health_progress_of_a_pending_run_is_reported(
+    drift: _DriftBox, changes: dict[str, object]
+) -> None:
+    drift.change_semantic_state(**changes)
+    drift.written(timedelta(minutes=1))
+    _publish(drift)
+    assert drift.health()["semantic_progress"] == {
+        "collection": _SEMANTIC,
+        "activity": "catch-up-apply",
+        "done": 624,
+        "total": 1000,
+        "unit": "pages",
+        "percent": 62.4,
+        "updated_at": _stamp(_RAN_AT + timedelta(minutes=4)),
+        "stalled": False,
+        "eta_seconds": 91,
+    }
+
+
+def test_health_progress_left_behind_by_a_completed_run_is_null(drift: _DriftBox) -> None:
+    _publish(drift)
+    assert drift.health()["semantic_progress"] is None
+
+
+def test_health_progress_of_a_collection_with_no_readable_state_is_null(
+    drift: _DriftBox,
+) -> None:
+    drift.change_semantic_state(complete=False)
+    _publish(drift, collection="wikipedia_semantic_20250101")
+    assert drift.health()["semantic_progress"] is None
+
+
+@pytest.mark.parametrize(
+    ("ago", "stalled", "eta"),
+    [
+        (timedelta(minutes=PROGRESS_STALLED_MINUTES, seconds=1), True, None),
+        (timedelta(minutes=PROGRESS_STALLED_MINUTES), False, 91),
+        (timedelta(hours=-5), False, 91),
+    ],
+    ids=["past-the-limit", "at-the-limit", "after-the-clock"],
+)
+def test_health_progress_is_stalled_only_when_older_than_the_limit(
+    drift: _DriftBox, ago: timedelta, stalled: bool, eta: int | None
+) -> None:
+    drift.change_semantic_state(complete=False)
+    _publish(drift, ago=ago)
+    progress = drift.health()["semantic_progress"]
+    assert (progress["stalled"], progress["eta_seconds"]) == (stalled, eta)
+
+
+@pytest.mark.parametrize(
+    ("done", "total", "percent"),
+    [(5, 0, 0.0), (1001, 1000, 100.0), (10**400, 1, 100.0)],
+    ids=["nothing-to-do", "over", "far-over"],
+)
+def test_health_progress_percent_stays_within_its_range(
+    drift: _DriftBox, done: int, total: int, percent: float
+) -> None:
+    drift.change_semantic_state(complete=False)
+    _publish(drift, done=done, total=total)
+    assert drift.health()["semantic_progress"]["percent"] == percent
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{not json",
+        json.dumps(
+            {
+                "collection": _SEMANTIC,
+                "activity": "embed",
+                "done": 1,
+                "total": 2,
+                "unit": "articles",
+                "eta_seconds": None,
+                "updated_at": 1e20,
+            }
+        ),
+    ],
+    ids=["not-json", "impossible-time"],
+)
+def test_health_a_damaged_progress_record_is_null_and_health_still_answers(
+    drift: _DriftBox, content: str
+) -> None:
+    drift.change_semantic_state(complete=False)
+    progress_file(drift.config.data_dir).write_text(content, encoding="utf-8")
+    report = drift.health()
+    assert (report["semantic_progress"], report["status"]) == (None, "ok")
+
+
+def test_health_progress_record_leaves_status_and_reasons_alone(drift: _DriftBox) -> None:
+    drift.change_semantic_state(repair_phase="sweep")
+    drift.written(timedelta(hours=REPAIR_STALLED_HOURS + 1))
+    before = drift.health()
+    _publish(drift, ago=timedelta(hours=1))
+    after = drift.health()
+    assert after["semantic_progress"]["stalled"] is True
+    assert (after["status"], after["reasons"]) == (before["status"], before["reasons"])
 
 
 # -- the guard and the reader's cookie --------------------------------------------------------

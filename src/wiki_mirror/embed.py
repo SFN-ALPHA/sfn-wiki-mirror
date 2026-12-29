@@ -70,8 +70,10 @@ Non-obvious constraints:
   the dense collection's own. The cap is large because every segment is searched and rescored
   separately: fewer segments, fewer reads per query (docs/DECISIONS.md D9). The maintenance job
   keeps the live collection equal to it.
-* **Local state, no build state.** Progress lives in `state/index_semantic_<born>.json`, written
-  atomically and durably (temp file and directory fsynced, `_write_state`) after every window.
+* **Local state, no build state.** The checkpoint lives in `state/index_semantic_<born>.json`,
+  written atomically and durably (temp file and directory fsynced, `_write_state`) after every
+  window; it is what a resume trusts. The progress published for health is a separate, advisory
+  file, `state/semantic_progress.json` (module `progress`), which no run reads.
   This stage never writes `build.json`: the index being served is fine while an embedding run is
   failing, and `/v1/wiki/health` must not say otherwise. It does hold the build lock, so a
   monthly build waits for it.
@@ -109,6 +111,7 @@ from wiki_mirror.index import (
     indexed_chunker,
     passage_payload,
 )
+from wiki_mirror.progress import ProgressPublisher
 from wiki_mirror.records import Article, ArticleSource, passage_point_id, text_hash
 from wiki_mirror.store import ArticleStore, StoreError
 from wiki_mirror.text.sanitize import Chunk
@@ -989,6 +992,7 @@ async def run_embed(
     if state.complete:
         logger.info("embed %s: already complete (%d passages); nothing to do", name, state.passages)
         return state.passages
+    publisher = ProgressPublisher(config.data_dir, name, "embed", "articles")
     state = await _embed_articles(
         config,
         store,
@@ -1002,10 +1006,12 @@ async def run_embed(
         window_articles=window_articles,
         windows_queued=windows_queued,
         progress_seconds=progress_seconds,
+        publisher=publisher,
     )
     _finish(client, name)
     done = replace(state, complete=True, applied_snapshot=state.born)
     _write_state(state_path, done)
+    publisher.clear()
     if done.over_stride or done.empty:
         logger.warning(
             "embed %s: %d passages beyond the id stride and %d with no text were left out",
@@ -1280,6 +1286,7 @@ async def _embed_articles(
     window_articles: int,
     windows_queued: int,
     progress_seconds: float,
+    publisher: ProgressPublisher,
 ) -> _EmbedState:
     """Embed and upsert every article past the checkpoint; return the state, not yet complete.
 
@@ -1291,7 +1298,15 @@ async def _embed_articles(
     pending: deque[_Window] = deque()
     state = start
     began = clock()
-    progress = _Progress(clock, began, progress_seconds, start.articles, start.passages)
+    progress = _Progress(
+        clock,
+        began,
+        progress_seconds,
+        start.articles,
+        start.passages,
+        total=total,
+        publisher=publisher,
+    )
     windows = _article_windows(store.iter_articles(after=start.last_page_id), window_articles)
     try:
         for articles in windows:
@@ -1470,7 +1485,10 @@ def _alias_target(client: QdrantClient) -> str | None:
 
 
 class _Progress:
-    """Writes a progress line at most every `interval` seconds: counts and rates, never text."""
+    """Writes a progress line at most every `interval` seconds: counts and rates, never text.
+
+    The same counts and time left are published for health, if a publisher is given.
+    """
 
     def __init__(
         self,
@@ -1479,6 +1497,9 @@ class _Progress:
         interval: float,
         articles: int,
         passages: int,
+        *,
+        total: int,
+        publisher: ProgressPublisher | None = None,
     ) -> None:
         """Start measuring from the run's beginning.
 
@@ -1488,6 +1509,9 @@ class _Progress:
             interval: Seconds between lines.
             articles: Articles already done when this run began (a resume).
             passages: Passages already done when this run began.
+            total: Articles in all.
+            publisher: Where to publish the progress; it is published at once, so that a
+                percentage can be shown before the first line.
         """
         self._clock = clock
         self._began = began
@@ -1496,6 +1520,9 @@ class _Progress:
         self._passages0 = passages
         self._last_time = began
         self._last_passages = passages
+        self._publisher = publisher
+        if publisher is not None:
+            publisher.publish(articles, total, None)
 
     def report(self, name: str, state: _EmbedState, total: int) -> None:
         """Log a line if the interval has passed: done so far, rates, and the time left."""
@@ -1506,9 +1533,8 @@ class _Progress:
         elapsed = now - self._began
         overall = (state.passages - self._passages0) / elapsed
         article_rate = (state.articles - self._articles0) / elapsed
-        left = (
-            _duration((total - state.articles) / article_rate) if article_rate > 0 else "unknown"
-        )
+        seconds = (total - state.articles) / article_rate if article_rate > 0 else None
+        left = "unknown" if seconds is None else _duration(seconds)
         logger.info(
             "embed %s: %d of %d articles (%.1f%%), %d passages; %.0f passages/s over the last "
             "%.0f s, %.0f overall; about %s left",
@@ -1524,6 +1550,8 @@ class _Progress:
         )
         self._last_time = now
         self._last_passages = state.passages
+        if self._publisher is not None:
+            self._publisher.publish(state.articles, total, seconds)
 
 
 def _duration(seconds: float) -> str:

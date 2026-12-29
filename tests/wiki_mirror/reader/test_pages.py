@@ -665,6 +665,179 @@ def test_settings_status_markup_is_escaped() -> None:
     assert text.count("&lt;script&gt;") == 2
 
 
+def _progress_block(**changes: object) -> dict[str, Any]:
+    """Health's `semantic_progress` for a run part way through."""
+    block: dict[str, object] = {
+        "collection": "wikipedia_semantic_20261001",
+        "activity": "embed",
+        "done": 1012345,
+        "total": 1622000,
+        "unit": "pages",
+        "percent": 62.4,
+        "updated_at": "2026-12-29T14:02:31Z",
+        "stalled": False,
+        "eta_seconds": 18720,
+    }
+    return {**block, **changes}
+
+
+def _semantic_section(report: dict[str, Any]) -> str:
+    """The settings page's "Semantic index" section over a health report."""
+    text = _status_page(lambda: report)
+    return text.split("<h2>Semantic index</h2>")[1].split("</section>")[0]
+
+
+@pytest.mark.parametrize(
+    ("activity", "state"),
+    [
+        ("embed", "Embedding the corpus"),
+        ("catch-up-apply", "Catching up to the new snapshot (applying changes)"),
+        ("catch-up-verify", "Catching up to the new snapshot (verifying)"),
+        ("repair", "Repairing"),
+    ],
+)
+def test_settings_semantic_running_shows_the_progress_and_time_left(
+    activity: str, state: str
+) -> None:
+    section = _semantic_section({"semantic_progress": _progress_block(activity=activity)})
+    assert state in section
+    assert '<progress value="62.4" max="100">62.4%</progress>' in section
+    assert "62.4% (1,012,345 of 1,622,000 pages)" in section
+    assert "<dd>5h 12m</dd>" in section
+    assert "<dd>2026-12-29 14:02 UTC</dd>" in section
+
+
+@pytest.mark.parametrize(
+    ("seconds", "shown"),
+    [
+        (None, "not known yet"),
+        (97200, "1d 3h"),
+        (18720, "5h 12m"),
+        (420, "7m"),
+        (59, "under a minute"),
+        (0, "under a minute"),
+        (-5, "unknown"),
+        (float("inf"), "unknown"),
+    ],
+)
+def test_settings_semantic_time_remaining_is_shown_as_a_duration(
+    seconds: float | None, shown: str
+) -> None:
+    section = _semantic_section({"semantic_progress": _progress_block(eta_seconds=seconds)})
+    assert f"<dt>Time remaining</dt>\n      <dd>{shown}</dd>" in section
+
+
+def test_settings_semantic_stalled_says_since_when_and_gives_no_time_left() -> None:
+    section = _semantic_section(
+        {"semantic_progress": _progress_block(stalled=True, eta_seconds=None)}
+    )
+    assert "No progress since 2026-12-29 14:02 UTC" in section
+    assert "wiki-mirror logs embed" in section
+    assert "62.4% (1,012,345 of 1,622,000 pages)" in section
+    assert "Time remaining" not in section
+
+
+def test_settings_semantic_searchable_says_ready_with_the_index_counts() -> None:
+    section = _semantic_section(
+        {
+            "search_modes": ["lexical", "semantic", "hybrid"],
+            "semantic": {"points": 41848746, "indexed_vectors": 41512000},
+            "semantic_progress": None,
+        }
+    )
+    assert "Ready" in section
+    assert "<dd>41,848,746</dd>" in section
+    assert "<dd>99.2% (41,512,000 of 41,848,746)</dd>" in section
+    assert "usually needs" not in section
+
+
+def test_settings_semantic_not_searchable_shows_the_reason_and_the_indexing_time() -> None:
+    section = _semantic_section(
+        {
+            "search_modes": ["lexical"],
+            "semantic": {
+                "points": 100,
+                "indexed_vectors": 40,
+                "searchable_reason": "Qdrant is still indexing",
+            },
+        }
+    )
+    assert "Not searchable now" in section
+    assert "Qdrant is still indexing" in section
+    assert "usually needs 1 to 2 hours" in section
+
+
+def test_settings_semantic_without_an_index_says_why_it_is_not_available(
+    reader_over: ReaderFactory,
+) -> None:
+    client = reader_over(
+        _articles(), health_source=lambda: {"search_modes": ["lexical"], "semantic": None}
+    )
+    section = client.get("/reader/settings").text.split("<h2>Semantic index</h2>")[1]
+    assert "Not available" in section
+    assert "no semantic index yet" in section
+    assert "Indexed by Qdrant" not in section
+
+
+@pytest.mark.parametrize(
+    "progress",
+    [
+        [1],
+        "running",
+        _progress_block(activity="dancing"),
+        _progress_block(activity=["embed"]),
+    ],
+    ids=["list", "string", "unknown_activity", "list_activity"],
+)
+def test_settings_semantic_unusable_progress_falls_through_to_the_collection(
+    progress: object,
+) -> None:
+    section = _semantic_section(
+        {"semantic_progress": progress, "semantic": {}, "search_modes": ["semantic"]}
+    )
+    assert "Ready" in section
+    assert "<progress" not in section
+    assert section.count("<dd>unknown</dd>") == 2
+
+
+def test_settings_semantic_wrong_typed_values_show_unknown() -> None:
+    section = _semantic_section(
+        {
+            "semantic_progress": _progress_block(
+                done="many",
+                total=True,
+                unit=3,
+                percent="62.4",
+                updated_at="yesterday",
+                stalled="yes",
+                eta_seconds="soon",
+            ),
+            "semantic": {"points": True, "indexed_vectors": "all"},
+            "search_modes": "semantic",
+        }
+    )
+    assert "<progress" not in section
+    assert "unknown (unknown of unknown unknown)" in section
+    assert section.count("<dd>unknown</dd>") == 4
+
+
+def test_settings_semantic_markup_is_escaped() -> None:
+    running = _semantic_section({"semantic_progress": _progress_block(unit=_HOSTILE)})
+    idle = _semantic_section({"semantic": {"searchable_reason": _HOSTILE}})
+    for section in (running, idle):
+        assert "<script>alert" not in section
+        assert "<img" not in section
+        assert "&lt;script&gt;" in section
+
+
+def test_settings_semantic_without_a_health_report_says_unavailable() -> None:
+    def broken() -> dict[str, Any]:
+        raise RuntimeError("boom")
+
+    section = _status_page(broken).split("<h2>Semantic index</h2>")[1].split("</section>")[0]
+    assert "Status unavailable." in section
+
+
 class _LabSearch:
     """A stub search: one shared article in every mode, or an index error in the failing one."""
 
