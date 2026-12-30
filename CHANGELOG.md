@@ -11,9 +11,13 @@ All notable changes are listed here, newest first. The format follows
   0.4.0 throughout the docs: 4 h 41 min with five workers (estimated at 3 hours), 7,272,064 pages, and a pages file
   of 51.0 GB (estimated at 60), so about 100 GB for the two snapshots normally kept. The pass is limited by CPU, not
   memory ([docs/OPERATIONS.md](docs/OPERATIONS.md#article-pages), [D21](docs/DECISIONS.md#d21)).
-- **The image fetcher is installed there and its firewall rule checked**: as the fetcher's user, Qdrant on loopback
-  and an outside host were refused and Wikimedia's image host was reached. It has still not fetched an image from
-  Wikimedia ([D22](docs/DECISIONS.md#d22)).
+- **The image fetcher runs there since 2026-12-30.** Its firewall rule was checked first: as the fetcher's user,
+  Qdrant on loopback and an outside host were refused and Wikimedia's image host was reached. Then, with a contact
+  set, the first image asked for was redirected to Wikimedia and the same request eight seconds later was answered
+  from the box's copy; 20 files in the first four minutes, with no failure and no throttling
+  ([D22](docs/DECISIONS.md#d22)).
+- **The README's "Is it for you?" section is rewritten** around what the mirror does well, with one comparison
+  against a live-API MCP server and Kiwix in place of the decision chart and the separate "How it compares" table.
 
 ## [0.4.0] - 2026-12-29
 

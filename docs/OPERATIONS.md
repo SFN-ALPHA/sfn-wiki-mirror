@@ -535,8 +535,8 @@ version still served. Otherwise the text view says why.
 
 Pages name their images, and the mirror holds no copies until you set it up. With the browser's images setting at its
 default, a browser loads an image the box has no copy of from Wikimedia. The image fetcher keeps copies of the images of
-the articles people read ([D22](DECISIONS.md#d22)). Its unit and its firewall rule are installed and checked on the
-reference box (2026-12-30), but it has not yet fetched an image from Wikimedia there: no contact is set.
+the articles people read ([D22](DECISIONS.md#d22)). It runs on the reference box since 2026-12-30: the first image
+asked for was redirected to Wikimedia, and eight seconds later the same request was answered from the box's copy.
 
 **Turn local copies on:**
 

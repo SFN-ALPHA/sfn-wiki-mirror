@@ -1454,11 +1454,15 @@ with 304.
   file that broke the settings page, a race in the check of a cached file) or was a plain bug (a refreshed image
   not shown for a day); all are closed in this change. The installer's coder found the two firewall gaps above
   (the Cloud Services half-prefix and Qdrant on loopback) before the review did.
-* **On the box since 2026-12-30, except the fetching** (this point replaces "not run on the box", which was
-  true when the decision was made). The installer created the user and the cache directory and loaded the
+* **On the box since 2026-12-30** (this point replaces "not run on the box", which was true when the decision
+  was made). The installer created the user and the cache directory and loaded the
   firewall. systemd 252 in the LXC loaded both new units: the pages pass ran to its end under its sandbox
   ([D21](#d21)), and the fetcher's unit started, read its configuration through its private view of
   `/etc/wiki-mirror`, and stopped because no contact was set. As the fetcher's user, a connection to Qdrant on
   loopback and one to a host outside the set were refused, and one to `upload.wikimedia.org` on 443 was
-  accepted. **The fetcher has still not fetched an image from Wikimedia**; it has only talked to a stand-in.
-  The suite runs on a workstation's Python 3.14 and in CI on 3.13, the box's version.
+  accepted. **The fetcher first fetched from Wikimedia the same day**, once the operator had set a contact: an
+  image asked for through the reader was redirected to Wikimedia (302), and the same request eight seconds later
+  was answered from the box's copy (200, `image/jpeg`, 23,265 bytes). In its first four minutes it saved 20 files
+  (1.4 MB) with no failure, no rejected file, no throttling and no restart, and the firewall's refusal counters
+  did not move. The re-check after 30 days, the deletion at the cap and the pause after a 429 or 503 have run
+  only in the tests. The suite runs on a workstation's Python 3.14 and in CI on 3.13, the box's version.

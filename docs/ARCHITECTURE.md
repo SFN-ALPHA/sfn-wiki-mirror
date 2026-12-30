@@ -359,8 +359,8 @@ same `WikiSearch` as REST and MCP, and the settings page shows a selection of th
 * **Nothing is stored on the box by the API process.** There is no session store (the cookie holds the client key) and
   preferences are in the browser's `wm_prefs` cookie.
 
-The wire contract is in [API.md](API.md#the-reader). The page view runs on the maintainer's box since 2026-12-30;
-the fetcher is installed there and has not yet fetched an image ([ROADMAP.md](ROADMAP.md#the-reader)).
+The wire contract is in [API.md](API.md#the-reader). The page view and the image fetcher both run on the
+maintainer's box since 2026-12-30 ([ROADMAP.md](ROADMAP.md#the-reader)).
 
 ## The update path
 

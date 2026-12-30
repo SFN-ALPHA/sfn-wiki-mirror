@@ -48,7 +48,8 @@ flowchart LR
 
 ## Contents
 
-- [Is it for you?](#is-it-for-you)
+- [Is it for you?](#is-it-for-you): [what it does well](#what-it-does-well),
+  [how it compares](#how-it-compares), [the short answer](#the-short-answer)
 - [Three ways in](#three-ways-in): [agents](#from-an-agent-over-mcp), [programs](#from-a-program-over-http),
   [people](#from-a-browser)
 - [How it works](#how-it-works): [architecture](#architecture), [building the index](#building-the-index),
@@ -59,7 +60,6 @@ flowchart LR
 - [Running it](#running-it): [commands](#commands), [health](#health-is-one-field), [updates](#updates)
 - [Security](#security)
 - [Design principles](#design-principles)
-- [How it compares](#how-it-compares)
 - [Status and roadmap](#status-and-roadmap)
 - [Documentation](#documentation)
 - [Contributing](#contributing)
@@ -67,42 +67,61 @@ flowchart LR
 
 ## Is it for you?
 
-Language models answer better when they can look facts up and cite where they came from. The public Wikipedia API
-is rate-limited, sends every query to a third party, and returns whole pages rather than the paragraph that answers
-the question. sfn-wiki-mirror is built for:
+Language models answer better when they can look facts up and cite where they came from. sfn-wiki-mirror gives
+every agent, program and person on one network a Wikipedia to search by passage, at any volume, without a question
+leaving the network. It is a service to run, not a file to open, so it earns its place when several of the strengths
+below matter to you.
 
-- **Grounding local agents and models.** An agent searches, gets the few passages that answer the question, reads
-  more of an article when it needs to, and cites the revision it read.
-- **A shared knowledge service.** Many agents, apps and scripts on one network use one index, each with its own
-  revocable key.
-- **High-volume and batch work.** Question answering over a dataset, entity lookup, enrichment and evaluation runs
-  make thousands of queries; here each costs milliseconds and no one else's rate limit.
-- **Reproducible citations.** Each month's snapshot is fixed and every reply names its revision, so anyone can check
-  the cited text later.
-- **Private and restricted networks.** Questions never leave the network, and between monthly downloads the service
-  needs no internet at all.
-- **Retrieval research.** The same corpus searchable by keyword, by meaning, or fused, in one result shape, makes a
-  fixed testbed for comparing methods.
+### What it does well
 
-It is a service to run, not a file to open, and simpler tools do some jobs better. This chart sorts the cases; the
-table under [How it compares](#how-it-compares) has the detail.
+- **It finds the paragraph, not the page.** Search returns ranked passages of about 720 characters, the best one
+  per article, out of 41.8 million. A model reads the few paragraphs that answer the question, not whole articles.
+- **It matches meaning as well as words.** `lexical` finds names and exact terms, `semantic` finds a paraphrase, and
+  `hybrid` fuses the two. The mode is one field of the request and the reply has one shape, which also makes the
+  mirror a fixed testbed for comparing retrieval methods.
+- **The volume is yours.** A keyword search takes about 27 ms, a semantic or hybrid search 0.4 to 0.7 s, an article
+  read 1 to 2 ms. Batch question answering, entity lookup and evaluation runs meet no one else's rate limit.
+- **Questions stay on your network.** A search or an article read contacts no one outside. Wikimedia is contacted
+  for the monthly download, and for the reader's images unless a browser is set to local copies or none.
+- **Every answer can be checked later.** Each month's snapshot is fixed, and every result carries its revision id
+  and a permanent `?oldid=` link. The snippet is re-cut from the stored article, so the text shown is the text cited.
+- **One service for everyone.** Agents over MCP, programs over HTTP and people in a browser use one index through
+  one search path, each client with a revocable key of its own.
+- **It is built to be left alone.** The monthly rebuild is scheduled, checkpointed and resumable, and a failed build
+  never touches what is being served. Health is one field that says in plain sentences what is wrong.
 
-```mermaid
-flowchart LR
-    START{"Who is asking?"}
-    START -->|"one person"| KIWIX["Kiwix<br/>one file, images included"]
-    START -->|"agents and<br/>programs"| VOLUME{"How many<br/>queries?"}
-    VOLUME -->|"a few, on live text,<br/>in any language"| LIVE["A live-API MCP server<br/>a minute to set up"]
-    VOLUME -->|"thousands, or private,<br/>or citable later"| HOST{"A dedicated host<br/>with 250 GB<br/>of SSD?"}
-    HOST -->|"no"| ZIM["Kiwix with openzim-mcp<br/>far less to run"]
-    HOST -->|"yes"| GPU{"A GPU<br/>embedding<br/>server?"}
-    GPU -->|"no"| KEYWORD(["sfn-wiki-mirror<br/>keyword search, 62 GB"])
-    GPU -->|"yes"| ALL(["sfn-wiki-mirror<br/>keyword, semantic and hybrid,<br/>about 165 GB"])
-```
+### How it compares
 
-**It is not** a Wikipedia to carry with you: it runs on a server on your network, its images come from Wikimedia or
-from copies of the ones already viewed, it is English only, and the text is up to a month old. For browsing on a laptop
-or phone, [Kiwix](https://www.kiwix.org/) is the better tool.
+There are two common alternatives. A live-API MCP server, such as
+[wikipedia-mcp](https://github.com/Rudra-ravi/wikipedia-mcp), asks Wikipedia itself on every call.
+[Kiwix](https://www.kiwix.org/) reads one offline file, and [openzim-mcp](https://github.com/cameronrye/openzim-mcp)
+opens that file to agents. Each is the best tool for some job, and bold marks the strongest answer in each row.
+
+| If you need | Live-API MCP server | Kiwix with openzim-mcp | sfn-wiki-mirror |
+|---|---|---|---|
+| The passage that answers a question | Wikipedia's own search, then article text | The file's full-text index, over whole articles | **Ranked passages, best one per article, by keyword, by meaning or both** |
+| Thousands of queries | A round trip to Wikipedia each, within its rate limits | Your hardware | **Your hardware, shared by every client: about 27 ms per keyword search, 1 to 2 ms per read** |
+| Questions that stay private | Every query reaches a third party | **Local** | **Local** |
+| A citation that still holds next year | Today's revision, which may change | The article as packed in that file | **A revision id and `?oldid=` permalink on every result** |
+| The newest text, or another language | **Live, every language** | A new file when Kiwix publishes one (English: every few months) | Rebuilt monthly; English only |
+| Pictures with no internet at all | No | **Yes, in the large files** | Only the images already viewed, once the box has copied them |
+| Wikipedia on a laptop or phone | Needs a connection | **One file: 13 GB (introductions) to 119 GB (with images)** | No: a server, with 62 GB of data for keyword search and about 165 GB with the semantic index |
+| Something running in a minute | **Yes** | A file and a command | No: a dedicated container, a free Enterprise account and a 14-hour first build |
+
+The first four rows are why sfn-wiki-mirror exists. The last four are the price: it is English only, up to a month
+old, and a server to run. ZIM sizes are from [Kiwix's download index](https://download.kiwix.org/zim/wikipedia/),
+October 2026; Wikipedia keeps a fuller
+[list of offline readers](https://en.wikipedia.org/wiki/Wikipedia:Database_download#Offline_Wikipedia_readers).
+
+### The short answer
+
+- **Choose sfn-wiki-mirror** when agents or programs make many queries, when questions must not leave your network,
+  or when a citation has to be checkable later, and you can give it a dedicated host with 250 GB of SSD. Without a
+  GPU you get keyword search. With an Ollama-compatible GPU embedding server you get semantic and hybrid search too
+  ([what it takes](#what-it-takes)).
+- **Choose a live-API MCP server** for occasional lookups, for today's text, or for any language but English.
+- **Choose Kiwix** for one person or one machine, for reading offline with images, or when a dedicated host is more
+  than you want to run.
 
 ## Three ways in
 
@@ -189,8 +208,8 @@ page carries its "keyword results only" line; on a full mirror the search also m
 - **Signing in:** make a key with `wiki-mirror key add reader` and paste it once; the browser stays signed in for 30
   days. The primary key is refused.
 
-Real pages run on the maintainer's box since 2026-12-30; the image fetcher is installed there and has not yet
-fetched an image ([status](#status-and-roadmap)). How a page and its images reach the browser:
+Real pages and the image fetcher run on the maintainer's box since 2026-12-30
+([status](#status-and-roadmap)). How a page and its images reach the browser:
 [showing an article](#showing-an-article). Setup: [docs/OPERATIONS.md](docs/OPERATIONS.md#the-reader).
 
 ## How it works
@@ -654,29 +673,6 @@ Each principle is backed by a dated decision, with its measurements, in [docs/DE
 | **Measured, boring choices** | The passage length was chosen by evaluation, and binary quantization with rescoring keeps the semantic index to about 7.5 GB of pinned memory. | [D5](docs/DECISIONS.md#d5), [D8](docs/DECISIONS.md#d8) |
 | **One search path, many doors** | REST, MCP and the web reader call the same search code behind the same guard, so a result is identical whichever door asked. | [D19](docs/DECISIONS.md#d19) |
 
-## How it compares
-
-| | Live-API MCP servers | Kiwix ZIM + openzim-mcp | sfn-wiki-mirror |
-|---|---|---|---|
-| Search | Wikipedia's own search | The archive's full-text index, over whole articles | Ranked passages, best one per article; keyword, semantic or hybrid |
-| Volume | Bounded by Wikipedia's rate limits | Your hardware | Your hardware, shared by every client on the network |
-| Latency | A round trip to Wikipedia per call | Local | About 27 ms per keyword search, 1-2 ms per read |
-| Privacy | Queries reach a third party | Local | Local |
-| Freshness | Live, every language | A new file when Kiwix publishes one (English: every few months) | Rebuilt monthly; English only |
-| Citations | Today's revision, which may change | The article as packed in that file | Revision id and `?oldid=` permalink on every result |
-| Content | Article text | Rendered pages, with images in the large builds | Plain text for models; rendered pages for people, with images from Wikimedia or cached as viewed |
-| Footprint | None | One file: 13 GB (intros) to 119 GB (with images) | 62 GB keyword only, about 165 GB with the semantic index |
-| Setup | A minute | A file and a command | A dedicated container, a free Enterprise account, a 14-hour first build |
-
-For occasional lookups, a live-API server such as [wikipedia-mcp](https://github.com/Rudra-ravi/wikipedia-mcp) is
-simpler and covers every language. For Wikipedia on a laptop, a phone or one machine,
-[Kiwix](https://www.kiwix.org/) with [openzim-mcp](https://github.com/cameronrye/openzim-mcp) is far less to run and
-carries images; Wikipedia keeps a fuller
-[list of offline readers](https://en.wikipedia.org/wiki/Wikipedia:Database_download#Offline_Wikipedia_readers).
-sfn-wiki-mirror is for a different job: a search service that many agents and programs share, where finding the
-right passage matters, and so does citing exactly what was read. ZIM sizes are from
-[Kiwix's download index](https://download.kiwix.org/zim/wikipedia/), October 2026.
-
 ## Status and roadmap
 
 | | |
@@ -686,8 +682,8 @@ right passage matters, and so does citing exactly what was read. ZIM sizes are f
 | Monthly rebuild | Unattended since December 2026 |
 | Web reader | Search, article pages, and a search lab comparing all three modes |
 | Real article pages | Running since 2026-12-30: the first pages pass stored 7.27 million pages in 4 h 41 min (51 GB) |
-| Images | Loaded from Wikimedia by the browser. The fetcher that keeps local copies is installed and its firewall rule checked, but it **has not yet fetched an image from Wikimedia**; it has only talked to a test stand-in |
-| Next | Hybrid as the default once a golden-set fusion check passes; the first run of the image fetcher |
+| Images | Loaded from Wikimedia by the browser on first view; the fetcher keeps local copies of the images viewed, running since 2026-12-30 |
+| Next | Hybrid as the default once a golden-set fusion check passes; article annotations for agents |
 
 The current snapshot, what is built, and what is next and why: [docs/ROADMAP.md](docs/ROADMAP.md). Release notes:
 [CHANGELOG.md](CHANGELOG.md).
