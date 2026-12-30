@@ -601,31 +601,37 @@ rules, not values.
 
 ## Performance and capacity
 
-Measured from a client on the LAN over the API on 2026-10-18, right after the container moved to NVMe (20 searches
-and 10 article reads, 41.6M-passage keyword index):
+Measured on the reference box on 2026-12-30 with `tools/wiki_bench.py`, from a client on the box over loopback
+(41.8M passages per index; queries the index had not seen before unless the row says otherwise). The method, the
+counts and the comparison with Wikipedia's own API are in [BENCHMARKS.md](BENCHMARKS.md):
 
-| Operation | p50 | p90 |
+| Operation | One at a time, median | Most a second, and at how many in flight |
 |---|---|---|
-| Search, first touch (segments read from disk) | 241 ms | 483 ms |
-| Search, once cached | 27 ms | 35 ms |
-| Article read | 1-2 ms | |
+| Keyword search, three words | 62 to 81 ms | 27 to 31, at 16 or more |
+| Keyword search, a sentence | 89 ms | 19, at 16 |
+| Keyword search, repeated | 33 ms | - |
+| Semantic search | 272 ms | 23, at 4 (the embedding cap) |
+| Hybrid search | 164 ms | 12, at 4 |
+| Article read, first window | 5 ms | about 200, one at a time |
+| Article read, whole article | 6 to 7 ms | 460 to 540, at 4 |
 
-Test searches through `wiki-mirror search` on the first day answered in 0.2 to 0.6 s.
+An earlier measurement (2026-10-18, 20 searches from a client on the LAN) gave 27 ms for a cached keyword search and
+241 ms for a first touch; the 27 ms was a repeated query's time.
 
 What limits concurrency, from the code and configuration:
 
 - **One API process.** `uvicorn.run` starts a single worker process. The REST routes are plain (synchronous)
   functions, which FastAPI runs in its thread pool (AnyIO's default of 40 threads), so up to that many requests
   proceed at once. There is no tuning knob for this in the service's settings.
-- **Qdrant.** Every search is one loopback query to Qdrant, configured with `max_search_threads: 2` on a box
-  that also runs the API (the reference box has 6 cores). A first-touch search is disk-bound until the relevant segments are in the page cache; a
-  cached one is CPU-bound. Qdrant's memory cap is set in its unit (28G, 24G during a build; [D8](DECISIONS.md#d8), [D17](DECISIONS.md#d17)). A `semantic` search also embeds the question (one request to the embedding server, about 25 to 70 ms warm, about 1.5 s when the model has to load first, measured on the reference box) and queries the semantic collection, which measured directly takes about 45 ms cached and about half a second the first time; `hybrid` does both, one after the other. Answers through the API are not yet recorded.
+- **Qdrant.** Every search is one loopback query to Qdrant, configured with `max_search_threads: 8` on a box
+  that also runs the API (the reference box has 6 cores; a search thread waits for the disk about half the time). A first-touch search is disk-bound until the relevant segments are in the page cache; a
+  cached one is CPU-bound. Qdrant's memory cap is set in its unit (28G, 24G during a build; [D8](DECISIONS.md#d8), [D17](DECISIONS.md#d17)). A `semantic` search also embeds the question (one request to the embedding server, about 25 to 70 ms warm, about 1.5 s when the model has to load first, measured on the reference box) and queries the semantic collection, which measured directly takes about 45 ms cached and about half a second the first time; `hybrid` does both, one after the other. Through the API, see the table above.
 - **Article reads** touch SQLite only (read-only) and are cheap.
 - **A build competes for the same box.** The build runs at low priority (`Nice=10`, idle I/O) so it does not
   make search slow in practice, but do not run heavy searches during a semantic bulk build.
-- **Not measured:** sustained requests per second, behaviour at hundreds of concurrent clients, and how the MCP
-  SDK schedules its synchronous tool functions. Nothing here is a benchmark of throughput; if capacity matters,
-  load-test with your own client.
+- **Not measured:** the same load from clients elsewhere on the LAN, through the MCP door (how the MCP SDK
+  schedules its synchronous tool functions), and during a build. If capacity matters on your hardware, run
+  `tools/wiki_bench.py` against it ([BENCHMARKS.md](BENCHMARKS.md#running-it-again)).
 
 ## Citing what you read
 

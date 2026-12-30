@@ -185,8 +185,9 @@ recorded in [D5](DECISIONS.md#d5).
 
 ## Query-time load
 
-Search needs no GPU. A query is one keyword encoding plus one Qdrant query, answered in about 27 ms when the index
-is cached and about 240 ms on first touch (measured 2026-10-18). Once the semantic index is live, each search also
+Search needs no GPU. A query is one keyword encoding plus one Qdrant query, answered through the API in 60 to 90 ms
+for a query the index has not seen and about 33 ms for a repeated one (measured 2026-12-30,
+[BENCHMARKS.md](BENCHMARKS.md)). Once the semantic index is live, each search also
 embeds the query text once (one short request to the embedding server). A semantic query on the on-disk layout
 was measured on the finished rebuild (2026-10-23, over loopback, `limit` 10): about 45 ms median once cached, about
 0.5 to 0.9 s the first time a query touches the files, and 6 s median (37 s worst) for the first queries right after

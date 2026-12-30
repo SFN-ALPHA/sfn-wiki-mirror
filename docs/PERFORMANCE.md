@@ -26,7 +26,7 @@ A month's work, and what limits each part. "Reference" is the box described in t
 | [Keyword index](#keyword-index-build) | about 7 h 16 min (2026-12-02) | Encoder CPU, then Qdrant's upserts and one-at-a-time merges | Cores, single-core speed, NVMe | `parse_workers`, `optimizer_cpu_budget` |
 | [First embedding run](#embedding) | about 2 days (220 passages/s, 2026-10-22); about 3 with Qdrant's graph build ([OPERATIONS.md](OPERATIONS.md#the-semantic-index-w2-the-first-embedding-run)) | The embedding server's GPUs | GPU compute | `embedding_concurrency`, `embedding_batch` |
 | [Monthly catch-up](#the-monthly-semantic-catch-up) | about 2 hours to apply, then hours of Qdrant indexing and vacuum (2026-12-04) | The embedding cluster, then Qdrant's optimizer | GPU compute, then cores and NVMe | `embedding_concurrency`, `optimizer_cpu_budget` |
-| [Search](#search-serving) | 27 ms keyword (cached); about 0.4-0.7 s semantic and hybrid for a new question | Page cache for Qdrant's hot set, then random-read latency | RAM, NVMe | Qdrant's `MemoryMax`, ZFS `recordsize` |
+| [Search](#search-serving) | 62-89 ms keyword, 272 ms semantic, 164 ms hybrid for a new question; about 30 keyword searches a second (2026-12-30, [BENCHMARKS.md](BENCHMARKS.md)) | Page cache for Qdrant's hot set, then CPU for keyword search and the embedding cap for semantic | RAM, cores, NVMe | Qdrant's `MemoryMax` and `max_search_threads`, ZFS `recordsize` |
 
 The three build stages run one after another, so the 2026-12-02 build's stages add up to about 9 h 42 min
 (arithmetic: 40 min + 1 h 46 min + 7 h 16 min). Those three stage times come from the build log of that run and are not
@@ -346,8 +346,14 @@ queries to Qdrant, one store read per hit for the snippet, and the API's own wor
 | Case | Latency | Date, source |
 |---|---|---|
 | Keyword search, first touch (segments read from disk) | p50 241 ms, p90 483 ms | 2026-10-18, [API.md](API.md#performance-and-capacity) |
-| Keyword search, cached | p50 27 ms, p90 35 ms | 2026-10-18, API.md |
+| Keyword search, cached (a repeated query) | p50 27 ms, p90 35 ms | 2026-10-18, API.md |
 | Article read | 1-2 ms | 2026-10-18, API.md |
+| Keyword search through the API, a new three-word query | p50 62-81 ms alone; 27-31 a second at 16 to 64 in flight, none failed | 2026-12-30, [BENCHMARKS.md](BENCHMARKS.md#keyword-search) |
+| Keyword search through the API, a new sentence | p50 89 ms alone; 19 a second at 16 in flight | 2026-12-30, BENCHMARKS.md |
+| Semantic through the API, a new question, one keyword index loaded | p50 272 ms alone; 23 a second at 4 in flight | 2026-12-30, [BENCHMARKS.md](BENCHMARKS.md#semantic-and-hybrid-search) |
+| Semantic through the API, a new question, two keyword indexes loaded | p50 2.76 s; the same question again 2.35 s | 2026-12-30, BENCHMARKS.md |
+| Hybrid through the API, a new question, one keyword index loaded | p50 164 ms alone; 12 a second at 4 in flight | 2026-12-30, BENCHMARKS.md |
+| Whole article through the API | p50 6-7 ms; 460-540 a second at 4 in flight | 2026-12-30, [BENCHMARKS.md](BENCHMARKS.md#article-reads) |
 | Semantic, direct to Qdrant, cached | about 45 ms median | 2026-10-23, [D8](DECISIONS.md#d8) |
 | Semantic, direct, first time a query touches the files, 85 segments | about 0.5-0.9 s; 290 MB read from disk a query | 2026-10-23, D8 |
 | Semantic, direct, right after the rebuild (cold) | 6 s median, 37 s worst | 2026-10-23, D8 |
@@ -380,9 +386,19 @@ the only post-merge numbers.
   GB a minute from a 16K one, and its CPU fell from about 350% to about 160%
   ([OPERATIONS.md](OPERATIONS.md#memory-and-disk-guidance)). See [Disk layout](#disk-layout-and-filesystem).
 * **CPU.** A cached search is CPU-bound ([API.md](API.md#performance-and-capacity)), so single-core speed sets the
-  27 ms. Qdrant has `max_search_threads: 2`; the code left it as it was on six cores because **no search was measured
-  waiting for a thread**, so there is no figure to raise it to. The API runs one process with a thread pool of 40;
-  concurrency under load is not measured, and the API gives it no setting.
+  27 ms of a repeated query. Under load, cores set the rate. **Measured 2026-12-30:** with `max_search_threads: 2`
+  keyword search levelled off at 6.7 a second with four of the six cores idle, and past 16 in flight most searches
+  failed; with 8 threads it reached 27 to 31 a second and nothing failed up to 64 in flight. A search thread waits for
+  the disk about half the time, so the 8 threads used about 4.2 cores ([BENCHMARKS.md](BENCHMARKS.md)). The API runs
+  one process with a thread pool of 40 and admits at most 16 index queries at once
+  ([API.md](API.md#limits-and-logging)); article reads, which never reach Qdrant, are bound by that one process at
+  about 500 a second.
+* **How many keyword indexes are loaded.** Each loaded keyword collection holds several GiB of Qdrant's memory that
+  cannot be reclaimed (4.7 GB for 31M points, [D11](DECISIONS.md#d11)), which comes out of the cache the semantic
+  index needs. **Measured 2026-12-30:** with the
+  previous month's collection still loaded, 14.0 GiB fixed and 13.7 GiB of cache, and a semantic search at 2.76 s;
+  with it deleted, 8.0 GiB fixed, a cache that grew to 17.6 GiB, and 272 ms. The maintenance job deletes it 48 hours
+  after a swap ([D23](DECISIONS.md#d23)).
 * **The embedding server, for `semantic` and `hybrid`.** A question waits on the server (3 s to connect, 15 s to read, no
   retries). At most four are embedded at once; three failures in a row pause semantic search for 30 s
   ([ARCHITECTURE.md](ARCHITECTURE.md#components)). A server that is slow or busy with bulk work or other models is
@@ -572,13 +588,17 @@ Open items, so that nobody has to wonder whether a figure exists:
 * The duration of a Qdrant restart on 1.12.6 under write load (about 70 s at rest, 2026-12-04). The whole-collection
   `embed-now --repair` is measured: about 2 hours at about 1,000 pages/s on 2026-12-09 (3,771 points deleted, 2,345
   re-embedded, the count then equal to the expected 41,848,746).
-* Search under concurrent load, `max_search_threads` above 2, and the API's throughput.
+* Search under load with more than 8 search threads, from a client off the box, through the MCP door, and during a
+  build. What was measured on 2026-12-30 is in [BENCHMARKS.md](BENCHMARKS.md).
+* Whether Qdrant gives a deleted collection's memory back without a restart: on 2026-12-30 it was restarted right
+  after the deletion. The first deletion by the maintenance job, 48 hours after the 2027-01-02 swap, will say.
 * Any SATA SSD, spinning-disk or non-ZFS run; any embedding GPU model by name.
 * Embedding speed against VRAM and against the LAN link to the embedding server.
 * The effect of lower rescoring on recall, and of pre-warming.
 
 ## See also
 
+[BENCHMARKS.md](BENCHMARKS.md) for the load test of 2026-12-30 and the comparison with Wikipedia's API limits;
 [SIZING.md](SIZING.md) for data and compute arithmetic; [OPERATIONS.md](OPERATIONS.md) for the procedures named above;
 [DESIGN.md §12](DESIGN.md#12-building-both-indexes-and-keeping-them-current) for the build and embedding measurements
 in full; [DECISIONS.md](DECISIONS.md) D8, D9, D11 and D14 to D17 for the settings.

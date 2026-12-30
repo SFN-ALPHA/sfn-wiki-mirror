@@ -40,11 +40,14 @@ storage:
   on_disk_payload: true
 
   performance:
-    # Search threads: 2 of 24 cores. The default (0 = all cores) is for a box that serves
-    # queries alone; here a build runs on the same cores, and the API serves a handful of
-    # LAN clients, so two concurrent searches are plenty. Left as it was when the box had 6
-    # cores: no search was measured waiting for a thread, so there is no number to raise it to.
-    max_search_threads: 2
+    # Search threads: 8, on a box limited to 6 cores. Set explicitly because the default
+    # (0 = all cores) counts what the container can see (36 threads on the reference box),
+    # not what its CPU limit allows. It was 2 until a load test on 2026-12-30: with 2, keyword
+    # search levelled off at 6.7 a second with four cores idle; with 8 it reached 27 to 31 a
+    # second. A search thread spends about half its time waiting for the disk, so 8 threads
+    # used about 4.2 cores at that rate, which leaves room for the API. A build shares these
+    # cores at low priority (docs/BENCHMARKS.md).
+    max_search_threads: 8
     # Total CPU the segment optimizers (HNSW builds, merges, vacuums, inverted-index builds)
     # may use, summed over every collection: 8 of 24 cores. In Qdrant 1.12.4 this one number is
     # both the threads of a single HNSW build and the cap on how many jobs run at once:

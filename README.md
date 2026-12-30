@@ -40,7 +40,7 @@ flowchart LR
 | Corpus | English Wikipedia, every article: about 7.3 million articles, 41.8 million passages |
 | Search | `lexical` (BM25-style), `semantic` (bge-m3 embeddings) or `hybrid` (both, fused), one result shape |
 | Interfaces | MCP (`wiki_search`, `wiki_read`), a JSON HTTP API and a web reader for people, one search path behind all |
-| Speed | About 27 ms per keyword search, 0.4 to 0.7 s per semantic or hybrid search, 1 to 2 ms per article read |
+| Speed | 60 to 90 ms per keyword search, 0.2 to 0.3 s per semantic or hybrid search, about 5 ms per article read; about 30 keyword searches or 500 article reads a second ([benchmarks](docs/BENCHMARKS.md)) |
 | Freshness | Rebuilt monthly from the snapshot Wikimedia publishes on the 1st |
 | Citations | Every result carries the revision id and a permanent `?oldid=` link to the text it was cut from |
 | Footprint | One Debian container or VM: 62 GB with the keyword index, about 165 GB with the semantic index |
@@ -79,8 +79,10 @@ below matter to you.
 - **It matches meaning as well as words.** `lexical` finds names and exact terms, `semantic` finds a paraphrase, and
   `hybrid` fuses the two. The mode is one field of the request and the reply has one shape, which also makes the
   mirror a fixed testbed for comparing retrieval methods.
-- **The volume is yours.** A keyword search takes about 27 ms, a semantic or hybrid search 0.4 to 0.7 s, an article
-  read 1 to 2 ms. Batch question answering, entity lookup and evaluation runs meet no one else's rate limit.
+- **The volume is yours.** A keyword search takes 60 to 90 ms, a semantic or hybrid search 0.2 to 0.3 s, an article
+  read about 5 ms. On the reference box that is about 30 keyword searches or 500 whole articles a second, against the
+  200 requests a minute Wikipedia allows an identified client ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)). Batch
+  question answering, entity lookup and evaluation runs meet no one else's rate limit.
 - **Questions stay on your network.** A search or an article read contacts no one outside. Wikimedia is contacted
   for the monthly download, and for the reader's images unless a browser is set to local copies or none.
 - **Every answer can be checked later.** Each month's snapshot is fixed, and every result carries its revision id
@@ -100,7 +102,7 @@ opens that file to agents. Each is the best tool for some job, and bold marks th
 | If you need | Live-API MCP server | Kiwix with openzim-mcp | sfn-wiki-mirror |
 |---|---|---|---|
 | The passage that answers a question | Wikipedia's own search, then article text | The file's full-text index, over whole articles | **Ranked passages, best one per article, by keyword, by meaning or both** |
-| Thousands of queries | A round trip to Wikipedia each, within its rate limits | Your hardware | **Your hardware, shared by every client: about 27 ms per keyword search, 1 to 2 ms per read** |
+| Thousands of queries | A round trip to Wikipedia each, within its rate limits | Your hardware | **Your hardware, shared by every client: 60 to 90 ms per keyword search, about 5 ms per read** |
 | Questions that stay private | Every query reaches a third party | **Local** | **Local** |
 | A citation that still holds next year | Today's revision, which may change | The article as packed in that file | **A revision id and `?oldid=` permalink on every result** |
 | The newest text, or another language | **Live, every language** | A new file when Kiwix publishes one (English: every few months) | Rebuilt monthly; English only |
@@ -360,9 +362,9 @@ flowchart LR
 
 | Mode | Matches | Needs | Typical time |
 |---|---|---|---|
-| `lexical` | The words of the question: names, titles, exact terms | Nothing beyond the mirror host | About 27 ms |
-| `semantic` | The meaning, so a paraphrase still finds the passage | The semantic index and the embedding server | 0.4 to 0.7 s |
-| `hybrid` | Both, fused into one ranking | The same as `semantic` | 0.4 to 0.7 s |
+| `lexical` | The words of the question: names, titles, exact terms | Nothing beyond the mirror host | 60 to 90 ms |
+| `semantic` | The meaning, so a paraphrase still finds the passage | The semantic index and the embedding server | 0.2 to 0.3 s |
+| `hybrid` | Both, fused into one ranking | The same as `semantic` | 0.2 to 0.3 s |
 
 Step by step, one search looks like this:
 
@@ -699,6 +701,7 @@ Start from what you want to do:
 | Install it or keep it running | [docs/OPERATIONS.md](docs/OPERATIONS.md) | Install, commands, the web reader, builds, the embedding run and catch-up, updates, alerts, failure recovery, uninstall |
 | Choose hardware | [docs/SIZING.md](docs/SIZING.md) | Data and store sizes, memory, embedding arithmetic |
 | Make it faster | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Per stage: the bottleneck, what was measured, what to tune first |
+| See how fast it answers | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Searches and reads a second on the reference box, whole tasks, and the comparison with Wikipedia's own API limits |
 | Understand how it is built | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Components, data layout, collections, search modes, security posture |
 | Understand why it is built that way | [docs/DESIGN.md](docs/DESIGN.md), [docs/DECISIONS.md](docs/DECISIONS.md) | The design with the measurements behind each choice, and the dated decision log |
 | Change how search ranks | [docs/EVALUATION.md](docs/EVALUATION.md) | The golden set, the passage-length evaluation, how to rerun it |
