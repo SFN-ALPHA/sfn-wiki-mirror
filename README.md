@@ -189,8 +189,8 @@ page carries its "keyword results only" line; on a full mirror the search also m
 - **Signing in:** make a key with `wiki-mirror key add reader` and paste it once; the browser stays signed in for 30
   days. The primary key is refused.
 
-Real pages and images are built but have not yet run on the maintainer's box
-([status](#status-and-roadmap)). How a page and its images reach the browser:
+Real pages run on the maintainer's box since 2026-12-30; the image fetcher is installed there and has not yet
+fetched an image ([status](#status-and-roadmap)). How a page and its images reach the browser:
 [showing an article](#showing-an-article). Setup: [docs/OPERATIONS.md](docs/OPERATIONS.md#the-reader).
 
 ## How it works
@@ -280,8 +280,8 @@ Wikimedia Enterprise publishes a new snapshot on the 1st of each month. On the 2
 index beside the live one and swaps it in. Then a **catch-up** brings the semantic index forward in place. It compares
 the two snapshots' article stores and re-embeds only the text that changed, about 1.6 million passages a month
 instead of 42 million. Clients keep being served throughout. If the operator has run it once, a **pages pass** then
-stores the reader's cleaned article pages for the new snapshot (about 3 hours, an estimate); until it ends the reader
-shows the text view.
+stores the reader's cleaned article pages for the new snapshot (about 5 hours with five workers); until it ends the
+reader shows the text view.
 
 ```mermaid
 sequenceDiagram
@@ -308,7 +308,7 @@ sequenceDiagram
     Q-->>API: segments indexed (about 1 to 2 hours later)
     API->>API: semantic and hybrid back, on the new month
     Embed->>Pages: starts it when the catch-up ends<br/>(only once the operator has run a first pass)
-    Pages->>Pages: clean every article's HTML into a new pages file<br/>(no network, about 3 hours, an estimate)
+    Pages->>Pages: clean every article's HTML into a new pages file<br/>(no network, about 5 hours)
     API->>API: the reader shows real pages again, on the new month
     Health-->>Health: degraded if the catch-up has not finished within 2 days
 ```
@@ -444,8 +444,8 @@ pie
     "Article store, 25 GB" : 25
 ```
 
-- **The reader's article pages and images are extra.** A pages file is about 60 GB per snapshot (an estimate). Two
-  snapshots are normally kept, so about 120 GB from the second month, with a third while the semantic index needs an
+- **The reader's article pages and images are extra.** A pages file is about 51 GB per snapshot (measured). Two
+  snapshots are normally kept, so about 100 GB from the second month, with a third while the semantic index needs an
   older store. The image cache takes up to 20 GB by default
   ([memory and disk](docs/OPERATIONS.md#memory-and-disk-guidance)).
 - **The installer owns the box's default-deny nftables firewall**, so do not use a shared host or a Docker host.
@@ -685,8 +685,9 @@ right passage matters, and so does citing exactly what was read. ZIM sizes are f
 | Semantic and hybrid search | Built and opt-in per request; kept current each month by the automatic catch-up |
 | Monthly rebuild | Unattended since December 2026 |
 | Web reader | Search, article pages, and a search lab comparing all three modes |
-| Real article pages and images | Built, and **not yet run on the maintainer's box**: no pages pass has run over a whole snapshot, and the image fetcher has only talked to a test stand-in |
-| Next | Hybrid as the default once a golden-set fusion check passes; the first pages pass and the first run of the fetcher |
+| Real article pages | Running since 2026-12-30: the first pages pass stored 7.27 million pages in 4 h 41 min (51 GB) |
+| Images | Loaded from Wikimedia by the browser. The fetcher that keeps local copies is installed and its firewall rule checked, but it **has not yet fetched an image from Wikimedia**; it has only talked to a test stand-in |
+| Next | Hybrid as the default once a golden-set fusion check passes; the first run of the image fetcher |
 
 The current snapshot, what is built, and what is next and why: [docs/ROADMAP.md](docs/ROADMAP.md). Release notes:
 [CHANGELOG.md](CHANGELOG.md).

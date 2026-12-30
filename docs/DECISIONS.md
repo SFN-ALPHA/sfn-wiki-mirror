@@ -1253,6 +1253,16 @@ blocks 18%; roughly cleaned and compressed with zstd level 9 it is about 8.1 KB 
 hours for the snapshot with five workers. The estimate was made with a rough cleaner, not the one that was built;
 the first real pass gives the true figures.
 
+**The first pass, 2026-12-30** (added after the decision; the figures below are corrected to it). It ran on the
+box over the whole snapshot of 2026-12-01, from 2026-12-29 20:44 to 2026-12-30 01:25 CST: 4 h 41 min with five
+workers and 23 h 39 min of CPU (about 11.7 ms an article), 7,272,064 pages, and a pages file of 51.0 GB (7.0 KB a
+page). So the size was estimated 18% too high and the time 36% too low: the cleaner that was built costs about
+190 s of CPU a chunk, not the rough one's 131 s. The pass is limited by CPU. Its five workers ran at 100%
+throughout, on a box that has 24 cores; the processes held about 0.5 GB, and the unit's 4G cap filled with file
+cache only. No restart and no out-of-memory event. The file holds 1,807 more pages than the article store has
+articles; why has not been traced, and they are never shown, because a page is served only for an article the
+store holds.
+
 **Decision.**
 
 * **A pages file per snapshot**, `articles/<identifier>_<yyyymmdd>.pages`: a SQLite file with its own schema
@@ -1303,18 +1313,18 @@ the first real pass gives the true figures.
 * **Clean in the build's parse stage, in the same pass.** Not yet: it would put the cleaner in the path of the
   monthly build before it has run once over the whole snapshot. It is the natural next step and saves a second
   read of the chunks ([ROADMAP.md](ROADMAP.md#phase-2-real-pages)).
-* **Start the pass after every build from the first update on.** Rejected: three hours and tens of gigabytes
+* **Start the pass after every build from the first update on.** Rejected: hours of work and tens of gigabytes
   on every box, for a reader some boxes never open.
 
 **Consequences.**
 
-* **About 60 GB of local disk per snapshot, and two snapshots are normally kept**: the served one and the one
-  before it, whose article store a build's prune keeps too, so about 120 GB from the second month on, and a
-  third file while the semantic index still needs an older store ([D13](#d13)). The pass refuses to start
-  without room for the file it is about to write.
+* **About 51 GB of local disk per snapshot (measured; estimated at 60), and two snapshots are normally kept**:
+  the served one and the one before it, whose article store a build's prune keeps too, so about 100 GB from the
+  second month on, and a third file while the semantic index still needs an older store ([D13](#d13)). The pass
+  refuses to start without room for the file it is about to write.
 * **Each month the reader shows the text view from the alias swap until the pass ends**: the catch-up's hours
-  plus about three. The page says why.
-* **The pass holds the build lock for about three hours.** The nightly update defers meanwhile, and
+  plus about five (4 h 41 min measured with five workers; estimated at three). The page says why.
+* **The pass holds the build lock for about five hours.** The nightly update defers meanwhile, and
   `build-now` and `embed-now` refuse with the reason.
 * **Accepted: a nightly update can take the lock between the catch-up and the pass.** The catch-up releases
   the build lock as it exits and its unit then starts the pass; an update that begins in that instant makes the
@@ -1444,6 +1454,11 @@ with 304.
   file that broke the settings page, a race in the check of a cached file) or was a plain bug (a refreshed image
   not shown for a day); all are closed in this change. The installer's coder found the two firewall gaps above
   (the Cloud Services half-prefix and Qdrant on loopback) before the review did.
-* **Not run on the box.** The suite ran on a workstation's Python 3.14 and in CI; the box runs 3.13.
-  systemd has not loaded the new units, the firewall rule has been checked by `nft -c` and by its text only, and
-  the fetcher has only talked to a stand-in for Wikimedia.
+* **On the box since 2026-12-30, except the fetching** (this point replaces "not run on the box", which was
+  true when the decision was made). The installer created the user and the cache directory and loaded the
+  firewall. systemd 252 in the LXC loaded both new units: the pages pass ran to its end under its sandbox
+  ([D21](#d21)), and the fetcher's unit started, read its configuration through its private view of
+  `/etc/wiki-mirror`, and stopped because no contact was set. As the fetcher's user, a connection to Qdrant on
+  loopback and one to a host outside the set were refused, and one to `upload.wikimedia.org` on 443 was
+  accepted. **The fetcher has still not fetched an image from Wikimedia**; it has only talked to a stand-in.
+  The suite runs on a workstation's Python 3.14 and in CI on 3.13, the box's version.

@@ -75,11 +75,11 @@ storage holds two snapshots of about 151 GB each. Never put the store or Qdrant 
 store, the index and the headroom a monthly build needs, plus **about 300 GB** of bulk storage for the two retained
 snapshots. On a single disk that is about 550 GB.
 
-**The web reader's extras come on top of that figure.** A pages file ([Article pages](#article-pages)) is about 60 GB
-per snapshot (an estimate from one chunk, not a measured total). It lives beside its article store in `articles/` and
+**The web reader's extras come on top of that figure.** A pages file ([Article pages](#article-pages)) is about 51 GB
+per snapshot (51.0 GB measured for the snapshot of 2026-12-01). It lives beside its article store in `articles/` and
 is deleted with it. A monthly build keeps the previous snapshot's store, so from the second month expect two pages
-files, about 120 GB (a third while the semantic index needs an older store). The image cache ([Images](#images)) takes up to
-`media_cache_gb` (20 GB by default).
+files, about 100 GB (a third while the semantic index needs an older store). The image cache ([Images](#images))
+takes up to `media_cache_gb` (20 GB by default).
 
 `vm.max_map_count` (a kernel setting, changeable only on the Proxmox host) may need raising before the semantic
 index (W2) is loaded: `sysctl -w vm.max_map_count=1048576` on the host.
@@ -496,8 +496,8 @@ tables, the infobox and references. It comes from a pages file of cleaned HTML, 
 the infobox and data tables, with no links, references or images. A link under the title switches between them.
 
 **Until a pages file exists**, every article shows the text view with the line "Shown as text: this snapshot's article
-pages have not been built yet." The settings page says the same under "Article pages". No pass has run over a whole
-snapshot yet, on any box, so treat the time and size below as estimates.
+pages have not been built yet." The settings page says the same under "Article pages". The time and size below are
+from the one pass that has run over a whole snapshot, on the reference box on 2026-12-30.
 
 **The first pass is yours to start**, on the box:
 
@@ -508,11 +508,17 @@ snapshot yet, on any box, so treat the time and size below as estimates.
 # systemctl stop wiki-mirror-pages  # stop it
 ```
 
-It reads the newest indexed snapshot's chunks on the NAS, downloads nothing, and takes **about 3 hours** with five
-workers and **about 60 GB** of local disk for this snapshot's file (both estimates from one chunk; two snapshots are
+It reads the newest indexed snapshot's chunks on the NAS, downloads nothing, and takes **about 5 hours** with five
+workers (4 h 41 min measured) and **about 51 GB** of local disk for this snapshot's file (two snapshots are
 normally kept, [Memory and disk guidance](#memory-and-disk-guidance)). It refuses to start a new file without room
 for it above `min_free_disk_gb`. Pages appear in the reader when the whole pass has finished, not before; the settings
-page shows its progress.
+page shows its progress, and the log gets a line every ten chunks, so expect several minutes of silence at the start.
+
+**It is limited by CPU, not memory.** Each of the `parse_workers` processes (5 by default) keeps one core busy for the
+whole pass, about 190 s of CPU a chunk, so more workers should shorten it on a box with idle cores (not yet
+measured). The processes held about
+0.5 GB between them. The unit's memory figure sits at its 4G cap all the same, because the kernel counts the file
+cache of what the pass reads and writes; that is reclaimed and is not a sign of trouble.
 
 **It resumes.** A stop, a failure or a reboot keeps the chunks done; run `wiki-mirror pages-now` again. Nothing
 restarts it by itself. While it runs it holds the build lock: `build-now` and `embed-now` refuse, a monthly build
@@ -529,7 +535,8 @@ version still served. Otherwise the text view says why.
 
 Pages name their images, and the mirror holds no copies until you set it up. With the browser's images setting at its
 default, a browser loads an image the box has no copy of from Wikimedia. The image fetcher keeps copies of the images of
-the articles people read ([D22](DECISIONS.md#d22)). It has not yet run on a real box.
+the articles people read ([D22](DECISIONS.md#d22)). Its unit and its firewall rule are installed and checked on the
+reference box (2026-12-30), but it has not yet fetched an image from Wikimedia there: no contact is set.
 
 **Turn local copies on:**
 

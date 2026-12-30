@@ -7,7 +7,7 @@ documents link here and do not restate it. The phase names (W0 to W3) come from
 
 ## Where it is now
 
-As of 2026-12-09; the reader's lines as of 2026-12-29.
+As of 2026-12-09; the reader's lines as of 2026-12-30.
 
 * **Served:** the snapshot of 2026-12-01, built unattended and served since 2026-12-02: about 7.27M articles
   (7,270,257) and 41,848,744 passages. The semantic collection holds 41,848,746 points.
@@ -20,11 +20,13 @@ As of 2026-12-09; the reader's lines as of 2026-12-29.
   the same day; the count is back to the expected one and health is `ok`.
 * **Not built:** the rest of W3 (carry-forward parse, validation, the keyword in-place apply, the audit), the
   golden-set check at full scale, the fusion-weight check and the focused snippet.
-* **The reader** ([below](#the-reader)): all three phases are built as of 2026-12-29. Phase 1 (search, the
-  text view, settings) is deployed. Phases 2 and 3 (real pages, images) are in the code and **have not run on
-  the box**: the operator has to re-run the installer, set a contact address and start the first pages pass
+* **The reader** ([below](#the-reader)): all three phases are built as of 2026-12-29, and released as 0.4.0.
+  Phases 1 and 2 are deployed: the first pages pass ran on 2026-12-30 (7,272,064 pages, 4 h 41 min, 51.0 GB) and
+  the box serves the page view, with images loaded from Wikimedia by the browser. Phase 3's fetcher is installed
+  and **has not yet fetched an image**: no contact address is set
   ([what is left](#what-is-left-on-the-box)).
-* **Next:** that first pages pass, then article annotations for agents (the table and sections below).
+* **Next:** a contact address for the fetcher, then article annotations for agents (the table and sections
+  below).
 
 | Phase | What | Status |
 |---|---|---|
@@ -36,7 +38,7 @@ As of 2026-12-09; the reader's lines as of 2026-12-29.
 | Monthly build | The timer's full build beside the live collection, then the alias swap | **The first unattended run (2026-11-02) failed** on Qdrant out-of-memory kills and went unseen for 25 days ([OPERATIONS.md](OPERATIONS.md#the-monthly-build)); fixed 2026-11-27 ([D11](DECISIONS.md#d11), `Wants=` on Qdrant, killed builds marked `failed`) and the November build resumed by hand on a 32 GB container; it finished and swapped in on 2026-11-27 (7,256,393 articles, 41,709,533 passages, no OOM kill). The build of the 2026-12-01 snapshot, the first test of the fix, ran unattended and passed: timer 2026-12-01 23:40 CST, serving 2026-12-02 09:22 (download about 40 min, parse 1 h 46 min, index 7 h 16 min; 7,270,257 articles, 41,848,744 passages; no OOM kill, no Qdrant restart) |
 | **Alerts** | Health's `status` is the one signal: it turns `degraded` on a failed build, a stale snapshot, a held, failed or rolled-back update, a long deferral, a stalled build and the maintenance causes, and an external monitor polls it ([D12](DECISIONS.md#d12), [OPERATIONS.md](OPERATIONS.md#alerts)) | **Built 2026-11-28** (pull, not push). The operator points a monitor at health with `wiki-mirror key add monitor`. Moved up from "later" by the November failure |
 | **Annotations** | What the parser drops today, kept beside the text: links, images, references, infobox fields, tables, math, quality signals and more; article reads return them | **Planned 2026-10-19**, [below](#article-annotations); not started. It missed the 2026-11-02 build and will miss the 2027-01-02 one; since 2026-12-29 it is no longer tied to a build date, because the reader's stored pages give it a source to read |
-| **Reader** | A web portal on the LAN that looks and works like Wikipedia: search in every mode, the real article with local links, tables, infobox and references, images cached as articles are visited, a search lab and a settings page | **Built 2026-12-29** ([below](#the-reader)). Phase 1, the reader on the stored text, is deployed ([D19](DECISIONS.md#d19), [D20](DECISIONS.md#d20)). Phase 2, real pages ([D21](DECISIONS.md#d21)), and Phase 3, images ([D22](DECISIONS.md#d22)), are built and tested off the box only: no pages pass has run on a whole snapshot and the fetcher has never talked to Wikimedia |
+| **Reader** | A web portal on the LAN that looks and works like Wikipedia: search in every mode, the real article with local links, tables, infobox and references, images cached as articles are visited, a search lab and a settings page | **Built 2026-12-29** ([below](#the-reader)). Phase 1, the reader on the stored text, is deployed ([D19](DECISIONS.md#d19), [D20](DECISIONS.md#d20)). Phase 2, real pages ([D21](DECISIONS.md#d21)), is deployed since the first pages pass of 2026-12-30. Phase 3, images ([D22](DECISIONS.md#d22)), is installed on the box with its firewall rule checked; the fetcher has not yet fetched an image from Wikimedia, because no contact address is set |
 | **W2** | Semantic index, hybrid search, query-focused snippet | **In progress.** Built: the embedding run ([D7](DECISIONS.md#d7)), the `semantic` and `hybrid` search modes, opt-in with the default still `lexical` ([D10](DECISIONS.md#d10)), and the [semantic catch-up](#the-semantic-catch-up) ([D14](DECISIONS.md#d14)); the first catch-up, October to November, ran on 2026-11-29, and until a catch-up completes (and Qdrant has indexed it, [D17](DECISIONS.md#d17)) `semantic` and `hybrid` answer 503, which is the case from each monthly swap on. Not done: the golden-set check at full scale, the fusion-weight check, the focused snippet, and making hybrid the default. History: the cut was decided 2026-10-19 ([D5](DECISIONS.md#d5)), the first full run finished 2026-10-22, and the index moved to disk with a 24G cap on 2026-10-23 ([D8](DECISIONS.md#d8)) |
 | **W3** | Monthly in-place updates | Designed ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)). Partly built: the semantic half, the in-place catch-up ([D14](DECISIONS.md#d14)), started by itself after each successful build since 2026-12-03 ([D15](DECISIONS.md#d15); untested on the box until the 2027-01-02 build). Not started: carry-forward parse, validation, the keyword in-place apply and the audit |
 
@@ -146,14 +148,22 @@ so the pages themselves have been looked at only over the eight fixture records.
 
 ### Phase 2: real pages
 
-The article as Wikipedia renders it, with local links. **Built 2026-12-29** ([D21](DECISIONS.md#d21)); tested
-off the box only. No pass has run over a whole snapshot yet: the first one is the operator's
-([what is left](#what-is-left-on-the-box)).
+The article as Wikipedia renders it, with local links. **Built 2026-12-29** ([D21](DECISIONS.md#d21)) and
+**deployed 2026-12-30**, when the first pass ran over the whole snapshot of 2026-12-01 on the box.
+
+**The first pass, measured.** 2026-12-29 20:44 to 2026-12-30 01:25 CST: 4 h 41 min with five workers, 23 h 39 min
+of CPU, 7,272,064 pages, a pages file of 51.0 GB (7.0 KB a page), no restart and no out-of-memory event. It is
+limited by CPU: the five workers ran at 100% on a box with 24 cores, and the processes held about 0.5 GB. The
+reader then served the page view (checked over HTTP on the box: one article came back with 2,668 local links
+and 120 image addresses, and an image request redirected to Wikimedia). Two things it left open: the file holds
+1,807 more pages than the store has articles, which has not been traced (they are never shown); and nobody has
+yet tried more than five workers.
 
 1. **The measurement** (one chunk of the served snapshot, 18,159 articles, read-only on the box): 84 KB of HTML
    an article, of which `data-mw` is 14% and template style blocks 18%; about 8.1 KB an article once roughly
    cleaned and compressed with zstd level 9, so about 60 GB for the snapshot; 131 s for the chunk on one core,
-   so about 3 hours with five workers. The rough cleaner of the measurement is not the one that was built; on
+   so about 3 hours with five workers (the first pass, above, came to 51.0 GB and 4 h 41 min). The rough cleaner
+   of the measurement is not the one that was built; on
    twelve whole records the real one writes 19% to 47% of the input's bytes and takes 0.6 to 21 ms a record
    on a workstation. A trained zstd dictionary was not tried.
 2. **A pages file per snapshot** (`pagestore.py`), `articles/<identifier>_<yyyymmdd>.pages`, beside the article
@@ -217,8 +227,10 @@ off the box only. No pass has run over a whole snapshot yet: the first one is th
   (fair use), and Wikimedia's own page says use outside Wikipedia "may be illegal". Each image links to its
   file page, which carries its author and licence.
 
-**As built, 2026-12-29** ([D22](DECISIONS.md#d22)); tested off the box only, and the fetcher has only ever
-talked to a stand-in for Wikimedia.
+**As built, 2026-12-29** ([D22](DECISIONS.md#d22)). Installed on the box on 2026-12-30: the user, the cache
+directory, the unit and the firewall rule, which refused the fetcher's user Qdrant and an outside host and let
+it reach `upload.wikimedia.org`. The fetcher itself has only ever talked to a stand-in for Wikimedia; on the
+box it is off until a contact address is set.
 
 * **First visit:** each image on a page is an address on the box (`/reader/media/...`), which answers with a
   redirect to Wikimedia at a standard width and tells a fetcher on the box that the image was asked for.
@@ -273,19 +285,21 @@ talked to a stand-in for Wikimedia.
 
 ### What is left on the box
 
-Everything above this line is in the code. None of Phases 2 and 3 has run on the box, and these are the
-operator's steps ([OPERATIONS.md](OPERATIONS.md#the-reader) has the commands):
+Everything above this line is in the code. On the maintainer's box, as of 2026-12-30
+([OPERATIONS.md](OPERATIONS.md#the-reader) has the commands):
 
-1. **Take the update** (the nightly one, or `wiki-mirror update`). From then on the reader's pages work as
-   before, in the text view, and say that no pages have been built.
-2. **Re-run `deploy/install.sh`.** It adds the fetcher's user, its cache directory and its firewall rule, and
-   enables its unit.
-3. **Set `media_contact`** in `/etc/wiki-mirror/mirror.yaml` and restart `wiki-mirror-media`. Until then pages
-   show their images from Wikimedia and nothing is saved.
-4. **Run `wiki-mirror pages-now`**: about 3 hours and about 60 GB, both estimates. It is the first run of the
-   cleaner over all 7.27M articles, the first use of the pages unit's sandbox on the box (Python 3.13, an LXC),
-   and what proves or corrects the estimates. From then on a pass follows each monthly catch-up.
-5. **Issue the reader's key** if it has not been (`wiki-mirror key add reader`) and sign in.
+1. **Done 2026-12-29: the update** to 0.4.0 (`wiki-mirror update`).
+2. **Done 2026-12-29: `deploy/install.sh` run again.** It added the fetcher's user, its cache directory and its
+   firewall rule, and enabled its unit. The rule was checked as the fetcher's user: Qdrant on loopback and an
+   outside host refused, `upload.wikimedia.org` on 443 reached.
+3. **Done 2026-12-30: the first pages pass** (`wiki-mirror pages-now`), 4 h 41 min and 51.0 GB
+   ([Phase 2](#phase-2-real-pages)). It was the first run of the cleaner over every article and the first use
+   of the pages unit's sandbox on the box (Python 3.13, systemd 252, an LXC).
+4. **Left: set `media_contact`** in `/etc/wiki-mirror/mirror.yaml` and restart `wiki-mirror-media`. Until then
+   pages show their images from Wikimedia and nothing is saved. This will be the fetcher's first contact with
+   Wikimedia.
+5. **Left: the first pass that starts by itself**, after the catch-up that follows the build of 2027-01-02.
+6. **Left: a look in a browser.** The page view was checked over HTTP on the box, not by eye.
 
 **Out of scope for the reader:** a bulk image mirror, original-size files, editing, any route that writes to the
 store or the index, and Wikipedia's own stylesheets and logo.

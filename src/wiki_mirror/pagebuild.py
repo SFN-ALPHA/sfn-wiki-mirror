@@ -78,8 +78,9 @@ _INGEST_BATCH: Final = 500
 #: A progress line at most every this many chunks (a full snapshot is 435).
 _PROGRESS_EVERY: Final = 10
 
-#: Disk one article takes: measured on the live box, a cleaned and compressed page is about 8 KB,
-#: so about 60 GB for 7.3 million articles.
+#: Disk one article is allowed for when a pass checks for room. The first whole pass (2026-12-30)
+#: wrote 7.0 KB a page, 51.0 GB for 7,272,064 pages; 8 KiB, the estimate from one chunk, is kept
+#: as the margin.
 _BYTES_PER_PAGE: Final = 8 * 1024
 
 #: One spool record's header: page id, revision id, then the lengths in bytes of the compressed

@@ -37,7 +37,7 @@
 #
 # **Then the reader's pages pass, once the operator has run one.** The monthly cycle is build,
 # then this catch-up, then wiki-mirror-pages.service: the catch-up goes first so that semantic
-# search is back as early as without the pages, which follow (about 3 hours). The first pass is
+# search is back as early as without the pages, which follow (about 5 hours). The first pass is
 # the operator's (`wiki-mirror pages-now`): until it has written
 # /var/lib/wiki-mirror/state/pages.json this unit starts nothing, so a box that only takes the
 # nightly update never spends the hours and the disk unasked. From then on each successful or

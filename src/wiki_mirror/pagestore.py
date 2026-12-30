@@ -31,7 +31,7 @@ Non-obvious constraints:
 * **No handle is kept.** `read_page` opens, reads and closes, so there is nothing to swap when
   the file is replaced or deleted.
 * **The row count is kept in `meta`**, updated in the same transaction as the rows. The table
-  has no secondary index, so `COUNT(*)` would walk every leaf of a file of about 60 GB, after
+  has no secondary index, so `COUNT(*)` would walk every leaf of a file of about 51 GB, after
   every chunk of the build and on every look at what the file holds.
 * **The HTML is sent to browsers as markup**, so a damaged row is refused, not served: each zstd
   frame carries a checksum, and the size it declares is checked before anything is allocated.

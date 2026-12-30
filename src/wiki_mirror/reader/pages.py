@@ -187,8 +187,9 @@ _TEXT_VIEW: Final = "Text view (what agents read)"
 _BUILD_HINT: Final = "Text view only. Run wiki-mirror pages-now on the box to build them."
 
 #: A running pages pass that has not written its state for this long is reported as stopped: it
-#: writes after every chunk, well under a minute apart with five workers (435 chunks in about three
-#: hours), and a stopped unit leaves the state saying "running".
+#: writes after every chunk, a few minutes apart at most with five workers (measured 2026-12-30:
+#: 449 chunks in 4 h 41 min, about 190 s of CPU a chunk, the workers finishing in groups), and a
+#: stopped unit leaves the state saying "running".
 _PAGES_STALL: Final = timedelta(minutes=30)
 
 #: The most images one "refresh" asks the fetcher for, far above an article's (about six on

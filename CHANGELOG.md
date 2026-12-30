@@ -5,6 +5,16 @@ All notable changes are listed here, newest first. The format follows
 
 ## [Unreleased]
 
+### Documented
+
+- **The first pages pass ran on the reference box on 2026-12-30**, and its measurements replace the estimates of
+  0.4.0 throughout the docs: 4 h 41 min with five workers (estimated at 3 hours), 7,272,064 pages, and a pages file
+  of 51.0 GB (estimated at 60), so about 100 GB for the two snapshots normally kept. The pass is limited by CPU, not
+  memory ([docs/OPERATIONS.md](docs/OPERATIONS.md#article-pages), [D21](docs/DECISIONS.md#d21)).
+- **The image fetcher is installed there and its firewall rule checked**: as the fetcher's user, Qdrant on loopback
+  and an outside host were refused and Wikimedia's image host was reached. It has still not fetched an image from
+  Wikimedia ([D22](docs/DECISIONS.md#d22)).
+
 ## [0.4.0] - 2026-12-29
 
 The reader shows real article pages and their images. Built and tested off the box only: no pages pass has run over a

@@ -138,8 +138,8 @@ fills the web reader's pages file for the newest snapshot that has a finished ke
 store ([D21](DECISIONS.md#d21)). It reads that snapshot's chunk archives on the NAS, cleans each record in
 `parse_workers` processes and writes from one. The first pass is the operator's (`wiki-mirror pages-now`). After
 that, the catch-up's unit starts one when it ends in success or in a refusal, once `state/pages.json` exists, so the
-monthly order is build, catch-up, pages. It has not yet run over a whole snapshot; the estimates are about 3 hours and
-about 60 GB a snapshot's file, with two normally kept (about 120 GB from the second month).
+monthly order is build, catch-up, pages. The first pass over a whole snapshot (2026-12-30, 7,272,064 pages) took
+4 h 41 min with five workers and left a file of 51.0 GB; two are normally kept (about 100 GB from the second month).
 
 * **Same lock.** It holds `state/build.lock`, so a build and the nightly update wait.
 * **Checkpointed per chunk.** The file is written as `.pages.building` and renamed when every chunk is in. A run
@@ -200,7 +200,7 @@ Paths are inside the container. The defaults are in `config.py` and can be chang
 |---|---|---|---|
 | `/mnt/wikipedia/snapshots/<identifier>_<yyyymmdd>/` | Downloaded Enterprise chunks (`.tar.gz`, about 151 GB), `.etag` sidecars, `snapshot.json`. Two kept (`retain_snapshots`). | Bulk storage mounted at `/mnt/wikipedia` (NFS from a NAS, bind-mounted by the Proxmox host, or a bind-mounted local directory) | No: re-downloadable |
 | `/var/lib/wiki-mirror/articles/<identifier>_<yyyymmdd>.db` | The article store, 25 GB for the 2026-10-01 snapshot | Local (NVMe) | No: rebuildable from the snapshot |
-| `/var/lib/wiki-mirror/articles/<identifier>_<yyyymmdd>.pages` | The reader's pages file for that snapshot, about 60 GB (estimate); `.pages.building` while a pass writes it | Local | No: rebuildable from the chunks |
+| `/var/lib/wiki-mirror/articles/<identifier>_<yyyymmdd>.pages` | The reader's pages file for that snapshot, 51.0 GB (measured 2026-12-30); `.pages.building` while a pass writes it | Local | No: rebuildable from the chunks |
 | `/var/lib/wiki-mirror/media/` | The image cache: `files/<kk>/<key>` (the copies, up to `media_cache_gb`), `index.db` (what the fetcher knows of them, mode 0600), `stats.json` (counts for the settings page). Owned by `wikimirror-media`; the API can read, not write | Local | No: filled again as articles are viewed |
 | `/run/wiki-mirror-media/notify.sock` | The fetcher's datagram socket, made while its unit runs | Memory | No |
 | `/var/lib/wiki-mirror/qdrant/` | Qdrant storage (37 GB for the keyword index) | Local | No: rebuildable |
@@ -359,8 +359,8 @@ same `WikiSearch` as REST and MCP, and the settings page shows a selection of th
 * **Nothing is stored on the box by the API process.** There is no session store (the cookie holds the client key) and
   preferences are in the browser's `wm_prefs` cookie.
 
-The wire contract is in [API.md](API.md#the-reader); the images and the fetcher have not yet run on the
-maintainer's box ([ROADMAP.md](ROADMAP.md#the-reader)).
+The wire contract is in [API.md](API.md#the-reader). The page view runs on the maintainer's box since 2026-12-30;
+the fetcher is installed there and has not yet fetched an image ([ROADMAP.md](ROADMAP.md#the-reader)).
 
 ## The update path
 
