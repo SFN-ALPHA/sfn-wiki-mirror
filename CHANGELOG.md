@@ -5,6 +5,8 @@ All notable changes are listed here, newest first. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-29
+
 The reader shows real article pages and their images. Built and tested off the box only: no pages pass has run over a
 whole snapshot, and the image fetcher has only talked to a test stand-in.
 
@@ -13,8 +15,8 @@ whole snapshot, and the image fetcher has only talked to a test stand-in.
 - **The page view** ([D21](docs/DECISIONS.md#d21), [docs/OPERATIONS.md](docs/OPERATIONS.md#article-pages)): the
   reader shows the article as Wikipedia renders it, with local links, tables, infobox and references, from a pages file
   of HTML cleaned through an allow-list, one per snapshot (about 60 GB each, an estimate; two snapshots are normally
-  kept, so about 120 GB from the second month, and a third while the semantic index needs an older store). `?view=text` keeps the stored-text
-  view. Not a `deploy/FORMAT` change.
+  kept, so about 120 GB from the second month, and a third while the semantic index needs an older store).
+  `?view=text` keeps the stored-text view. Not a `deploy/FORMAT` change.
 - **`wiki-mirror pages-now` and `wiki-mirror-pages.service`**: the pass that builds the pages file (about 3 hours, an
   estimate), with no network and no credentials, resumable per chunk. The first pass is the operator's.
 - **Images** ([D22](docs/DECISIONS.md#d22), [docs/OPERATIONS.md](docs/OPERATIONS.md#images)): the browser loads them
@@ -38,6 +40,23 @@ whole snapshot, and the image fetcher has only talked to a test stand-in.
   `185.15.56.0/22` that holds Wikimedia Cloud Services; on loopback only DNS.
 - **The cleaner, the page view, the image route, the fetcher and the firewall rule** were each reviewed independently
   before merging.
+
+### Documented
+
+- **The README shows how an article reaches the browser**: a diagram of the page view and the image route, the three
+  image settings, and the pages pass in the monthly cycle. Its screenshots show the page view with an image loaded
+  from Wikimedia.
+- Decisions [D21](docs/DECISIONS.md#d21) and [D22](docs/DECISIONS.md#d22), the operator's steps for pages and images
+  ([docs/OPERATIONS.md](docs/OPERATIONS.md#the-reader)), the reader's routes ([docs/API.md](docs/API.md#the-reader)),
+  the disk figures ([docs/SIZING.md](docs/SIZING.md)) and what is left to do on a box
+  ([docs/ROADMAP.md](docs/ROADMAP.md#what-is-left-on-the-box)).
+
+### Upgrading
+
+`wiki-mirror update`, or the nightly update if you enabled it. Not a format change: no rebuild, and the reader works
+as before until you do the rest. For real pages and local image copies: run `deploy/install.sh` again, set
+`media_contact` in `/etc/wiki-mirror/mirror.yaml`, restart `wiki-mirror-media`, and start the first pages pass with
+`wiki-mirror pages-now` ([docs/OPERATIONS.md](docs/OPERATIONS.md#article-pages)).
 
 ## [0.3.0] - 2026-12-29
 
@@ -406,7 +425,8 @@ Initial public release.
 
 See [docs/ROADMAP.md](docs/ROADMAP.md).
 
-[Unreleased]: https://github.com/SFN-ALPHA/sfn-wiki-mirror/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/SFN-ALPHA/sfn-wiki-mirror/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/SFN-ALPHA/sfn-wiki-mirror/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/SFN-ALPHA/sfn-wiki-mirror/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/SFN-ALPHA/sfn-wiki-mirror/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/SFN-ALPHA/sfn-wiki-mirror/releases/tag/v0.1.0

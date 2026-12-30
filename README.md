@@ -52,7 +52,8 @@ flowchart LR
 - [Three ways in](#three-ways-in): [agents](#from-an-agent-over-mcp), [programs](#from-a-program-over-http),
   [people](#from-a-browser)
 - [How it works](#how-it-works): [architecture](#architecture), [building the index](#building-the-index),
-  [the monthly cycle](#the-monthly-cycle), [answering a query](#answering-a-query)
+  [the monthly cycle](#the-monthly-cycle), [answering a query](#answering-a-query),
+  [showing an article](#showing-an-article)
 - [What it takes](#what-it-takes)
 - [Quick start](#quick-start)
 - [Running it](#running-it): [commands](#commands), [health](#health-is-one-field), [updates](#updates)
@@ -189,7 +190,8 @@ page carries its "keyword results only" line; on a full mirror the search also m
   days. The primary key is refused.
 
 Real pages and images are built but have not yet run on the maintainer's box
-([status](#status-and-roadmap)). Setup: [docs/OPERATIONS.md](docs/OPERATIONS.md#the-reader).
+([status](#status-and-roadmap)). How a page and its images reach the browser:
+[showing an article](#showing-an-article). Setup: [docs/OPERATIONS.md](docs/OPERATIONS.md#the-reader).
 
 ## How it works
 
@@ -288,7 +290,8 @@ sequenceDiagram
     participant Build as Monthly build<br/>(timer, the 2nd)
     participant Q as Qdrant
     participant Embed as Semantic catch-up
-    participant API as API / MCP
+    participant Pages as Pages pass
+    participant API as API / MCP / reader
     participant Health as Health
 
     WME->>Build: new snapshot (published on the 1st)
@@ -297,13 +300,16 @@ sequenceDiagram
     Build->>Q: alias swap
     API->>Q: notices the new index within 30 s
     API->>API: serves the new month (keyword search)
-    Note over API: semantic and hybrid answer 503<br/>until the catch-up finishes
+    Note over API: semantic and hybrid answer 503<br/>until the catch-up finishes, and the reader<br/>shows the text view until the pages pass does
     Build->>Embed: starts it on success (OnSuccess=)
     Embed->>Embed: diff old and new article stores<br/>(refuses if more than 40% changed)
     Embed->>Q: keep unchanged vectors, embed new text, delete what is gone
     Embed->>Q: verify every changed page and the exact point count
     Q-->>API: segments indexed (about 1 to 2 hours later)
     API->>API: semantic and hybrid back, on the new month
+    Embed->>Pages: starts it when the catch-up ends<br/>(only once the operator has run a first pass)
+    Pages->>Pages: clean every article's HTML into a new pages file<br/>(no network, about 3 hours, an estimate)
+    API->>API: the reader shows real pages again, on the new month
     Health-->>Health: degraded if the catch-up has not finished within 2 days
 ```
 
@@ -365,6 +371,59 @@ sequenceDiagram
 
 A semantic or hybrid search that cannot be served fails with `503 semantic_unavailable` and a plain reason. It is
 never quietly answered with keyword results.
+
+### Showing an article
+
+The reader shows an article as Wikipedia renders it, from HTML that was cleaned once, when the pages pass ran, and
+not when someone asks for it. The serving process never fetches an image: it hands the browser the box's copy, or
+points the browser at Wikimedia and tells a separate fetcher what was viewed.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant R as Reader<br/>(the API process)
+    participant P as Pages file
+    participant C as Image cache
+    participant F as Image fetcher
+    participant W as Wikimedia
+
+    B->>R: open an article
+    R->>P: the cleaned page, if it is of the revision the store holds
+    R-->>B: the article, with image addresses that point at this box
+    loop each image on the page
+        B->>R: ask for the image
+        alt the box has a copy
+            R->>C: read it
+            R-->>B: the image
+            R-)F: viewed (local socket)
+        else no copy, and the browser allows Wikimedia
+            R-->>B: redirect to the same image at Wikimedia
+            B->>W: loads it directly
+            R-)F: wanted (local socket)
+            F->>W: fetches it, at most one request a second
+            F->>C: keeps a copy for the next reader
+        else no copy, and the browser is set to local copies only
+            R-->>B: nothing (404)
+        end
+    end
+```
+
+| Images setting, per browser | The box has a copy | The box has none |
+|---|---|---|
+| Local copies, and Wikimedia for the rest (default) | Shown from the box | The browser loads it from Wikimedia, and the fetcher is asked to keep a copy |
+| Local copies only | Shown from the box | Not shown; nothing leaves the reading device |
+| No images | Not shown | Not shown |
+
+- **The page was made safe before it was stored.** The cleaner rebuilds each article from a list of allowed elements
+  and attributes: no script, no inline style, no form, no frame, and every link and image address checked, then
+  rewritten to its local form or dropped. A page is shown only if it is of the same revision as the stored text;
+  otherwise the reader shows the text view and says why ([D21](docs/DECISIONS.md#d21)).
+- **The cache follows what is read.** Nothing is downloaded in bulk. A copy viewed 30 days or more after its last
+  check is checked again, and the copies viewed longest ago are deleted when the cache passes its cap, 20 GB by
+  default ([D22](docs/DECISIONS.md#d22)).
+- **The fetcher is off until the operator names a contact** for Wikimedia's User-Agent policy. Until then the default
+  setting still shows images, loaded from Wikimedia by the browser, and nothing is saved
+  ([setup](docs/OPERATIONS.md#images)).
 
 ## What it takes
 
