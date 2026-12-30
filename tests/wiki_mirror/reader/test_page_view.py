@@ -568,7 +568,6 @@ _HOSTILE_PATHS = {
     "not_utf8": b"upload/commons/a/a9/%ff%fe.jpg",
     "raw_bytes": "upload/commons/a/a9/é.jpg".encode(),
     "twice_encoded": b"upload/commons/a/a9/x%2541.jpg",
-    "trailing_newline": b"upload/commons/a/a9/x.jpg%0a",
     "fragment": b"upload/commons/a/a9/x%23.jpg",
     "odd_width": b"upload/commons/thumb/a/a9/Z.jpg/220px-Z.jpg",
     "nothing": b"",
@@ -623,6 +622,18 @@ def test_media_hostile_path_is_404_and_tells_the_fetcher_nothing(
 def test_media_path_with_a_newline_inside_reaches_no_route(mirror: _Mirror) -> None:
     # The router's `path` stops at a newline, so the framework's own 404 answers.
     status, headers = _raw_get(mirror.app, b"/reader/media/upload/commons/a/a9/x%0d%0aa.jpg")
+    assert status == 404
+    assert "location" not in headers
+    assert mirror.sent() == []
+
+
+@pytest.mark.contract
+def test_media_path_ending_in_a_newline_is_404_whichever_side_answers(mirror: _Mirror) -> None:
+    # Starlette 1.7.0 (the pinned version) hands a path that ends in a newline to the route,
+    # which refuses it; later versions match no route and answer with the framework's own 404,
+    # which carries none of the route's headers (seen in CI, 2026-12-29). What must hold under
+    # both: not found, no redirect, and the fetcher is told nothing.
+    status, headers = _raw_get(mirror.app, b"/reader/media/upload/commons/a/a9/x.jpg%0a")
     assert status == 404
     assert "location" not in headers
     assert mirror.sent() == []
