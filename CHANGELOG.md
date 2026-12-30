@@ -5,6 +5,40 @@ All notable changes are listed here, newest first. The format follows
 
 ## [Unreleased]
 
+The reader shows real article pages and their images. Built and tested off the box only: no pages pass has run over a
+whole snapshot, and the image fetcher has only talked to a test stand-in.
+
+### Added
+
+- **The page view** ([D21](docs/DECISIONS.md#d21), [docs/OPERATIONS.md](docs/OPERATIONS.md#article-pages)): the
+  reader shows the article as Wikipedia renders it, with local links, tables, infobox and references, from a pages file
+  of HTML cleaned through an allow-list, one per snapshot (about 60 GB each, an estimate; two snapshots are normally
+  kept, so about 120 GB from the second month, and a third while the semantic index needs an older store). `?view=text` keeps the stored-text
+  view. Not a `deploy/FORMAT` change.
+- **`wiki-mirror pages-now` and `wiki-mirror-pages.service`**: the pass that builds the pages file (about 3 hours, an
+  estimate), with no network and no credentials, resumable per chunk. The first pass is the operator's.
+- **Images** ([D22](docs/DECISIONS.md#d22), [docs/OPERATIONS.md](docs/OPERATIONS.md#images)): the browser loads them
+  from Wikimedia, and `wiki-mirror-media.service` keeps copies of the ones viewed, at one request a second. A browser
+  setting ("Images": local and Wikimedia, local only, none), two tools (refresh an article's images, re-check all) and
+  counts on the settings page. `wiki-mirror logs pages|media` and two new lines in `wiki-mirror status`.
+- **Three settings**: `media_contact` (unset keeps the fetcher off), `media_cache_gb` (20) and `media_socket`.
+
+### Changed
+
+- **The monthly order is build, semantic catch-up, pages pass** (the pages pass only once a first one has been run).
+  `build-now` and `embed-now` refuse while a pages pass runs.
+- **A box installed earlier must re-run `install.sh`** for the image fetcher: the nightly update brings the code and
+  units, not the user, directory or firewall rule.
+- **The nightly update restarts a running image fetcher**, after a healthy update and after a rollback; a restart that
+  fails is noted in the update record and fails nothing.
+
+### Security
+
+- **A new identity with egress**, `wikimirror-media`: tcp 443 to Wikimedia's public IPv4 networks, without the half of
+  `185.15.56.0/22` that holds Wikimedia Cloud Services; on loopback only DNS.
+- **The cleaner, the page view, the image route, the fetcher and the firewall rule** were each reviewed independently
+  before merging.
+
 ## [0.3.0] - 2026-12-29
 
 Semantic and hybrid search, a monthly catch-up that keeps the semantic index current by itself, and a web reader for

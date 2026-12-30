@@ -30,6 +30,8 @@ only the conclusion, and say what was accepted as a cost.
 | [D18](#d18) | 2026-12-04 | Qdrant 1.12.6, because 1.12.4 loses deletes made during an optimization; a repair sweep and a count check guard the data |
 | [D19](#d19) | 2026-12-29 | The reader signs a browser in with a cookie that holds a client key, accepted on `/reader` paths only; the primary key cannot sign in, and cross-site form posts are refused |
 | [D20](#d20) | 2026-12-29 | The reader searches automatically by default: hybrid when it can be served, else keyword results with a line saying so; a mode asked for by name, and the API and MCP, still never fall back |
+| [D21](#d21) | 2026-12-29 | The reader shows the real article: each article's HTML, cleaned through an allow-list, is stored in a pages file per snapshot by a pass with no network, which follows the monthly catch-up once the operator has run the first one |
+| [D22](#d22) | 2026-12-29 | Images: the browser loads them from Wikimedia through a redirect, and a fetcher with its own user and one permitted destination keeps local copies of the ones that were viewed; the API still opens nothing and writes nothing |
 
 <a id="d1"></a>
 ## D1 - 2026-10-16 - A local Wikipedia mirror
@@ -1176,6 +1178,7 @@ exploitable and its defects are closed in this change.
   1.9.0); 3,334 tests passed on both. The interpreter was Python 3.14 both times; the box runs 3.13, which no
   run covered.
 
+<a id="d20"></a>
 ## D20 - 2026-12-29 - The reader searches automatically, and says when it could only use keywords
 
 **Context.** The reader's first version made a person pick a search mode: radio buttons on the home page, a tab per
@@ -1231,3 +1234,216 @@ hit@1 (0.713) trailed dense alone (0.823) with hard negatives ([ROADMAP.md](ROAD
   The search lab lists results for any phrase.
 * **The log** names the mode that answered (`used`) and counts fallbacks (`reader_search_fallback`, with the
   kind of failure), never the question.
+
+<a id="d21"></a>
+## D21 - 2026-12-29 - The reader shows the real article, from a pages file of cleaned HTML
+
+**Context.** The reader's first phase rebuilt each page from the stored plain text, in which tables and infoboxes
+are flattened and links and references are gone, so no page could look like Wikipedia
+([ROADMAP.md](ROADMAP.md#phase-2-real-pages)). The Enterprise records carry each article's full HTML, and their
+chunks stay on the NAS for the two newest snapshots. That HTML can be edited by anyone and is served to a
+signed-in browser, so whatever keeps it is security code; and it must not change the article store's schema,
+because that would change `deploy/FORMAT`, hold the nightly update and need a rebuild
+([DESIGN.md §12.7](DESIGN.md#127-what-forces-a-full-rebuild)).
+
+Measured on the box on 2026-12-29, read-only, over one chunk of the served snapshot (18,159 articles of chunk 200
+of 2026-12-01): the HTML averages 84 KB an article, of which Parsoid's `data-mw` is 14% and template `<style>`
+blocks 18%; roughly cleaned and compressed with zstd level 9 it is about 8.1 KB an article, so about 60 GB for the
+7.27M articles; an article uses about 10 images (median 6); the chunk took 131 s on one core, which is about 3
+hours for the snapshot with five workers. The estimate was made with a rough cleaner, not the one that was built;
+the first real pass gives the true figures.
+
+**Decision.**
+
+* **A pages file per snapshot**, `articles/<identifier>_<yyyymmdd>.pages`: a SQLite file with its own schema
+  version, one zstd-compressed row per article (`pagestore.py`). The article store stays at schema 2 and
+  `deploy/FORMAT` does not change. It is written as `.pages.building` and renamed only when every chunk is in, so
+  the reader never opens half a file; it is kept and deleted with its snapshot's article store.
+* **The cleaner is an allow-list that writes its own output** (`pagehtml.py`). It walks the parsed record and
+  writes each permitted element, attribute and address itself; it never serialises the parser's tree and never
+  filters a string, so what it does not know it cannot pass on. Scripts, forms, embedded objects, event
+  attributes, `data-mw`, template style blocks and every `style` attribute are dropped; the one thing kept from a
+  style is a text alignment, as a class. Class names come from a fixed list that the reader's stylesheet covers.
+* **Links are rewritten when the page is cleaned.** A link to an article becomes `/reader/wiki/<Title>`; a link
+  to a page that does not exist becomes plain text; a link to another namespace or to a file page goes to
+  Wikipedia; an external link keeps its address and opens with no referrer.
+* **Each row records the cleaner's version, and the reader refuses older ones**
+  (`pagehtml.MIN_SERVED_CLEANER_VERSION`). A flaw found in the cleaner later is closed by raising that number in
+  the same commit as the fix: every page cleaned before it falls back to the text view at the next nightly
+  update, until a pass has cleaned it again.
+* **The page is the one value a reader template is given as markup.** Everything else is still autoescaped. The
+  page view keeps the policy of every reader page (no script, no inline style) as a second line, and the page
+  sits in a container that clips whatever it draws.
+* **A page is shown only when it is the revision the stored text is.** Otherwise, and when the snapshot has no
+  pages file, the reader shows the text view with a line saying why. A link switches between the two views.
+* **The pass is a stage of its own**, `python -m wiki_mirror pages`, run by `wiki-mirror-pages.service`
+  (`pagebuild.py`): resumable with a checkpoint per chunk, under the build lock, for the newest snapshot that has
+  a finished keyword index. It keeps its own state (`state/pages.json`) and never writes the build state, so a
+  failed pass leaves search and health as they were.
+* **The pass has no network and no credentials.** It parses all of Wikipedia as the build user, the identity the
+  firewall lets reach the internet, so its unit runs in an empty network namespace, may open only Unix sockets,
+  and cannot see the two credential files.
+* **The update path gains one step, and only on a box that asked for it.** The order each month is build,
+  catch-up, pages: the catch-up first so that semantic search is back as early as before. The catch-up's unit
+  starts the pages unit when it ends in success or in a refusal, and only if `state/pages.json` exists. The first
+  pass is the operator's (`wiki-mirror pages-now`), so a box that only takes the nightly update never spends the
+  hours and the disk unasked.
+
+**Alternatives considered.**
+
+* **A column in the article store.** Rejected: a schema change, so a `FORMAT` change, a held update and a
+  rebuild; and a failed pages pass would then be a failed build.
+* **Keep the raw HTML and clean it on each view.** Rejected: 84 KB an article is ten times the disk, and the
+  parser of untrusted HTML would run inside the process that holds the keys and answers every agent.
+* **A sanitizer library.** Rejected: a new dependency (the set is pinned, constraint 9) that would still need
+  the link, class and image rewriting written around it.
+* **Pass `style` attributes through a property allow-list.** Rejected for now: inline styles are where
+  positioning and overlays come from, the reader's policy forbids them anyway, and classes cover what the common
+  templates need. The cost is in the consequences.
+* **Clean in the build's parse stage, in the same pass.** Not yet: it would put the cleaner in the path of the
+  monthly build before it has run once over the whole snapshot. It is the natural next step and saves a second
+  read of the chunks ([ROADMAP.md](ROADMAP.md#phase-2-real-pages)).
+* **Start the pass after every build from the first update on.** Rejected: three hours and tens of gigabytes
+  on every box, for a reader some boxes never open.
+
+**Consequences.**
+
+* **About 60 GB of local disk per snapshot, and two snapshots are normally kept**: the served one and the one
+  before it, whose article store a build's prune keeps too, so about 120 GB from the second month on, and a
+  third file while the semantic index still needs an older store ([D13](#d13)). The pass refuses to start
+  without room for the file it is about to write.
+* **Each month the reader shows the text view from the alias swap until the pass ends**: the catch-up's hours
+  plus about three. The page says why.
+* **The pass holds the build lock for about three hours.** The nightly update defers meanwhile, and
+  `build-now` and `embed-now` refuse with the reason.
+* **Accepted: a nightly update can take the lock between the catch-up and the pass.** The catch-up releases
+  the build lock as it exits and its unit then starts the pass; an update that begins in that instant makes the
+  pass fail on the lock, and nothing retries it. `wiki-mirror status` shows the failed pass and
+  `wiki-mirror pages-now` starts it.
+* **A catch-up that uses up its retries starts no pages pass that month.** The reader keeps the text view and
+  says so; `wiki-mirror pages-now` starts it by hand.
+* **Accepted: what needs an inline style is lost.** Markers on location maps lose their positions, coloured
+  table cells lose their colour, and a few templates lay out plainly.
+* **Mathematics is shown from the record's MathML**; the fallback images are dropped.
+* **Cleaning twice is not the same as cleaning once**, so a stored page is never cleaned again; a new cleaner
+  version means a new pass.
+* **A security change, built and reviewed as one.** Top coder tier, then an independent review, which found no
+  script execution, no injection and no way out of the page's container, and two misuses of what the allow-list
+  let through: a MathML attribute that could enlarge a link over the reader's own header, and markup that a
+  browser expands into over a million elements. Both are closed in this change, each with a second line.
+
+<a id="d22"></a>
+## D22 - 2026-12-29 - Images: the browser loads them from Wikimedia, a fetcher keeps copies of the ones viewed
+
+**Context.** The pages of [D21](#d21) name about ten images each, and the mirror holds none. A bulk copy is not
+possible ([ROADMAP.md](ROADMAP.md#phase-3-images-cached-as-articles-are-visited): no media dump since 2013, and
+Wikimedia's media servers allow a robot two connections and about one request a second), and only a tiny share
+of the mirror is ever read. Two rules shape any design: the API user opens one outbound connection and writes
+nothing to the data ([CLAUDE.md](../CLAUDE.md), constraint 6), and a reader `GET` must have no side effect
+another site can cause ([D19](#d19)).
+
+Checked on 2026-12-29: thumbnails are served from `upload.wikimedia.org` and `thumb.wikimedia.org`; only the
+standard widths are answered (the 220-pixel address in a record answers 400); the addresses in the December
+records carry a tracking query string; the media server sends an `ETag` and answers a request that quotes it
+with 304.
+
+**Decision.**
+
+* **One grammar for image addresses** (`mediaurl.py`). The cleaner turns each Wikimedia image address into a
+  local one, `/reader/media/<upload|thumb>/<commons|en>/<path>`, snapped up to a standard width and without its
+  query string. Anything the grammar does not accept is not an image on the page. The same code turns a local
+  address back into the one Wikimedia address it stands for, so no part of the system holds a free-form URL.
+* **The image route answers from the box's copy, or redirects the browser to Wikimedia** (302). The serving
+  process never fetches an image. A cached file is sent with `nosniff`, a sandboxing policy of its own and one
+  of four image types fixed by its name; SVG originals are never served from the box.
+* **Only the page view loads from Wikimedia.** That one view, and only when the browser's images setting is
+  "on", carries a policy that adds the two Wikimedia hosts to `img-src`. Every other reader page keeps the strict
+  policy. The redirect sends only the reader's origin as referrer, never the article's address.
+* **A per-browser setting:** local copies and Wikimedia (the default), local copies only, or no images.
+* **A fetcher keeps copies of what was viewed** (`mediacache.py`, `wiki-mirror-media.service`). The API tells it
+  over a local Unix datagram socket which image a browser just asked for; it downloads at most one a second on
+  one connection, never follows a redirect, stores at most 20 MiB a file, keeps the cache under `media_cache_gb`
+  (20 by default) by dropping the images viewed longest ago, and checks a copy again by `ETag` when it is viewed
+  30 days or more after its last check.
+* **The fetcher is its own Unix user, and the firewall gives it one destination.** `wikimirror-media` may open
+  TCP 443 to Wikimedia's public IPv4 networks and nothing else. The list is the seven prefixes Wikimedia
+  publishes, less the half of one that holds Wikimedia Cloud Services, where anyone with an account can run a
+  server. On loopback it may reach nothing but DNS, so it cannot talk to Qdrant, which has no authentication, or
+  to the API's port. The API's own egress is unchanged: a datagram on a local socket is not an outbound
+  connection, and the API writes nothing under the cache.
+* **Off until the operator gives a contact address.** Wikimedia asks robots for one in the User-Agent;
+  `media_contact` in `mirror.yaml` holds it, on the box only. Without it the fetcher exits at once, pages still
+  show their images from Wikimedia, and nothing is saved.
+* **The fetcher is told only by an image load, never by a navigation.** The sign-in cookie is `SameSite=Lax`, so
+  another site's image tag or script reaches the route without it; the one cross-site request that carries it is
+  a followed link, which every browser sends with `Accept: text/html`, and such a request tells the fetcher
+  nothing.
+* **Non-free images are cached like the rest**, by the maintainer's decision. About 829,000 files hosted on
+  English Wikipedia itself are used there under fair use; the box keeps a copy of the ones on pages that were
+  read, on a private LAN, for the people who read them.
+* **Statistics, not a history.** The settings page shows counts (articles viewed, images served from the box and
+  from Wikimedia, downloaded, re-checked, removed, the cache against its cap, the queue, failures, the last
+  throttle). No name, address or title is logged or counted. The cache is the only trace of what was read: its
+  files, and a private index of image names with the time each was last viewed, readable by the fetcher's user
+  alone.
+
+**Alternatives considered.**
+
+* **The API fetches and caches the image itself** (a caching proxy). Rejected: it gives the process that holds
+  the keys a connection to the internet and write access to data, the two things constraint 6 denies it.
+* **Point the page's images straight at Wikimedia.** Rejected: the box could never serve its own copy without
+  rewriting stored pages, and the record's addresses ask for widths Wikimedia no longer answers.
+* **Fetch an article's images when the article is opened.** Rejected: the article page is a `GET` that a link
+  on any site can trigger. Telling the fetcher per image, from the image request, meets D19's rule by design.
+* **A bulk image mirror.** Rejected: weeks of rate-limited downloading for images nobody will see.
+* **A group of its own for the fetcher.** Rejected for now: it shares the group `wikimirror`, as the build user
+  does, so the API can read the cache through the group. The cost is in the consequences.
+* **Always load non-free images from Wikimedia.** Offered and declined by the maintainer.
+
+**Consequences.**
+
+* **With images on, Wikimedia sees the reading device's address** and which images it loads, and the box's
+  origin as referrer. "Local copies only" and "No images" send nothing.
+* **A first view is illustrated by Wikimedia, later views by the box.** A changed image is shown stale once
+  after its 30 days; an image deleted upstream is removed at its next check.
+* **Accepted: a link from another site to an article is a view.** The page it opens loads its images, and those
+  are cached. The effect is bounded by the cache's cap and the fetcher's pace, and names only Wikimedia images.
+  A prerender hint on another site does the same without a click in Chrome, as far as the count of articles
+  viewed; it loads no image.
+* **Accepted: a page of the same site** (another port of this host, or a sibling host under the same domain)
+  sends the cookie with its image requests and could cause downloads into the same bounded cache. The box runs
+  no other web service ([D19](#d19)).
+* **The fetcher shares the group, and its unit hides what it does not need.** The group lets the API read the
+  cache. It would also let the fetcher's user read the article data and the key hashes, and take the build lock,
+  which a read-only handle is enough for: a compromised fetcher could then have deferred every nightly update
+  and failed every build. So the unit makes the state directory and the article stores inaccessible to it, and
+  gives it a view of the settings directory that holds the settings file and nothing else: not the key hashes,
+  and not the directory whose lock `wiki-mirror key` takes. The settings file holds no secret, and the fetcher
+  holds no key.
+* **The API trusts nothing the fetcher wrote.** A cached file is opened without following a link, must be a
+  regular file with one name and owned by the cache directory's owner, and is sent with a fixed image type,
+  `nosniff` and a sandboxing policy; the statistics file is read with every type checked. A cached image is
+  revalidated on every view (`no-cache`), so a refreshed copy shows at once and the fetcher learns of every
+  view.
+* **The prefix list is a tripwire.** If Wikimedia moves, images stop being saved, the fetcher's failures and
+  the firewall's refusal counter rise, and pages still show their images from Wikimedia.
+* **Accepted: the list is Wikimedia's public address space, not only its media servers.** A compromised
+  fetcher could reach whatever else Wikimedia serves on port 443 from those networks. Wikimedia publishes no
+  narrower list that would stay true.
+* **The nightly update restarts the fetcher** after it replaces the code, and again after a rollback, so the
+  fetcher never runs code the checkout no longer holds. A fetcher that does not come back is logged and does not
+  fail the update or roll the API back: search does not depend on it.
+* **A box that took this change by the nightly update has no fetcher until its operator re-runs
+  `install.sh`**, which creates the user, the cache directory and the firewall rule. Until then the unit is
+  skipped and images come from Wikimedia.
+* **The settings page's "last report" is not a heartbeat.** A fetcher that hangs shows its last numbers.
+* **A security change**: a new identity with internet egress, a firewall rule, a new policy on one page and a
+  route that serves files another user wrote. Top coder tier and an independent review, which found no way to
+  redirect outside Wikimedia, to make the fetcher contact another host, or to load a firewall naming a missing
+  user. What it did find assumed a fetcher already compromised (the build lock, one string in the statistics
+  file that broke the settings page, a race in the check of a cached file) or was a plain bug (a refreshed image
+  not shown for a day); all are closed in this change. The installer's coder found the two firewall gaps above
+  (the Cloud Services half-prefix and Qdrant on loopback) before the review did.
+* **Not run on the box.** The suite ran on a workstation's Python 3.14 and in CI; the box runs 3.13.
+  systemd has not loaded the new units, the firewall rule has been checked by `nft -c` and by its text only, and
+  the fetcher has only talked to a stand-in for Wikimedia.

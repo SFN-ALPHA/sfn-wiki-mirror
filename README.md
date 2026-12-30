@@ -99,9 +99,9 @@ flowchart LR
     GPU -->|"yes"| ALL(["sfn-wiki-mirror<br/>keyword, semantic and hybrid,<br/>about 165 GB"])
 ```
 
-**It is not** a full Wikipedia viewer: its [web reader](#from-a-browser) shows the stored text, with no images and no
-links between articles yet; it is English only, and the text is up to a month old. For browsing on a laptop or phone,
-[Kiwix](https://www.kiwix.org/) is the better tool.
+**It is not** a Wikipedia to carry with you: it runs on a server on your network, its images come from Wikimedia or
+from copies of the ones already viewed, it is English only, and the text is up to a month old. For browsing on a laptop
+or phone, [Kiwix](https://www.kiwix.org/) is the better tool.
 
 ## Three ways in
 
@@ -162,14 +162,14 @@ JavaScript, follow the browser's light or dark theme, and fit a phone.
 
 <p align="center">
   <img src="docs/images/reader-article.png" width="820"
-       alt="An article page in the web reader: a contents list on the left, the article's sections on the right">
+       alt="The page view of the article Sparse matrix in the web reader: a table of contents on the left, and the article with links and an image">
 </p>
 
 | Search results | On a phone, in dark mode |
 |---|---|
-| <img src="docs/images/reader-search.png" width="560" alt="Search results in the web reader: ranked passages, with a line saying which search answered"> | <img src="docs/images/reader-phone.png" width="230" alt="The same article at phone width in dark mode"> |
+| <img src="docs/images/reader-search.png" width="560" alt="Search results in the web reader: ranked passages, with a line saying which search answered"> | <img src="docs/images/reader-phone.png" width="230" alt="The article Sparse matrix at phone width in dark mode, with its image"> |
 
-*The screenshots come from the test suite's eight sample articles, where only keyword search exists, so the results
+*The screenshots come from the test suite's sample articles, where only keyword search exists, so the results
 page carries its "keyword results only" line; on a full mirror the search also matches by meaning.*
 
 - **One search box.** An exact title opens its article; anything else lists ranked passages. The reader picks the
@@ -177,22 +177,28 @@ page carries its "keyword results only" line; on a full mirror the search also m
   line saying so ([D20](docs/DECISIONS.md#d20)).
 - **Search lab:** one question through `lexical`, `semantic` and `hybrid` side by side, with each mode's latency, to
   see what each finds and misses.
-- **Settings:** theme, text size, search method and results per search for this browser; the mirror's status; and
+- **Article pages:** the article as Wikipedia renders it, with links to local articles, tables, the infobox and
+  references, once the operator has run the first pages pass; until then, and as a link at any time, the stored text
+  (what agents read) ([D21](docs/DECISIONS.md#d21)).
+- **Images:** the browser loads them from Wikimedia; optionally the box keeps copies of the ones viewed. A browser can
+  choose local copies only, or no images ([D22](docs/DECISIONS.md#d22)).
+- **Settings:** theme, text size, search method, results per search and images for this browser; the mirror's status;
   the semantic index's state, with percent complete and time remaining while an embedding run or the monthly
-  catch-up is going.
+  catch-up is going; and the article pages' and image cache's state.
 - **Signing in:** make a key with `wiki-mirror key add reader` and paste it once; the browser stays signed in for 30
   days. The primary key is refused.
 
-Article pages are built from the stored text. Links between articles, references and images are planned
-([the roadmap](docs/ROADMAP.md#the-reader)). Setup: [docs/OPERATIONS.md](docs/OPERATIONS.md#the-reader).
+Real pages and images are built but have not yet run on the maintainer's box
+([status](#status-and-roadmap)). Setup: [docs/OPERATIONS.md](docs/OPERATIONS.md#the-reader).
 
 ## How it works
 
 ### Architecture
 
-One dedicated container or VM holds everything. Two Unix users keep the halves apart: the **builder** can reach the
-internet but listens on no port, and the **server** listens on the LAN but cannot reach the internet. Its one outbound
-connection is to your embedding server, to embed a semantic question.
+One dedicated container or VM holds everything. Separate Unix users keep the parts apart: the **builder** can reach
+the internet but listens on no port, and the **server** listens on the LAN but cannot reach the internet. Its one
+outbound connection is to your embedding server, to embed a semantic question. A third user, the **image fetcher**,
+can reach only Wikimedia.
 
 ```mermaid
 flowchart LR
@@ -214,9 +220,14 @@ flowchart LR
             QD[("Qdrant, loopback only<br/>keyword collection<br/>semantic collection")]
             API["API, MCP server and web reader<br/>user wikimirror, port 8300"]
             MAINT["Maintenance job<br/>every 15 minutes"]
+            MEDIA["Image fetcher<br/>user wikimirror-media<br/>copies of viewed images"]
         end
     end
 
+    WM["Wikimedia media servers"]
+    MEDIA -->|"HTTPS, one request a second"| WM
+    API -.->|"what was viewed, local socket"| MEDIA
+    MEDIA -->|"cached images"| API
     WME -->|"HTTPS, once a month"| BUILD
     BUILD <--> NAS
     BUILD --> STORE
@@ -266,7 +277,9 @@ flowchart TD
 Wikimedia Enterprise publishes a new snapshot on the 1st of each month. On the 2nd, the mirror rebuilds the keyword
 index beside the live one and swaps it in. Then a **catch-up** brings the semantic index forward in place. It compares
 the two snapshots' article stores and re-embeds only the text that changed, about 1.6 million passages a month
-instead of 42 million. Clients keep being served throughout.
+instead of 42 million. Clients keep being served throughout. If the operator has run it once, a **pages pass** then
+stores the reader's cleaned article pages for the new snapshot (about 3 hours, an estimate); until it ends the reader
+shows the text view.
 
 ```mermaid
 sequenceDiagram
@@ -299,7 +312,7 @@ Around that cycle, three smaller loops keep the box honest:
 | When | What | Why |
 |---|---|---|
 | Every 15 minutes | **Maintenance job**: resumes a paused Qdrant collection, restores the semantic index's settings to the code's, records Qdrant's memory, restarts and exact point counts | A paused collection or a silently drifting index shows up on health instead of going unnoticed |
-| Nightly, 02:20 (opt-in) | **Self-update** from `main`: fast-forward only, reinstall, restart the API, and roll back if it is not healthy within 60 seconds | Fixes arrive without a person, and a bad commit undoes itself |
+| Nightly, 02:20 (opt-in) | **Self-update** from `main`: fast-forward only, reinstall, restart the API (and a running image fetcher), and roll back if the API is not healthy within 60 seconds | Fixes arrive without a person, and a bad commit undoes itself |
 | Before every update | **Format guard**: if the new commit changes the on-disk format (`deploy/FORMAT`) and built data exists, the update is held for a person | Code is never run against an index it no longer matches |
 
 ### Answering a query
@@ -372,6 +385,10 @@ pie
     "Article store, 25 GB" : 25
 ```
 
+- **The reader's article pages and images are extra.** A pages file is about 60 GB per snapshot (an estimate). Two
+  snapshots are normally kept, so about 120 GB from the second month, with a third while the semantic index needs an
+  older store. The image cache takes up to 20 GB by default
+  ([memory and disk](docs/OPERATIONS.md#memory-and-disk-guidance)).
 - **The installer owns the box's default-deny nftables firewall**, so do not use a shared host or a Docker host.
 - **The article stores and indexes must never be on network storage.** The 250 GB leaves room for a monthly build,
   which holds two article stores and two keyword indexes side by side for a few hours.
@@ -449,10 +466,11 @@ Everything runs as a systemd unit, and one command, run as root on the host, cov
 | `wiki-mirror status` | Health and its reasons, the snapshot served, builds, the semantic index, timers, firewall counters |
 | `wiki-mirror build-now` | Starts the monthly build now instead of waiting for the 2nd |
 | `wiki-mirror embed-now` | The first semantic run, or a catch-up; `--dry-run` shows the plan, `--repair` fixes a collection whose point count has drifted |
+| `wiki-mirror pages-now` | Stores the reader's article pages; the first pass is yours, later ones follow the catch-up |
 | `wiki-mirror key add <name>` | Issues a client key (stored only as a hash; revocable) |
 | `wiki-mirror search "<query>" [--mode hybrid]` | A real query through the real API |
 | `wiki-mirror update` | Updates the code from `main`, with the format guard and rollback |
-| `wiki-mirror logs api\|build\|embed\|maintain\|qdrant` | Follows a service's log |
+| `wiki-mirror logs api\|build\|embed\|pages\|media\|maintain\|qdrant` | Follows a service's log |
 
 ### Health is one field
 
@@ -520,6 +538,7 @@ flowchart LR
         QD["qdrant<br/>loopback only"]
         SYNC["wikimirror-sync, the builder<br/>holds the Enterprise sign-in<br/>listens on nothing"]
         ROOT["root<br/>installer and updater"]
+        MEDIA["wikimirror-media, the image fetcher<br/>holds no key"]
     end
 
     BLOCK(["Refused at once,<br/>and counted"])
@@ -528,8 +547,10 @@ flowchart LR
     subgraph internet["Internet"]
         WME["Wikimedia Enterprise"]
         GH["GitHub"]
+        WM["Wikimedia's networks"]
     end
 
+    MEDIA -->|"HTTPS, nothing else"| WM
     CLIENTS -->|"port 8300, each with its own key"| SRV
     QD -.->|"any connection out"| BLOCK
     SRV -.->|"any other connection out"| BLOCK
@@ -540,15 +561,17 @@ flowchart LR
 ```
 
 - **Separate users, separate powers.** The builder reaches the internet but listens on no port. The server listens
-  but cannot reach the internet, except to embed a question on your embedding server with a key of its own.
+  but cannot reach the internet, except to embed a question on your embedding server with a key of its own. The image
+  fetcher may reach Wikimedia's networks on tcp 443 and, on this box, only DNS. With a browser's images setting on, Wikimedia
+  sees the reading device's address and the images it loads.
 - **Default-deny firewall** in both directions, with egress decided per Unix user. Inbound is SSH and port 8300 from
   your LAN only. Qdrant listens on loopback only.
 - **Per-client keys.** Every request, health included, needs a key; the only exceptions are the web reader's sign-in
   page, sign-out and stylesheet. Each client has its own revocable key, and a browser signs in with one of those,
   never the primary key ([D19](docs/DECISIONS.md#d19)). Keys are stored only as SHA-256 hashes and compared in
   constant time.
-- **A reader that runs no script.** Every reader page forbids scripts and inline styles, and Wikipedia text reaches a
-  page only through escaping templates.
+- **A reader that runs no script.** Every reader page forbids scripts and inline styles. Wikipedia text reaches a
+  page through escaping templates, or as article HTML rebuilt from an allow-list before it is stored.
 - **Pinned supply chain.** Python and Qdrant are verified by checksum, and Python dependencies are installed from
   wheels at exact versions.
 - **Privacy.** Query text is never logged, and Wikipedia text is labelled untrusted in every reply.
@@ -568,7 +591,7 @@ Each principle is backed by a dated decision, with its measurements, in [docs/DE
 | **Cite exactly what was served** | Snippets are re-cut from the stored article; each passage carries a hash of its source text, and a hit that disagrees is dropped. | [D3](docs/DECISIONS.md#d3), [D14](docs/DECISIONS.md#d14) |
 | **Fail closed, degrade loudly** | An empty result or an explicit error, never a confident guess; health says `degraded` and why. | [D10](docs/DECISIONS.md#d10), [D12](docs/DECISIONS.md#d12) |
 | **Unattended, resumable, reversible** | Checkpointed stages, build-beside-and-swap, an in-place semantic catch-up, a nightly update with a format guard and rollback. | [D4](docs/DECISIONS.md#d4), [D11](docs/DECISIONS.md#d11), [D15](docs/DECISIONS.md#d15) |
-| **Egress per Unix user** | Only the builder reaches the internet; the server's one connection is to the embedding server, so a flaw in the code that serves untrusted text cannot phone out. | [D2](docs/DECISIONS.md#d2), [D6](docs/DECISIONS.md#d6), [D10](docs/DECISIONS.md#d10) |
+| **Egress per Unix user** | Only the builder reaches the internet at large, and the image fetcher only Wikimedia; the server's one connection is to the embedding server, so a flaw in the code that serves untrusted text cannot phone out. | [D2](docs/DECISIONS.md#d2), [D6](docs/DECISIONS.md#d6), [D10](docs/DECISIONS.md#d10) |
 | **Measured, boring choices** | The passage length was chosen by evaluation, and binary quantization with rescoring keeps the semantic index to about 7.5 GB of pinned memory. | [D5](docs/DECISIONS.md#d5), [D8](docs/DECISIONS.md#d8) |
 | **One search path, many doors** | REST, MCP and the web reader call the same search code behind the same guard, so a result is identical whichever door asked. | [D19](docs/DECISIONS.md#d19) |
 
@@ -582,7 +605,7 @@ Each principle is backed by a dated decision, with its measurements, in [docs/DE
 | Privacy | Queries reach a third party | Local | Local |
 | Freshness | Live, every language | A new file when Kiwix publishes one (English: every few months) | Rebuilt monthly; English only |
 | Citations | Today's revision, which may change | The article as packed in that file | Revision id and `?oldid=` permalink on every result |
-| Content | Article text | Rendered pages, with images in the large builds | Plain text for models and a text reader for people; no images yet |
+| Content | Article text | Rendered pages, with images in the large builds | Plain text for models; rendered pages for people, with images from Wikimedia or cached as viewed |
 | Footprint | None | One file: 13 GB (intros) to 119 GB (with images) | 62 GB keyword only, about 165 GB with the semantic index |
 | Setup | A minute | A file and a command | A dedicated container, a free Enterprise account, a 14-hour first build |
 
@@ -602,8 +625,9 @@ right passage matters, and so does citing exactly what was read. ZIM sizes are f
 | Keyword search | Production; the default mode |
 | Semantic and hybrid search | Built and opt-in per request; kept current each month by the automatic catch-up |
 | Monthly rebuild | Unattended since December 2026 |
-| Web reader | Search, article pages from the stored text, and a search lab comparing all three modes |
-| Next | Hybrid as the default once a golden-set fusion check passes; reader pages from the real article HTML (links, references, tables), then images cached as articles are visited |
+| Web reader | Search, article pages, and a search lab comparing all three modes |
+| Real article pages and images | Built, and **not yet run on the maintainer's box**: no pages pass has run over a whole snapshot, and the image fetcher has only talked to a test stand-in |
+| Next | Hybrid as the default once a golden-set fusion check passes; the first pages pass and the first run of the fetcher |
 
 The current snapshot, what is built, and what is next and why: [docs/ROADMAP.md](docs/ROADMAP.md). Release notes:
 [CHANGELOG.md](CHANGELOG.md).
@@ -661,9 +685,12 @@ carry the snapshot date and a permanent revision link, and article replies carry
 attributed. This repository is code and documentation, with two exceptions that hold Wikipedia content under
 CC BY-SA 4.0, attributed to Wikipedia contributors:
 
-- **Two test fixtures.** `tests/fixtures/wme/records.ndjson` holds eight whole English Wikipedia articles, and
-  `tests/fixtures/vendored_golden.json` holds text derived from them.
-- **The screenshots in `docs/images/`**, which show the reader displaying three of those articles.
+- **Three test fixtures.** `tests/fixtures/wme/records.ndjson` holds eight whole English Wikipedia articles,
+  `tests/fixtures/wme/records_2026_12.ndjson` two more, from the 2026-12-01 snapshot, and
+  `tests/fixtures/vendored_golden.json` holds text derived from the eight.
+- **The screenshots in `docs/images/`**, which show the reader displaying three of those articles. Two of them also
+  show one image from Wikimedia Commons, "Finite element sparse matrix.png" by Oleg Alexandrov, released by its author
+  into the public domain.
 
 [NOTICE](NOTICE) states this, and each article's page history is at the `url` in its record.
 

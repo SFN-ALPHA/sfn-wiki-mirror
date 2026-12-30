@@ -34,6 +34,13 @@
 # min_free_disk_gb: 20                      # a build will not create a store or collection below this free; 0 = off
 # clients_file: /etc/wiki-mirror/clients.json   # other agents' key hashes: wiki-mirror key add|list|revoke
 #
+# The web reader's local images (wiki-mirror-media.service): copies of the images of the articles
+# people read. Off until media_contact is set, to an email address or URL by which Wikimedia can
+# reach you, as their User-Agent policy asks. It is sent with the fetcher's requests to Wikimedia
+# and nowhere else. After setting it: `systemctl restart wiki-mirror-media`.
+# media_contact: null                       # e.g. ops@example.org or https://example.org/contact
+# media_cache_gb: 20                        # the copies' size cap, GB; the ones viewed longest ago are deleted first
+#
 # The semantic index (W2): `wiki-mirror embed-now`. Off until embedding_url is set. The server's key
 # is EMBEDDING_API_KEY in /etc/wiki-mirror/embedding.env, never here (docs/OPERATIONS.md). The same
 # embedding_url serves the API's semantic and hybrid searches (D10): the API embeds each question

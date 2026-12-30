@@ -5,7 +5,7 @@
 # Installed by install.sh as symlinks at /usr/local/bin/wiki-mirror and /usr/sbin/wiki-mirror (the latter is on the PATH of
 # `pct enter`) into the checkout, so a change
 # here is live the moment `wiki-mirror update` pulls it. A single file with a case statement rather
-# than one file per verb: seven verbs do not earn a dispatcher.
+# than one file per verb: eight verbs do not earn a dispatcher.
 #
 # Usage:
 #   wiki-mirror status                  the mirror's health, the units, the next scheduled build
@@ -20,9 +20,14 @@
 #                                 the collection and fixes it to exactly what its snapshot's article
 #                                 store says (hours), for a point count that no longer matches its
 #                                 state; --repair --dry-run counts what is wrong, writing nothing
-#   wiki-mirror logs [api|build|embed|maintain|qdrant]
-#                                 follow a unit's journal (default: api); maintain is the
-#                                 15-minute job that heals and reports on Qdrant
+#   wiki-mirror pages-now               store each article's cleaned HTML for the web reader, from the
+#                                 newest indexed snapshot's chunks on the NAS (hours; resumes where it
+#                                 stopped). The first pass is yours; after it one starts by itself
+#                                 after each monthly catch-up
+#   wiki-mirror logs [api|build|embed|pages|media|maintain|qdrant]
+#                                 follow a unit's journal (default: api); pages is the reader's pages
+#                                 pass, media its image fetcher, maintain the 15-minute job that heals
+#                                 and reports on Qdrant
 #   wiki-mirror update [--accept-format-change]
 #                                 fast-forward the checkout, reinstall, restart the API; the
 #                                 flag allows a commit that changes the built data's format
@@ -65,6 +70,8 @@ QDRANT_UNIT=wiki-mirror-qdrant.service
 BUILD_UNIT=wiki-mirror-build.service
 BUILD_TIMER=wiki-mirror-build.timer
 EMBED_UNIT=wiki-mirror-embed.service
+PAGES_UNIT=wiki-mirror-pages.service
+MEDIA_UNIT=wiki-mirror-media.service
 MAINTAIN_UNIT=wiki-mirror-maintain.service
 MAINTAIN_TIMER=wiki-mirror-maintain.timer
 UPDATE_TIMER=wiki-mirror-update.timer
@@ -161,6 +168,78 @@ build_lock_is_free() {
     ( flock -n 9 ) 2>/dev/null 9<"$lock"
 }
 
+# The line for the reader's pages pass: systemd says whether its unit runs now and whether the
+# last run worked, the pass's own state file (pagebuild.read_pages_state, which never raises for a
+# missing or broken one) how far it got. As for the build, a state that still says `running` with
+# an idle unit and a free build lock is a pass that was killed.
+status_pages() {
+    local load state result phase="" detail="" error="" reason=""
+    load="$(systemctl show "$PAGES_UNIT" -p LoadState --value 2>/dev/null || true)"
+    if [[ "$load" == not-found ]]; then
+        dim "$(printf '%-40s not installed' "$PAGES_UNIT")"
+        return 0
+    fi
+    state="$(systemctl is-active "$PAGES_UNIT" 2>/dev/null || true)"
+    result="$(systemctl show "$PAGES_UNIT" -p Result --value 2>/dev/null || true)"
+    IFS=$'\t' read -r phase detail error < <(py -c '
+import sys
+from pathlib import Path
+
+from wiki_mirror.pagebuild import read_pages_state
+
+state = read_pages_state(Path(sys.argv[1]))
+detail = "-"
+if state.snapshot_date:
+    detail = "snapshot %s, %d of %d chunks, %d pages" % (
+        state.snapshot_date, state.chunks_done, state.chunks_total, state.pages)
+# "-" for an empty field: a tab is IFS whitespace, so `read` would skip an empty one.
+print("%s\t%s\t%s" % (state.phase, detail, " ".join(state.error.split())[:200] or "-"))
+' "$DATA_DIR" 2>/dev/null || true) || true
+    [[ "$detail" != - ]] || detail=""
+    [[ "$error" != - ]] || error=""
+    if [[ -n "$result" && "$result" != success ]]; then
+        reason="$result"
+    fi
+    if [[ "$phase" == failed ]]; then
+        reason="${reason:+$reason; }${error:-no reason recorded}"
+    fi
+    if [[ "$state" == active || "$state" == activating ]]; then
+        warn "$(printf '%-40s RUNNING%s (wiki-mirror logs pages)' "$PAGES_UNIT" "${detail:+: $detail}")"
+    elif [[ -n "$reason" ]]; then
+        bad "$(printf '%-40s last run FAILED (%s) - wiki-mirror logs pages' "$PAGES_UNIT" "$reason")"
+    elif [[ "$phase" == running ]] && build_lock_is_free; then
+        bad "$(printf '%-40s stopped part way (%s) - wiki-mirror pages-now resumes it' "$PAGES_UNIT" "${detail:-unknown}")"
+    elif [[ "$phase" == running ]]; then
+        warn "$(printf '%-40s state says running (%s) and the build lock is held' "$PAGES_UNIT" "${detail:-unknown}")"
+    elif [[ "$phase" == complete ]]; then
+        good "$(printf '%-40s complete: %s' "$PAGES_UNIT" "$detail")"
+    elif [[ -n "$error" ]]; then
+        warn "$(printf '%-40s %s' "$PAGES_UNIT" "$error")"
+    elif [[ -z "$phase" ]]; then
+        # The snippet itself failed (a package older than this script): claim nothing.
+        dim "$(printf '%-40s state unknown' "$PAGES_UNIT")"
+    else
+        dim "$(printf '%-40s no pages pass yet - wiki-mirror pages-now' "$PAGES_UNIT")"
+    fi
+}
+
+# The line for the reader's image fetcher: active, inactive (its normal state while
+# `media_contact` is unset) or not installed; a unit that failed or is being restarted is shown
+# as what systemd calls it.
+status_media() {
+    local state
+    if [[ "$(systemctl show "$MEDIA_UNIT" -p LoadState --value 2>/dev/null || true)" == not-found ]]; then
+        dim "$(printf '%-40s not installed' "$MEDIA_UNIT")"
+        return 0
+    fi
+    state="$(systemctl is-active "$MEDIA_UNIT" 2>/dev/null || true)"
+    case "$state" in
+        active)   good "$(printf '%-40s %s' "$MEDIA_UNIT" "$state")" ;;
+        inactive) dim "$(printf '%-40s %s' "$MEDIA_UNIT" "$state")" ;;
+        *)        bad "$(printf '%-40s %s - wiki-mirror logs media' "$MEDIA_UNIT" "${state:-unknown}")" ;;
+    esac
+}
+
 cmd_status() {
     require_root status
     local health="" state
@@ -230,6 +309,8 @@ print("%s\t%s" % ("".join(str(build.get("phase") or "-").split()), error))
     else
         bad "$(printf '%-40s last run FAILED (%s) - wiki-mirror logs build' "$BUILD_UNIT" "$reason")"
     fi
+    status_pages
+    status_media
 
     head2 "Mirror"
     if ((have_health)); then
@@ -423,6 +504,14 @@ for problem in record.get("problems") or []:
     [[ -n "$health" ]]
 }
 
+# The reader's pages pass holds the build lock for hours. A run started now would only fail on it,
+# and an embed run would spend all six of its starts (15 minutes apart) before the pass ends.
+refuse_during_pages_pass() {
+    if [[ "$(systemctl is-active "$PAGES_UNIT" 2>/dev/null || true)" =~ ^(active|activating)$ ]]; then
+        die "a pages pass is running - follow it with: wiki-mirror logs pages"
+    fi
+}
+
 cmd_build_now() {
     require_root build-now
     # A oneshot is "activating" while its process runs, which `is-active --quiet` does not
@@ -434,6 +523,7 @@ cmd_build_now() {
     fi
     # After the retries have run out the unit sits failed with Result start-limit-hit and
     # refuses to start; a person asking for a build is the reset the limit is waiting for.
+    refuse_during_pages_pass
     systemctl reset-failed "$BUILD_UNIT" 2>/dev/null || true
     # --no-block: a build takes hours, and the shell should come back.
     systemctl start --no-block "$BUILD_UNIT"
@@ -508,6 +598,7 @@ cmd_embed_now() {
     if [[ "$(systemctl is-active "$BUILD_UNIT" 2>/dev/null || true)" =~ ^(active|activating)$ ]]; then
         die "a build is running or waiting to retry - follow it with: wiki-mirror logs build"
     fi
+    refuse_during_pages_pass
     if [[ "$mode" == dry-run || "$mode" == repair-dry-run ]]; then
         # Into the data directory like the unit's WorkingDirectory; `env -i` is the unit's clean
         # environment (no proxy variable can send the loopback call to Qdrant elsewhere). The exit
@@ -546,21 +637,55 @@ cmd_embed_now() {
     printf '  stop:    systemctl stop %s\n' "$EMBED_UNIT"
 }
 
+# Starts the reader's pages pass by hand: the first one, after which one starts by itself after
+# each monthly catch-up (wiki-mirror-embed.service). The pass holds the build lock for hours, so
+# it is refused while anything that needs the lock is running or waiting to retry: a retry that
+# fires meanwhile would only fail on it.
+cmd_pages_now() {
+    require_root pages-now
+    [[ $# -eq 0 ]] || die "usage: wiki-mirror pages-now"
+    if [[ "$(systemctl is-active "$PAGES_UNIT" 2>/dev/null || true)" =~ ^(active|activating)$ ]]; then
+        die "a pages pass is already going - follow it with: wiki-mirror logs pages"
+    fi
+    if [[ "$(systemctl is-active "$BUILD_UNIT" 2>/dev/null || true)" =~ ^(active|activating)$ ]]; then
+        die "a build is running or waiting to retry - follow it with: wiki-mirror logs build"
+    fi
+    if [[ "$(systemctl is-active "$EMBED_UNIT" 2>/dev/null || true)" =~ ^(active|activating)$ ]]; then
+        die "an embedding run is going or waiting to retry - follow it with: wiki-mirror logs embed"
+    fi
+    # A stage run by hand holds the lock with no unit. A box with no lock file yet has never run
+    # anything; the pass itself then says what is missing.
+    if [[ -e "$DATA_DIR/state/build.lock" ]] && ! build_lock_is_free; then
+        die "the build lock is held (a build, or a stage run by hand) - try again when it has finished"
+    fi
+    systemctl reset-failed "$PAGES_UNIT" 2>/dev/null || true
+    # --no-block: the pass takes hours, and the shell should come back.
+    systemctl start --no-block "$PAGES_UNIT"
+    printf 'Pages pass started. It is checkpointed: a stop, a failure or a reboot keeps the chunks done.\n'
+    printf '  follow:  wiki-mirror logs pages\n'
+    printf '  state:   wiki-mirror status\n'
+    printf '  stop:    systemctl stop %s\n' "$PAGES_UNIT"
+}
+
 cmd_logs() {
     local unit
     case "${1:-api}" in
         api)    unit="$API_UNIT" ;;
         build)  unit="$BUILD_UNIT" ;;
         embed)  unit="$EMBED_UNIT" ;;
+        pages)  unit="$PAGES_UNIT" ;;
+        media)  unit="$MEDIA_UNIT" ;;
         maintain) unit="$MAINTAIN_UNIT" ;;
         qdrant) unit="$QDRANT_UNIT" ;;
-        *) die "unknown log '$1' (api|build|embed|maintain|qdrant)" ;;
+        *) die "unknown log '$1' (api|build|embed|pages|media|maintain|qdrant)" ;;
     esac
     shift || true
     # A finished oneshot has nothing to follow: show its recent history instead of waiting
     # forever on a unit that will not run again until next month (or, for the maintenance job,
-    # until the next quarter hour).
-    if [[ "$unit" == "$BUILD_UNIT" || "$unit" == "$EMBED_UNIT" || "$unit" == "$MAINTAIN_UNIT" ]] \
+    # until the next quarter hour). The image fetcher is off on a box with no `media_contact`, so
+    # an idle one is treated the same.
+    if [[ "$unit" == "$BUILD_UNIT" || "$unit" == "$EMBED_UNIT" || "$unit" == "$PAGES_UNIT" \
+          || "$unit" == "$MEDIA_UNIT" || "$unit" == "$MAINTAIN_UNIT" ]] \
        && ! [[ "$(systemctl is-active "$unit" 2>/dev/null || true)" =~ ^(active|activating)$ ]]; then
         exec journalctl -u "$unit" -n 100 --no-pager "$@"
     fi
@@ -663,6 +788,7 @@ case "${1:-status}" in
     status)    shift || true; cmd_status "$@" ;;
     build-now) shift; cmd_build_now "$@" ;;
     embed-now) shift; cmd_embed_now "$@" ;;
+    pages-now) shift; cmd_pages_now "$@" ;;
     logs)    shift; cmd_logs "$@" ;;
     update)    shift; cmd_update "$@" ;;
     search)    shift; cmd_search "$@" ;;
@@ -670,5 +796,5 @@ case "${1:-status}" in
     -h|--help|help)
         sed -n '/^# Usage:/,/^#$/p' "$SELF" | sed 's/^# \{0,1\}//'
         ;;
-    *) die "unknown command '$1' (status|build-now|embed-now|logs|update|search|key)" ;;
+    *) die "unknown command '$1' (status|build-now|embed-now|pages-now|logs|update|search|key)" ;;
 esac

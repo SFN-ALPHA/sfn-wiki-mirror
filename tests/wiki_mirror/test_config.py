@@ -208,6 +208,74 @@ def test_load_config_query_embedding_headers_that_are_not_valid_http_are_refused
 
 
 @pytest.mark.unit
+def test_load_config_media_settings_default_to_off_with_a_20_gb_cap(tmp_path: Path) -> None:
+    config = load_mirror_config(tmp_path / "missing.yaml", environ={})
+    assert config.media_contact is None
+    assert config.media_cache_gb == 20
+    assert config.media_socket == Path("/run/wiki-mirror-media/notify.sock")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "contact",
+    ["ops@example.org", "https://example.org/wiki-mirror", "a@b", "x" * 200],
+)
+def test_load_config_media_contact_accepts_an_address_or_a_url(
+    tmp_path: Path, contact: str
+) -> None:
+    assert _load(tmp_path, f'media_contact: "{contact}"\n').media_contact == contact
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "contact",
+    [
+        "zq",
+        "hunter2" + "x" * 194,
+        "hunter2 (ops)",
+        "hunter2)",
+        " hunter2",
+        "hunter2 ",
+        "hunter2\\u00e9",
+        "hunter2\\r\\nX-Injected: 1",
+        "hunter2\\x7f",
+        "hunter2\\t2",
+    ],
+)
+def test_load_config_media_contact_that_cannot_be_sent_is_refused_without_echo(
+    tmp_path: Path, contact: str
+) -> None:
+    with pytest.raises(MirrorConfigError) as raised:
+        _load(tmp_path, f'media_contact: "{contact}"\n')
+    assert "media_contact" in str(raised.value)
+    assert "hunter2" not in str(raised.value)
+    assert "zq" not in str(raised.value)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("size", [0, 10_001, -1])
+def test_load_config_media_cache_size_outside_its_range_is_refused(
+    tmp_path: Path, size: int
+) -> None:
+    with pytest.raises(MirrorConfigError, match="media_cache_gb"):
+        _load(tmp_path, f"media_cache_gb: {size}\n")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("size", [1, 10_000])
+def test_load_config_media_cache_size_at_its_bounds_is_accepted(
+    tmp_path: Path, size: int
+) -> None:
+    assert _load(tmp_path, f"media_cache_gb: {size}\n").media_cache_gb == size
+
+
+@pytest.mark.unit
+def test_load_config_media_socket_can_be_moved(tmp_path: Path) -> None:
+    config = _load(tmp_path, "media_socket: /run/elsewhere/n.sock\n")
+    assert config.media_socket == Path("/run/elsewhere/n.sock")
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "setting", ["embedding_concurrency: 0", "embedding_concurrency: 65", "embedding_batch: 0",
                 "embedding_batch: 65", "embedding_dimensions: 0"]

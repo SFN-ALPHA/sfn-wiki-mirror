@@ -7,7 +7,7 @@ documents link here and do not restate it. The phase names (W0 to W3) come from
 
 ## Where it is now
 
-As of 2026-12-09.
+As of 2026-12-09; the reader's lines as of 2026-12-29.
 
 * **Served:** the snapshot of 2026-12-01, built unattended and served since 2026-12-02: about 7.27M articles
   (7,270,257) and 41,848,744 passages. The semantic collection holds 41,848,746 points.
@@ -20,8 +20,11 @@ As of 2026-12-09.
   the same day; the count is back to the expected one and health is `ok`.
 * **Not built:** the rest of W3 (carry-forward parse, validation, the keyword in-place apply, the audit), the
   golden-set check at full scale, the fusion-weight check and the focused snippet.
-* **Next:** [the reader](#the-reader), in three phases decided 2026-12-29; Phase 1 is built on the branch
-  `reader` and waits to be merged. Then article annotations for agents (the table and sections below).
+* **The reader** ([below](#the-reader)): all three phases are built as of 2026-12-29. Phase 1 (search, the
+  text view, settings) is deployed. Phases 2 and 3 (real pages, images) are in the code and **have not run on
+  the box**: the operator has to re-run the installer, set a contact address and start the first pages pass
+  ([what is left](#what-is-left-on-the-box)).
+* **Next:** that first pages pass, then article annotations for agents (the table and sections below).
 
 | Phase | What | Status |
 |---|---|---|
@@ -33,7 +36,7 @@ As of 2026-12-09.
 | Monthly build | The timer's full build beside the live collection, then the alias swap | **The first unattended run (2026-11-02) failed** on Qdrant out-of-memory kills and went unseen for 25 days ([OPERATIONS.md](OPERATIONS.md#the-monthly-build)); fixed 2026-11-27 ([D11](DECISIONS.md#d11), `Wants=` on Qdrant, killed builds marked `failed`) and the November build resumed by hand on a 32 GB container; it finished and swapped in on 2026-11-27 (7,256,393 articles, 41,709,533 passages, no OOM kill). The build of the 2026-12-01 snapshot, the first test of the fix, ran unattended and passed: timer 2026-12-01 23:40 CST, serving 2026-12-02 09:22 (download about 40 min, parse 1 h 46 min, index 7 h 16 min; 7,270,257 articles, 41,848,744 passages; no OOM kill, no Qdrant restart) |
 | **Alerts** | Health's `status` is the one signal: it turns `degraded` on a failed build, a stale snapshot, a held, failed or rolled-back update, a long deferral, a stalled build and the maintenance causes, and an external monitor polls it ([D12](DECISIONS.md#d12), [OPERATIONS.md](OPERATIONS.md#alerts)) | **Built 2026-11-28** (pull, not push). The operator points a monitor at health with `wiki-mirror key add monitor`. Moved up from "later" by the November failure |
 | **Annotations** | What the parser drops today, kept beside the text: links, images, references, infobox fields, tables, math, quality signals and more; article reads return them | **Planned 2026-10-19**, [below](#article-annotations); not started. It missed the 2026-11-02 build and will miss the 2027-01-02 one; since 2026-12-29 it is no longer tied to a build date, because the reader's stored pages give it a source to read |
-| **Reader** | A web portal on the LAN that looks and works like Wikipedia: search in every mode, the real article with local links, tables, infobox and references, images cached as articles are visited, a search lab and a settings page | **In progress** (the operator's priority since 2026-11-28; plan revised 2026-12-29, [below](#the-reader)). Phase 1, the reader on today's stored text, was built 2026-12-29 on the branch `reader` ([D19](DECISIONS.md#d19)) and waits to be merged; Phase 2 (real pages) and Phase 3 (images) follow |
+| **Reader** | A web portal on the LAN that looks and works like Wikipedia: search in every mode, the real article with local links, tables, infobox and references, images cached as articles are visited, a search lab and a settings page | **Built 2026-12-29** ([below](#the-reader)). Phase 1, the reader on the stored text, is deployed ([D19](DECISIONS.md#d19), [D20](DECISIONS.md#d20)). Phase 2, real pages ([D21](DECISIONS.md#d21)), and Phase 3, images ([D22](DECISIONS.md#d22)), are built and tested off the box only: no pages pass has run on a whole snapshot and the fetcher has never talked to Wikimedia |
 | **W2** | Semantic index, hybrid search, query-focused snippet | **In progress.** Built: the embedding run ([D7](DECISIONS.md#d7)), the `semantic` and `hybrid` search modes, opt-in with the default still `lexical` ([D10](DECISIONS.md#d10)), and the [semantic catch-up](#the-semantic-catch-up) ([D14](DECISIONS.md#d14)); the first catch-up, October to November, ran on 2026-11-29, and until a catch-up completes (and Qdrant has indexed it, [D17](DECISIONS.md#d17)) `semantic` and `hybrid` answer 503, which is the case from each monthly swap on. Not done: the golden-set check at full scale, the fusion-weight check, the focused snippet, and making hybrid the default. History: the cut was decided 2026-10-19 ([D5](DECISIONS.md#d5)), the first full run finished 2026-10-22, and the index moved to disk with a 24G cap on 2026-10-23 ([D8](DECISIONS.md#d8)) |
 | **W3** | Monthly in-place updates | Designed ([DESIGN.md §12.6](DESIGN.md#126-the-monthly-update-w3)). Partly built: the semantic half, the in-place catch-up ([D14](DECISIONS.md#d14)), started by itself after each successful build since 2026-12-03 ([D15](DECISIONS.md#d15); untested on the box until the 2027-01-02 build). Not started: carry-forward parse, validation, the keyword in-place apply and the audit |
 
@@ -80,8 +83,8 @@ Three decisions changed it:
 3. **It is built in three phases**, each usable by itself: the reader on today's stored text, then real pages,
    then images.
 
-The pages are server-rendered by the existing API process on its own port: no JavaScript, no new service for
-Phases 1 and 2, no firewall change before Phase 3.
+The pages are server-rendered by the existing API process on its own port, with no JavaScript. Phase 2 adds a
+job that runs once a month; Phase 3 adds one small service and one firewall rule.
 
 ### Phase 1: the reader on today's stored text
 
@@ -143,37 +146,51 @@ so the pages themselves have been looked at only over the eight fixture records.
 
 ### Phase 2: real pages
 
-The article as Wikipedia renders it, with local links. It starts with a measurement and ends with a pass the
-operator runs.
+The article as Wikipedia renders it, with local links. **Built 2026-12-29** ([D21](DECISIONS.md#d21)); tested
+off the box only. No pass has run over a whole snapshot yet: the first one is the operator's
+([what is left](#what-is-left-on-the-box)).
 
-1. **Measure on one chunk of the served snapshot** (about 100,000 articles): bytes per article of cleaned HTML
-   after compression (with and without a trained zstd dictionary), the pass's speed, and how much of the HTML is
-   `style` attributes and template style blocks. The eight fixture records average 41 KB of HTML and compress
-   about 5 times with zlib, which is too small a sample to size the file from; the parse stage of the December
-   build took 1 h 46 min with five workers, which is the order of time to expect for the pass.
-2. **A pages file per snapshot**, beside the article store and sharing its life: built beside, swapped together,
-   deleted together. It is a separate SQLite file with its own schema version, one compressed row per article,
-   so the text store stays at schema 2, `deploy/FORMAT` does not change, the nightly update is not held and the
-   snapshot being served is untouched. A snapshot without the file falls back to Phase 1's text view, and the
-   page says so rather than pretend.
-3. **The cleaner**, run when the file is built: an allow-list of elements, attributes and URL schemes, written
-   against real records. Everything else is dropped: scripts, event attributes, forms, embedded objects, the
-   template style blocks, Parsoid's `data-mw` and ids the reader does not use. The reader's own stylesheet
-   covers the classes Wikipedia's templates rely on (infobox, wikitable, hatnote, navbox, reference list,
-   thumbnail, message box). Whether `style` attributes are dropped or passed through a property allow-list is
-   decided on the measurement. The HTML is untrusted, so this is security code: top coder tier, a `reviewer`,
-   and the no-script policy at serving time stays as the second line.
-4. **Links.** `a[rel="mw:WikiLink"]` becomes `/reader/wiki/<Title>`, with its section fragment; a target the
-   store does not hold shows as plain text; an external link keeps its address and opens with no referrer.
-   Search results land on the matching section's anchor.
-5. **The stage.** A resumable `pages` stage with a checkpoint per chunk, one run at a time under the build lock,
-   reading the chunks already on the NAS. The operator starts the first run by hand for the snapshot then
-   served; afterwards it starts by itself after each successful build, as the semantic catch-up does
-   ([D15](DECISIONS.md#d15)).
-6. **Mathematics** needs nothing from Wikimedia: current Parsoid HTML carries native MathML with no image
-   fallback (checked on a live page, 2026-12-29).
+1. **The measurement** (one chunk of the served snapshot, 18,159 articles, read-only on the box): 84 KB of HTML
+   an article, of which `data-mw` is 14% and template style blocks 18%; about 8.1 KB an article once roughly
+   cleaned and compressed with zstd level 9, so about 60 GB for the snapshot; 131 s for the chunk on one core,
+   so about 3 hours with five workers. The rough cleaner of the measurement is not the one that was built; on
+   twelve whole records the real one writes 19% to 47% of the input's bytes and takes 0.6 to 21 ms a record
+   on a workstation. A trained zstd dictionary was not tried.
+2. **A pages file per snapshot** (`pagestore.py`), `articles/<identifier>_<yyyymmdd>.pages`, beside the article
+   store and sharing its life: kept and deleted with it. It is a separate SQLite file with its own schema
+   version, one compressed row per article, so the text store stays at schema 2, `deploy/FORMAT` does not
+   change, the nightly update is not held and the snapshot being served is untouched. It is written beside its
+   final name and renamed when complete. A snapshot without the file, or an article whose page is of another
+   revision, shows Phase 1's text view with a line saying why.
+3. **The cleaner** (`pagehtml.py`), run when the file is built: an allow-list of elements, attributes, classes
+   and addresses that writes its own output and never passes the parser's through. Everything else is dropped:
+   scripts, event attributes, forms, embedded objects, the template style blocks, Parsoid's `data-mw` and every
+   `style` attribute (a text alignment survives as a class). The reader's stylesheet covers the classes
+   Wikipedia's templates rely on (infobox, wikitable, hatnote, navbox, reference list, thumbnail, message box,
+   gallery, sidebar). Each row records the cleaner's version and the reader refuses versions older than
+   `MIN_SERVED_CLEANER_VERSION`, so a flaw found later is closed by raising a number. Built at the top coder
+   tier and reviewed independently; the no-script policy at serving time is the second line.
+4. **Links.** A link to an article becomes `/reader/wiki/<Title>` with its section fragment; a link Wikipedia
+   marks as leading to no page shows as plain text; a link to another namespace or a file page goes to
+   Wikipedia; an external link keeps its address and opens with no referrer.
+5. **The stage** (`pagebuild.py`, `wiki-mirror-pages.service`). A resumable `pages` stage with a checkpoint per
+   chunk, one run at a time under the build lock, reading the chunks already on the NAS, with no network and no
+   credentials. The operator starts the first run (`wiki-mirror pages-now`); afterwards one starts by itself
+   after each monthly catch-up, so the order is build, catch-up, pages.
+6. **Mathematics** is shown from the MathML each record carries. The December records also hold a fallback
+   image per formula, on a host the reader does not load from; it is dropped.
 
-The pages file and the cleaner get a decision row with the measurement when they are built.
+**Not built, and known:**
+
+* **Cleaning in the build's parse stage**, in the same pass over the chunks. Today the pages pass reads them a
+  second time, and each month the reader shows the text view from the swap until the pass ends.
+* **What needs an inline style**: markers on location maps (they sit under the map, not on it), coloured table
+  cells, and some templates' layout.
+* **Search results do not yet land on the matching section** of a page; they open the article at its top.
+* **Annotations** ([below](#article-annotations)) are to read these stored pages; nothing does yet.
+* **A hostile record can still cost the pass time and memory**: the HTML parser builds a large tree for a
+  certain shape of deeply unclosed markup before the cleaner bounds what is written. The pass has a 4 GB
+  memory cap and no network; a real Parsoid document does not have that shape.
 
 ### Phase 3: images, cached as articles are visited
 
@@ -200,20 +217,24 @@ The pages file and the cleaner get a decision row with the measurement when they
   (fair use), and Wikimedia's own page says use outside Wikipedia "may be illegal". Each image links to its
   file page, which carries its author and licence.
 
-**The design.**
+**As built, 2026-12-29** ([D22](DECISIONS.md#d22)); tested off the box only, and the fetcher has only ever
+talked to a stand-in for Wikimedia.
 
-* **First visit:** the page shows its images from Wikimedia in the browser, at standard widths, and hands the
-  list to a fetcher on the box. **Back-fill:** the fetcher saves one standard-size thumbnail of each to local
-  disk at Wikimedia's pace. **Later visits:** an image with a local copy is served by the box; only the missing
-  ones come from Wikimedia. Pages are illustrated at once even when the fetcher is throttled or down.
-* **The fetcher is its own service and Unix user** with one firewall rule, to Wikimedia's media servers. It
-  sends a User-Agent with a contact address taken from the box's configuration (never from the repository), and
-  backs off as `Retry-After` says. **The API still opens no new outbound connection and writes nothing to the
-  store or the index** (constraint 6 in [CLAUDE.md](../CLAUDE.md)): it hands the list to the fetcher locally and
-  serves the cached files read-only. Loading images in the browser adds Wikimedia's media hosts to the pages'
-  `img-src`. All of this is a security change: top coder tier, a `reviewer`, a decision row.
-* **Bounded.** The cache has a size cap (20 GB is generous by the figures above) and drops the images viewed
-  longest ago when it is full.
+* **First visit:** each image on a page is an address on the box (`/reader/media/...`), which answers with a
+  redirect to Wikimedia at a standard width and tells a fetcher on the box that the image was asked for.
+  **Back-fill:** the fetcher saves that image to local disk at Wikimedia's pace. **Later visits:** an image
+  with a local copy is served by the box; only the missing ones come from Wikimedia. Pages are illustrated at
+  once even when the fetcher is throttled, down or switched off.
+* **The fetcher is its own service and Unix user** (`wiki-mirror-media.service`, `wikimirror-media`) with one
+  destination in the firewall: Wikimedia's public IPv4 networks on port 443 (on loopback it may reach only
+  DNS). It sends a User-Agent with the contact address in `media_contact` (the box's `mirror.yaml`, never the
+  repository), does nothing at all until that is set, makes at most one request a second, and backs off as
+  `Retry-After` says. **The API still opens no new
+  outbound connection and writes nothing to the store or the index** (constraint 6 in
+  [CLAUDE.md](../CLAUDE.md)): it tells the fetcher over a local socket and serves the cached files read-only.
+  Only the page view, and only with images on, adds Wikimedia's two media hosts to `img-src`.
+* **Bounded.** The cache has a size cap (`media_cache_gb`, 20 by default, generous by the figures above) and
+  drops the images viewed longest ago when it is full.
 * **Kept current.** Each image is stored with its fingerprint and the date it was last checked. When an article
   is opened and a cached image has not been checked for 30 days, the fetcher asks whether it changed: unchanged
   updates the date, changed replaces the copy, gone upstream (deleted or renamed) removes the copy too. A changed
@@ -225,14 +246,46 @@ The pages file and the cleaner get a decision row with the measurement when they
   chooses between local copies plus Wikimedia (the default), local copies only, and no images.
 * **In the settings page:** articles visited, images shown, served locally against from Wikimedia, files and
   bytes downloaded, re-checked, updated and removed upstream, the cache's size against its cap, the queue, the
-  failures and the last throttle. Counts only: no list of visited articles is kept, and the cached files are the
-  only trace of what was read. Two tools: refresh this article's images, and re-check every cached image at the
+  failures and the last throttle. Counts only: no list of visited articles is kept, and the cache (its files and
+  the fetcher's private index of them) is the only trace of what was read. Two tools: refresh this article's images, and re-check every cached image at the
   fetcher's normal pace.
-* **Open, to settle before this phase is built:** whether the non-free files hosted on English Wikipedia are
-  cached like the rest or always loaded from Wikimedia; and how an article view hands its images to the fetcher
-  given that a reader `GET` must have no side effect another site could trigger through a link
-  ([D19](DECISIONS.md#d19)): the list is bounded and only ever names Wikimedia thumbnails, but the rule should
-  be met by design, not by argument.
+* **Settled when it was built:** the non-free files hosted on English Wikipedia are cached like the rest (the
+  maintainer's decision); and the fetcher is told by the image request itself, never by the article's `GET`, so
+  nothing another site can make a signed-in browser do reaches it ([D22](DECISIONS.md#d22) has the two
+  accepted exceptions).
+
+**Not built, and known:**
+
+* **The fetcher has no heartbeat.** The settings page shows its last report; one that hangs shows old numbers.
+* **SVG originals are never served from the box**, only their rendered thumbnails; a page that names the
+  original always loads it from Wikimedia.
+* **IPv6.** The firewall rule is IPv4 only, as for the build user.
+* **A cached image is sent whole on every view.** The browser revalidates each time, so that a refreshed copy
+  shows at once and the fetcher learns of every view, and the route does not yet answer 304 to an unchanged
+  copy. On a LAN the cost is small; an `ETag` on the route would remove it.
+* **"Refresh this article's images" asks for the first 90 images of a page**, which is what one burst of
+  messages to the fetcher holds; a longer page's remaining images are refreshed when they are next viewed after
+  their 30 days.
+* **The API user can still take the build lock and the key-management lock.** Both are advisory locks that a
+  read-only handle is enough for, and the API's user is in the group that can open them, as it was before the
+  reader. The fetcher's unit hides both from the fetcher ([D22](DECISIONS.md#d22)); doing the same for the API
+  needs the lock files moved out of what the API reads, which is not done.
+
+### What is left on the box
+
+Everything above this line is in the code. None of Phases 2 and 3 has run on the box, and these are the
+operator's steps ([OPERATIONS.md](OPERATIONS.md#the-reader) has the commands):
+
+1. **Take the update** (the nightly one, or `wiki-mirror update`). From then on the reader's pages work as
+   before, in the text view, and say that no pages have been built.
+2. **Re-run `deploy/install.sh`.** It adds the fetcher's user, its cache directory and its firewall rule, and
+   enables its unit.
+3. **Set `media_contact`** in `/etc/wiki-mirror/mirror.yaml` and restart `wiki-mirror-media`. Until then pages
+   show their images from Wikimedia and nothing is saved.
+4. **Run `wiki-mirror pages-now`**: about 3 hours and about 60 GB, both estimates. It is the first run of the
+   cleaner over all 7.27M articles, the first use of the pages unit's sandbox on the box (Python 3.13, an LXC),
+   and what proves or corrects the estimates. From then on a pass follows each monthly catch-up.
+5. **Issue the reader's key** if it has not been (`wiki-mirror key add reader`) and sign in.
 
 **Out of scope for the reader:** a bulk image mirror, original-size files, editing, any route that writes to the
 store or the index, and Wikipedia's own stylesheets and logo.

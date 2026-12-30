@@ -1,15 +1,18 @@
 {#
-One article, laid out as Wikipedia's: contents at the side, title, infobox beside the lead.
+One article as text, laid out as Wikipedia's: contents at the side, title, infobox beside the
+lead. It is also the frame of the page view, which page.html extends.
 
 How it fits: rendered by `reader.pages` for GET /reader/wiki/<Title> with `article`
-(`records.Article`), `body` (`reader.article.ArticleBody`), `redirected_from`, `snapshot` and
-`revision_url`.
+(`records.Article`), `body` (`reader.article.ArticleBody`), `contents` (its table of contents),
+`redirected_from`, `snapshot`, `revision_url`, `view_note` (why this is the text view, or none)
+and `view_link` (the other view as `(url, text)`, or none).
 Design pointer: docs/ROADMAP.md "The reader".
 
 Constraints: every string is Wikipedia's and reaches the page only as an escaped variable. The
 contents appear twice, a sidebar for wide screens and a <details> for narrow ones, because
 without script a <details> cannot be open at one width and closed at another; the stylesheet
-shows exactly one.
+shows exactly one. A static id or a new class here must be one `pagehtml` reserves: the page view
+puts article content, which keeps its own ids, into this frame.
 -#}
 {% extends "base.html" %}
 {% block title %}{{ article.title }}{% endblock %}
@@ -73,16 +76,16 @@ shows exactly one.
 {% endmacro %}
 
 {% block content %}
-<div class="article-layout{% if body.contents %} has-toc{% endif %}">
-  {% if body.contents %}
+<div class="article-layout{% if contents %} has-toc{% endif %}">
+  {% if contents %}
   <nav class="toc toc-side" aria-label="Contents">
     <p class="toc-title">Contents</p>
-    {{ toc_list(body.contents) }}
+    {{ toc_list(contents) }}
   </nav>
   <nav class="toc toc-inline" aria-label="Contents">
     <details>
       <summary>Contents</summary>
-      {{ toc_list(body.contents) }}
+      {{ toc_list(contents) }}
     </details>
   </nav>
   {% endif %}
@@ -93,10 +96,17 @@ shows exactly one.
       {% if redirected_from %}
       <p class="redirected">Redirected from {{ redirected_from }}</p>
       {% endif %}
+      {% if view_note %}
+      <p class="tagline">{{ view_note }}</p>
+      {% endif %}
+      {% if view_link %}
+      <p class="tagline"><a href="{{ view_link[0] }}">{{ view_link[1] }}</a></p>
+      {% endif %}
     </header>
     {% if article.is_disambiguation %}
     <p class="note">This is a disambiguation page: it lists the articles a title can refer to.</p>
     {% endif %}
+    {% block article_body %}
     {% if body.infobox %}
     {# The id is the anchor `reader.article` reserves for a search result in the infobox. #}
     <table class="infobox" id="Infobox" aria-label="Infobox">
@@ -120,10 +130,13 @@ shows exactly one.
     {% for block in body.sections %}
     {{ show(block) }}
     {% endfor %}
+    {% endblock %}
     <footer class="article-footer">
       <p>From Wikipedia, snapshot of {{ snapshot }}.</p>
       <p><a href="{{ revision_url }}" rel="noreferrer noopener">View this revision on Wikipedia</a></p>
       <p>Text is available under the {{ article.license }} licence.</p>
+      {% block footer_extra %}
+      {% endblock %}
       {% if article.categories %}
       <p class="categories">Categories: {{ article.categories|join(" · ") }}</p>
       {% endif %}

@@ -1,20 +1,31 @@
-"""The reader's pages: home, search, search lab, article, settings, errors and the stylesheet.
+"""The reader's pages and images, from the home page to `/reader/media/` and the stylesheet.
+
+That is: home, search, search lab, article, settings, errors, the two image tools, the images and
+the static files.
 
 How it fits: `api` includes `build_pages_router`'s routes in the app, behind its guard, which
 sets `request.state.request_id` and `request.state.client`. The routes lease the served snapshot
 as `/v1/wiki/search` and `/v1/wiki/article` do, shape what they read into plain values
-(`reader.article` for the body, `reader.prefs` for the browser's preferences) and answer through
-`reader.templating.render`. The settings page shows a selection of the health report.
+(`reader.article` for the text view's body, `reader.prefs` for the browser's preferences) and
+answer through `reader.templating.render`. An article's page view comes from the snapshot's pages
+file (`pagestore`), its images from the image cache (`mediacache`, filled by another process that
+is told what was viewed) or from Wikimedia by redirect. The settings page shows a selection of
+the health report, of the pages pass's state (`pagebuild`) and of the fetcher's statistics.
 
-Design pointer: docs/ROADMAP.md "The reader".
+Design pointer: docs/ROADMAP.md "The reader", "Phase 2: real pages" and "Phase 3: images".
 
 Non-obvious constraints:
 
 * **Sync routes**, like the API's: the store and the search are synchronous, and FastAPI runs
-  them in its thread pool. Only the settings form is `async`, to read its body.
+  them in its thread pool. Only the routes that read a form are `async`.
 * **Nothing is written on the box.** Preferences live in the browser's cookie. Nothing here opens
-  a connection of its own; a `semantic` or `hybrid` search embeds its query inside `WikiSearch`,
-  as the API's does.
+  a connection of its own (the notifier sends datagrams to a local socket); a `semantic` or
+  `hybrid` search embeds its query inside `WikiSearch`, as the API's does.
+* **A `GET` another site can trigger must do nothing on its own account** (D19): see
+  `_is_image_fetch` for what an image request tells the fetcher, and why.
+* **One value reaches a template as markup**, an article's stored page, wrapped in `_page_view`
+  and nowhere else.
+* **No image name, path or address is logged**, and none of a page's images one by one.
 * **Automatic search is the reader's own** (`prefs.AUTO_MODE`, the default): it runs `hybrid`,
   and where that cannot be served it shows `lexical` results and says so. A method a person chose
   is never replaced by another.
@@ -33,18 +44,42 @@ import random
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Final, cast
 from urllib.parse import quote, urlencode
 
 from fastapi import APIRouter, Request
+from markupsafe import Markup
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
+from selectolax.lexbor import LexborHTMLParser
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import PlainTextResponse, RedirectResponse, Response
 
-from wiki_mirror.reader.article import anchor_for, parse_article
+from wiki_mirror.mediacache import MediaNotifier, read_cached, read_media_stats
+from wiki_mirror.mediaurl import (
+    MEDIA_PREFIX,
+    MediaRef,
+    content_type,
+    from_local,
+    upstream_url,
+)
+from wiki_mirror.pagebuild import read_pages_state
+from wiki_mirror.pagehtml import MIN_SERVED_CLEANER_VERSION
+from wiki_mirror.pagestore import (
+    PageStoreError,
+    StoredPage,
+    pages_info,
+    pages_path,
+    read_page,
+)
+
+# `_contents` is the one rule that nests headings, shared so that both views list them alike.
+from wiki_mirror.reader.article import Heading, _contents, anchor_for, parse_article
 from wiki_mirror.reader.forms import FormError, read_form
 from wiki_mirror.reader.prefs import (
     AUTO_MODE,
+    IMAGE_CHOICES,
     READER_MODES,
     RESULT_COUNTS,
     TEXT_SIZES,
@@ -54,8 +89,8 @@ from wiki_mirror.reader.prefs import (
     read_prefs,
     set_prefs_cookie,
 )
-from wiki_mirror.reader.templating import STATIC_DIR, render
-from wiki_mirror.records import normalise_title, oldid_url
+from wiki_mirror.reader.templating import STATIC_DIR, Policy, render
+from wiki_mirror.records import Article, SnapshotMeta, normalise_title, oldid_url
 from wiki_mirror.search import (
     SEARCH_MODES,
     SearchMode,
@@ -110,15 +145,64 @@ _STATIC_HEADERS: Final = {
     "Cache-Control": "public, max-age=3600",
 }
 
-#: Sent with the plain 404 for a static name that is not one of the files. Not cached, so a file
-#: added by an update is found at once.
-_STATIC_MISS_HEADERS: Final = {
+#: Sent with the plain 404 for a static name that is not one of the files, or an image that is not
+#: shown. Not cached, so a file added by an update, or an image once allowed, is found at once.
+_PLAIN_MISS_HEADERS: Final = {
     "X-Content-Type-Options": "nosniff",
     "Cache-Control": "no-store",
 }
 
 #: For redirects that must not be remembered: a new random article, the freshly saved settings.
 _NO_STORE: Final = {"Cache-Control": "no-store"}
+
+#: Sent with a cached image. `private`: it was fetched for a signed-in browser. `no-cache`: every
+#: view comes back to the route, so a refreshed copy shows at once and the fetcher hears of each
+#: view, which orders eviction and the monthly re-check; the box is on the LAN and the files are
+#: small. The policy leaves a file that is opened as a document unable to do anything.
+_MEDIA_HEADERS: Final = {
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "private, no-cache",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+}
+
+#: Sent with the redirect to Wikimedia. `no-store`: the next view must ask again, so that a copy
+#: made meanwhile is used. `origin`: Wikimedia sees this site's origin and never the article's
+#: address; a request with no referrer at all is reported to draw throttling.
+_REDIRECT_HEADERS: Final = {"Cache-Control": "no-store", "Referrer-Policy": "origin"}
+
+#: What the text view says under the title about why it is not the page view.
+_NOT_BUILT: Final = (
+    "Shown as text: this snapshot's article pages have not been built yet. Images and links "
+    "come with them."
+)
+_UNUSABLE: Final = (
+    "Shown as text: this snapshot's article pages cannot be used and have to be built again."
+)
+_NO_PAGE: Final = "Shown as text: there is no stored page for this article."
+
+#: What the page view calls its link to the text view.
+_TEXT_VIEW: Final = "Text view (what agents read)"
+
+#: What the settings page says about a snapshot whose pages are not there to be shown.
+_BUILD_HINT: Final = "Text view only. Run wiki-mirror pages-now on the box to build them."
+
+#: A running pages pass that has not written its state for this long is reported as stopped: it
+#: writes after every chunk, well under a minute apart with five workers (435 chunks in about three
+#: hours), and a stopped unit leaves the state saying "running".
+_PAGES_STALL: Final = timedelta(minutes=30)
+
+#: The most images one "refresh" asks the fetcher for, far above an article's (about six on
+#: average, docs/ROADMAP.md "Phase 3: images"). What bounds it is the sender's own socket buffer
+#: (212,992 bytes), which fills before the fetcher's queue of 512 datagrams: with the fetcher
+#: busy, 278 of 500 got through, and 93 of 500 with long names.
+_MAX_REFRESH: Final = 90
+
+#: What the settings form calls each of `IMAGE_CHOICES`.
+_IMAGE_LABELS: Final = {
+    "on": "Local copies, and Wikimedia for the rest",
+    "local": "Local copies only",
+    "off": "No images",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +281,37 @@ class _Choice:
     options: tuple[tuple[str, str, bool], ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _Pages:
+    """What the settings page says about article pages, every value ready to print."""
+
+    #: Whether the served snapshot has its pages, as a sentence.
+    pages: str
+    #: What a pass is doing or how it ended; None, as are the four after it, when there is
+    #: nothing to say about one.
+    pass_state: str | None = None
+    #: The `<progress>` element's value, 0 to 100 with one decimal.
+    value: str | None = None
+    progress: str | None = None
+    error: str | None = None
+    updated: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Images:
+    """What the settings page says about the image fetcher, every value ready to print."""
+
+    state: str
+    #: Why the fetcher is off; None otherwise.
+    detail: str | None = None
+    #: The counts as `(label, value)`; empty without statistics.
+    counts: tuple[tuple[str, str], ...] = ()
+    #: The `<progress>` element's value, 0 to 100 with one decimal.
+    cache_value: str | None = None
+    #: The cache's size against its cap; None without statistics.
+    cache: str | None = None
+
+
 def article_url(title: str, section: str = "") -> str:
     """The reader's address for an article, the one place such a URL is made.
 
@@ -249,10 +364,15 @@ def _prefs(request: Request) -> Prefs:
 
 
 def _render(
-    request: Request, name: str, context: Mapping[str, object], *, status: int = 200
+    request: Request,
+    name: str,
+    context: Mapping[str, object],
+    *,
+    status: int = 200,
+    policy: Policy = Policy.STRICT,
 ) -> Response:
     """Make a page: the route's values plus what every page takes from the request."""
-    return render(name, {**context, "prefs": _prefs(request)}, status=status)
+    return render(name, {**context, "prefs": _prefs(request)}, status=status, policy=policy)
 
 
 def _error_page(
@@ -610,8 +730,284 @@ def _semantic_view(
     return _Semantic(state, detail, progress, passages, indexed, indexing_note)
 
 
+def _silent_too_long(updated_at: object, now: datetime) -> bool:
+    """Whether a pass's last write is older than `_PAGES_STALL`; a time that cannot be read is."""
+    if not isinstance(updated_at, str):
+        return True
+    try:
+        moment = datetime.fromisoformat(updated_at)
+    except ValueError:
+        return True
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return now - moment > _PAGES_STALL
+
+
+def _pages_view(served: ServedSnapshot, data_dir: Path, now: datetime) -> _Pages:
+    """Whether the served snapshot has its article pages, and what a pages pass is doing.
+
+    Args:
+        served: The snapshot holder.
+        data_dir: The service's local data directory.
+        now: The time, to tell a running pass from one that has stopped.
+    """
+    with served.lease() as serving:
+        snapshot = serving.store.snapshot if serving is not None else None
+    info = None
+    broken = False
+    if snapshot is not None:
+        try:
+            info = pages_info(pages_path(data_dir, snapshot))
+        except PageStoreError:
+            broken = True
+    built = info is not None and info.cleaner_version >= MIN_SERVED_CLEANER_VERSION
+    state = read_pages_state(data_dir)
+    running = state.phase == "running"
+    stalled = running and _silent_too_long(state.updated_at, now)
+    if snapshot is None:
+        pages = "No snapshot is being served yet."
+    elif broken:
+        pages = (
+            "The pages file of this snapshot cannot be used. Run wiki-mirror pages-now on the box "
+            "to build it again."
+        )
+    elif built and info is not None:
+        pages = f"Built for the snapshot of {snapshot.date} (articles: {info.pages:,})."
+    elif running and not stalled:
+        pages = "Text view only until the pass that is running finishes."
+    else:
+        pages = _BUILD_HINT
+    error = None
+    if state.phase == "failed":
+        pass_state = f"The last pass failed (snapshot of {_text(state.snapshot_date)})"
+        error = _text(state.error)
+    elif stalled:
+        pass_state = f"No progress since {_utc_time(state.updated_at)}"
+    elif running:
+        pass_state = f"Being built for the snapshot of {_text(state.snapshot_date)}"
+    elif state.error:
+        # The state file is there but cannot be read; `read_pages_state` says so.
+        pass_state, error = "Unknown", _text(state.error)
+    else:
+        return _Pages(pages)
+    value = progress = None
+    done, total = _natural(state.chunks_done), _natural(state.chunks_total)
+    if running:
+        progress = f"{_count(done)} of {_count(total)} chunks"
+        if done is not None and total and done <= total:
+            value = f"{100 * done / total:.1f}"
+    return _Pages(pages, pass_state, value, progress, error, _utc_time(state.updated_at))
+
+
+def _size(number: int) -> str:
+    """A number of bytes as `512 bytes`, `1.5 KB`, `3.2 MB` or `20.0 GB` (1024 each)."""
+    # The statistics are written by the fetcher's user, and nothing bounds a JSON integer there:
+    # one past a float's range must not turn the settings page into an error.
+    number = min(number, 2**63)
+    if number < 1024:
+        return f"{number} bytes"
+    size = number / 1024
+    for unit in ("KB", "MB"):
+        if size < 1024:
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:,.1f} GB"
+
+
+def _images_view(stats: Mapping[str, Any] | None) -> _Images:
+    """Shape the fetcher's statistics for printing.
+
+    Args:
+        stats: What `mediacache.read_media_stats` returned, which has checked every type.
+    """
+    if stats is None:
+        return _Images("Not running")
+    state, detail = "Running", None
+    if stats["state"] == "paused":
+        state = f"Paused until {_utc_time(stats['paused_until'])}"
+    elif stats["state"] == "off":
+        state, detail = "Off", _text(stats["reason"])
+    throttled = stats["last_throttle_at"]
+    downloaded = f"{_count(stats['downloaded_files'])} files, {_size(stats['downloaded_bytes'])}"
+    counts = (
+        ("Articles viewed", _count(stats["articles_viewed"])),
+        ("Images shown from this box", _count(stats["images_local"])),
+        ("Images shown from Wikimedia", _count(stats["images_remote"])),
+        ("Downloaded", downloaded),
+        ("Re-checked", _count(stats["rechecked"])),
+        ("Updated", _count(stats["updated"])),
+        ("Removed upstream", _count(stats["removed_upstream"])),
+        ("Removed to stay under the cap", _count(stats["evicted"])),
+        ("Failures", _count(stats["failures"])),
+        ("Waiting to be fetched", _count(stats["queue_length"])),
+        ("Last throttled by Wikimedia", "never" if throttled is None else _utc_time(throttled)),
+        ("Last report", _utc_time(stats["updated_at"])),
+    )
+    used, cap = stats["cache_bytes"], stats["cap_bytes"]
+    # Whole-number arithmetic until the share is at most 1000, for the reason given in `_size`.
+    value = f"{min(1000, 1000 * used // cap) / 10:.1f}" if cap else None
+    files = _count(stats["cache_files"])
+    cache = f"{_size(used)} of {_size(cap)} ({files} files)"
+    return _Images(state, detail, counts, value, cache)
+
+
+def _stored_page(
+    data_dir: Path, snapshot: SnapshotMeta, article: Article, request_id: str
+) -> tuple[StoredPage | None, str | None]:
+    """The article's stored page when it may be shown, else the line saying why it may not.
+
+    A page is shown only when it is of the revision the text is, so that both views say the same,
+    and when the cleaner that wrote it is still served (`pagehtml.MIN_SERVED_CLEANER_VERSION`):
+    the page is sent as markup.
+
+    Args:
+        data_dir: The service's local data directory.
+        snapshot: The served snapshot's description.
+        article: The article the store holds.
+        request_id: The request's id, for the log.
+
+    Returns:
+        The page and None, or None and one of `_NOT_BUILT`, `_UNUSABLE` and `_NO_PAGE`.
+    """
+    path = pages_path(data_dir, snapshot)
+    try:
+        page = read_page(path, article.page_id)
+    except PageStoreError as exc:
+        # The class of what went wrong underneath; no message, no title.
+        kind = type(exc.__context__ or exc).__name__
+        logger.warning(
+            "pages file unusable request=%s error=%s",
+            request_id,
+            kind,
+            extra={
+                "component": "reader",
+                "event": "reader_pages_unusable",
+                "request_id": request_id,
+                "kind": kind,
+            },
+        )
+        return None, _UNUSABLE
+    if page is None:
+        return None, _NO_PAGE if path.is_file() else _NOT_BUILT
+    if page.cleaner_version < MIN_SERVED_CLEANER_VERSION:
+        return None, _UNUSABLE
+    if page.revision_id != article.revision_id:
+        return None, _NO_PAGE
+    return page, None
+
+
+def _page_view(page: StoredPage) -> dict[str, object]:
+    """What `page.html` takes from a stored page that `_stored_page` allowed to be shown."""
+    return {
+        "contents": _contents([Heading(s.level, s.text, s.anchor) for s in page.contents]),
+        # The one value any template is given as markup. It is safe to send as it is: `pagehtml`
+        # wrote every byte of it from an allow-list, and `_stored_page` has checked that the
+        # cleaner that wrote the file is still served. Nothing else may ever be wrapped here.
+        "html": Markup(page.html),  # noqa: S704 - the reason is given just above
+    }
+
+
+def _page_images(html: str) -> list[MediaRef]:
+    """The images a cleaned page shows, each once, in page order, at most `_MAX_REFRESH`.
+
+    `pagehtml` writes their addresses only as the `src` and `srcset` of an `img`. The page is
+    parsed rather than searched: an article's text can spell such an attribute, and only an
+    element's is one.
+    """
+    found: dict[MediaRef, None] = {}
+    for image in LexborHTMLParser(html).css("img"):
+        attributes = image.attributes
+        # A `srcset` is `address density, ...`; no address holds a space or a comma (`mediaurl`).
+        candidates = (attributes.get("srcset") or "").split(", ")
+        for candidate in (attributes.get("src") or "", *candidates):
+            address = candidate.partition(" ")[0]
+            if address.startswith(MEDIA_PREFIX):
+                ref = from_local(address.removeprefix(MEDIA_PREFIX))
+                if ref is not None:
+                    found[ref] = None
+    return list(found)[:_MAX_REFRESH]
+
+
+def _sent_media_path(request: Request, decoded: str) -> str:
+    """What follows `/reader/media/` in the path as the client sent it, without the query.
+
+    `from_local` reads a `?` as part of a file name, so the query must not be passed to it. In a
+    path a file name's `?` arrives as `%3F`, so a literal one can only begin a query.
+
+    Args:
+        request: The request; its `raw_path` is what was sent.
+        decoded: The route's parameter, used only when the server gives no raw path.
+
+    Returns:
+        The path; empty, which names no image, when the raw path is not ASCII or does not hold
+        the prefix as it is written.
+    """
+    raw = request.scope.get("raw_path")
+    if not raw:
+        return decoded
+    try:
+        path = raw.split(b"?", 1)[0].decode("ascii")
+    except UnicodeDecodeError:
+        return ""
+    return str(path.partition(MEDIA_PREFIX)[2])
+
+
+def _is_image_fetch(request: Request) -> bool:
+    """Whether an image request may be reported to the fetcher: an image load, not a navigation.
+
+    A reader `GET` must have no side effect another site can trigger (D19). The sign-in cookie is
+    `SameSite=Lax`, so another site's `<img>`, `fetch` or form `POST` arrives without it and never
+    reaches this route. The one cross-site request that carries the cookie is a top-level
+    navigation (a link), and a browser sends `Accept: text/html,...` with every navigation and
+    gives a page no way to change that. So nothing another site can make a signed-in browser do
+    to an image address tells the fetcher anything. (`Sec-Fetch-Dest` would say it more directly,
+    but browsers omit it on plain-http LAN origins, which is how this service is deployed.)
+
+    Three things are outside that. A link can still open an article, whose own images this site's
+    page then loads: that is a view, and is counted as one. Chrome's `<link rel=prerender>` is a
+    second cross-site request that carries the cookie, with no click: it sends `text/html`, so
+    images are safe from it, but an article it prerenders counts in "Articles viewed". And any
+    page of the same *site* (another port of this host, or a sibling host under the same domain)
+    does send the cookie with its images; the most it achieves is a copy in the bounded cache.
+
+    A missing `Accept` counts as a navigation. `*/*` alone does not: no browser navigates with
+    only that, and an image load may send no more.
+    """
+    accept = request.headers.get("accept", "")
+    return bool(accept) and "text/html" not in accept.lower()
+
+
+def _plain_not_found() -> Response:
+    """The plain 404 of the static files and the images.
+
+    Not the error page: a static name needs no key, and an image request draws no page.
+    """
+    return PlainTextResponse("Not found", status_code=404, headers=_PLAIN_MISS_HEADERS)
+
+
+def _article_not_found(request: Request, requested: str) -> Response:
+    """The 404 page for a title the mirror does not hold, with a search for it.
+
+    Args:
+        request: The request being answered.
+        requested: The title, normalised; empty when the address named none.
+    """
+    link = None
+    if requested:
+        # Cut to what a search accepts, so the link never leads to a 422.
+        url = _search_url(requested[:_MAX_QUERY_CHARS], fulltext=True)
+        link = (url, f"Search for pages containing “{requested}”")
+    return _error_page(
+        request,
+        404,
+        "Article not found",
+        "The mirror has no article with this title.",
+        link=link,
+    )
+
+
 def _choices(prefs: Prefs) -> list[_Choice]:
-    """The settings form's four preferences, with the current values selected."""
+    """The settings form's five preferences, with the current values selected."""
 
     def options(
         current: str, pairs: Sequence[tuple[str, str]]
@@ -641,6 +1037,11 @@ def _choices(prefs: Prefs) -> list[_Choice]:
             "Results per search",
             options(str(prefs.results), [(str(n), str(n)) for n in RESULT_COUNTS]),
         ),
+        _Choice(
+            "images",
+            "Images",
+            options(prefs.images, [(value, _IMAGE_LABELS[value]) for value in IMAGE_CHOICES]),
+        ),
     ]
 
 
@@ -648,16 +1049,23 @@ def build_pages_router(
     served: ServedSnapshot,
     health_source: Callable[[], dict[str, Any]],
     *,
+    data_dir: Path,
+    notifier: MediaNotifier,
     clock: Callable[[], float] = time.perf_counter,
     pick: Callable[[], float] = random.random,
+    utc_now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> APIRouter:
-    """The reader's page and stylesheet routes over `served`.
+    """The reader's page, image, tool and stylesheet routes over `served`.
 
     Args:
         served: The snapshot holder the API's routes use.
         health_source: Produces the `/v1/wiki/health` body, for the settings page.
+        data_dir: The service's local data directory: pages files, cached images, statistics.
+            It is only read.
+        notifier: Tells the image fetcher what was viewed; the caller owns and closes it.
         clock: Seconds, for the search lab's latencies; tests inject theirs.
         pick: A number in [0, 1) for a random article; tests inject theirs.
+        utc_now: The time, to tell whether a pages pass has stopped; tests inject theirs.
 
     Returns:
         A router with absolute `/reader` paths, to be included without a prefix.
@@ -839,6 +1247,8 @@ def build_pages_router(
             "choices": _choices(_prefs(request)),
             "status": status,
             "semantic": semantic,
+            "pages": _pages_view(served, data_dir, utc_now()),
+            "images": _images_view(read_media_stats(data_dir)),
         }
         return _render(request, "settings.html", context)
 
@@ -856,29 +1266,19 @@ def build_pages_router(
         return response
 
     @router.get("/reader/wiki/{title:path}")
-    def article_route(title: str, request: Request) -> Response:
-        """One article, found by title or redirect."""
+    def article_route(title: str, request: Request, view: str = "") -> Response:
+        """One article, found by title or redirect: its page, or its text with `?view=text`."""
         request_id: str = request.state.request_id
         client: str = request.state.client
         with served.lease() as serving:
             if serving is None:
                 return _not_ready(request)
             article = serving.store.by_title(title)
-            snapshot = serving.store.snapshot.date
+            snapshot = serving.store.snapshot
         requested = normalise_title(title)
         if article is None:
-            link = None
-            if requested:
-                # Cut to what a search accepts, so the link never leads to a 422.
-                url = _search_url(requested[:_MAX_QUERY_CHARS], fulltext=True)
-                link = (url, f"Search for pages containing “{requested}”")
-            return _error_page(
-                request,
-                404,
-                "Article not found",
-                "The mirror has no article with this title.",
-                link=link,
-            )
+            return _article_not_found(request, requested)
+        stored, why = _stored_page(data_dir, snapshot, article, request_id)
         logger.info(
             "article request=%s client=%s page_id=%d",
             request_id,
@@ -892,17 +1292,103 @@ def build_pages_router(
                 "page_id": article.page_id,
             },
         )
-        return _render(
-            request,
-            "article.html",
-            {
-                "article": article,
-                "body": parse_article(article.text),
-                "redirected_from": requested if requested != article.title else None,
-                "snapshot": snapshot,
-                "revision_url": oldid_url(article.title, article.revision_id),
+        url = article_url(article.title)
+        context: dict[str, object] = {
+            "article": article,
+            "redirected_from": requested if requested != article.title else None,
+            "snapshot": snapshot.date,
+            "revision_url": oldid_url(article.title, article.revision_id),
+        }
+        if stored is not None and view != "text":
+            context |= _page_view(stored)
+            context |= {"view_note": None, "view_link": (f"{url}?view=text", _TEXT_VIEW)}
+            # Only this view, and only when asked for, may load images from Wikimedia.
+            remote = _prefs(request).images == "on"
+            policy = Policy.WIKIMEDIA_IMAGES if remote else Policy.STRICT
+            response = _render(request, "page.html", context, policy=policy)
+        else:
+            body = parse_article(article.text)
+            context |= {
+                "body": body,
+                "contents": body.contents,
+                "view_note": why,
+                # A link to the page view only where there is a page to show.
+                "view_link": None if stored is None else (url, "Page view"),
+            }
+            response = _render(request, "article.html", context)
+        notifier.article()
+        return response
+
+    @router.get("/reader/media/{rest:path}")
+    def media_route(rest: str, request: Request) -> Response:
+        """One image of a page: the box's copy, else a redirect to Wikimedia, else nothing."""
+        ref = from_local(_sent_media_path(request, rest))
+        images = _prefs(request).images
+        if ref is None or images == "off":
+            return _plain_not_found()
+        # Opened by `read_cached` and nowhere else: the cache is the fetcher's user's to write.
+        data = read_cached(data_dir, ref)
+        media_type = content_type(ref)
+        if data is not None and media_type is not None:
+            if _is_image_fetch(request):
+                notifier.served(ref)
+            return Response(data, media_type=media_type, headers=_MEDIA_HEADERS)
+        if images != "on":
+            return _plain_not_found()
+        if _is_image_fetch(request):
+            notifier.wanted(ref)
+        return RedirectResponse(upstream_url(ref), status_code=302, headers=_REDIRECT_HEADERS)
+
+    @router.post("/reader/tools/recheck-images")
+    def recheck_images_route(request: Request) -> Response:
+        """Ask the fetcher to check every cached image again, at its usual pace."""
+        notifier.recheck_all()
+        request_id: str = request.state.request_id
+        logger.info(
+            "images recheck asked request=%s",
+            request_id,
+            extra={"component": "reader", "event": "reader_recheck", "request_id": request_id},
+        )
+        return RedirectResponse("/reader/settings", status_code=303, headers=_NO_STORE)
+
+    def refresh_images(request: Request, title: str) -> Response:
+        """Ask the fetcher to check the images of one article's page now, then show the article."""
+        request_id: str = request.state.request_id
+        with served.lease() as serving:
+            if serving is None:
+                return _not_ready(request)
+            article = serving.store.by_title(title)
+            snapshot = serving.store.snapshot
+        if article is None:
+            return _article_not_found(request, normalise_title(title))
+        stored, _ = _stored_page(data_dir, snapshot, article, request_id)
+        refs = [] if stored is None else _page_images(stored.html)
+        dropped = sum(not notifier.refresh(ref) for ref in refs)
+        logger.info(
+            "images refresh asked request=%s images=%d dropped=%d",
+            request_id,
+            len(refs),
+            dropped,
+            extra={
+                "component": "reader",
+                "event": "reader_refresh",
+                "request_id": request_id,
+                "images": len(refs),
+                "dropped": dropped,
             },
         )
+        return RedirectResponse(article_url(article.title), status_code=303, headers=_NO_STORE)
+
+    @router.post("/reader/tools/refresh-images")
+    async def refresh_images_route(request: Request) -> Response:
+        """Read which article's images to refresh, and do it off the event loop."""
+        try:
+            fields = await read_form(request)
+        except FormError:
+            return _error_page(
+                request, 400, "Images not refreshed", "The form that was sent could not be read."
+            )
+        return await run_in_threadpool(refresh_images, request, fields.get("title", ""))
 
     # `:path`, so that a nested or escaped name is answered here, by the same refusal as any
     # other unknown one.
@@ -912,7 +1398,7 @@ def build_pages_router(
         if name not in static_files:
             # Plain text, not the error page: this path needs no key, and someone who has not
             # signed in is shown nothing of the reader's layout.
-            return PlainTextResponse("Not found", status_code=404, headers=_STATIC_MISS_HEADERS)
+            return _plain_not_found()
         path = STATIC_DIR / name
         return Response(
             path.read_bytes(),

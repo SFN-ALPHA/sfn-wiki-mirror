@@ -12,8 +12,15 @@ FORMAT file `update.sh` compares across commits equals the line the code builds,
 drift from the constants it names; the firewall file is a template whose only placeholders sit in
 its `define` lines and match the keys of `site.env.example`, whose embedding-server lines are
 bracketed by the markers the installer removes when a site has none, and which holds no literal
-address of anyone's network. Whether nftables or systemd accepts the files is qualified on the
-box, by the installer (`nft -c` before it applies, `systemctl daemon-reload`). What `update.sh`
+address of anyone's network. The reader's two units are pinned too: the pages pass runs as the
+build user with no network and no credential file and follows the catch-up once a first pass was
+run by hand (the embed unit's second `ExecStopPost`, run here by a real shell over every outcome,
+with and without the state file), and the image fetcher has its own user and runtime directory
+and is skipped where its cache directory does not exist; its one egress rule admits it to the
+listed Wikimedia prefixes on tcp 443 and nothing wider, none of them Cloud Services', and
+loopback is closed to it but for port 53. Whether nftables or systemd accepts the
+files is qualified on the box, by the installer (`nft -c` before it applies,
+`systemctl daemon-reload`). What `update.sh`
 does on each outcome is qualified by running it, in `test_update_script.py`; how the installer
 reads and renders the site file is in `test_install_site.py`; how it fetches the repository and
 whether it enables the update timer is in `test_install_repo_and_updates.py`.
@@ -23,6 +30,7 @@ See docs/DESIGN.md sections 6 and 12 and docs/OPERATIONS.md.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import shutil
 import subprocess
@@ -32,12 +40,16 @@ from pathlib import Path
 import pytest
 
 from wiki_mirror import index, store
+from wiki_mirror.config import DEFAULT_CONFIG_PATH, MirrorConfig
+from wiki_mirror.pagebuild import read_pages_state
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = ROOT / "deploy"
 UNITS = DEPLOY / "systemd"
 EMBED_UNIT = "wiki-mirror-embed.service"
 BUILD_UNIT = "wiki-mirror-build.service"
+PAGES_UNIT = "wiki-mirror-pages.service"
+MEDIA_UNIT = "wiki-mirror-media.service"
 #: Every unit that runs the program (not Qdrant, not the updater).
 BOTH_UNITS = ["wiki-mirror.service", "wiki-mirror-build.service", EMBED_UNIT]
 
@@ -71,7 +83,7 @@ def _uncommented(text: str) -> list[str]:
 # -- the services run Python in isolated mode ------------------------------------------------
 
 
-@pytest.mark.parametrize("name", BOTH_UNITS)
+@pytest.mark.parametrize("name", [*BOTH_UNITS, PAGES_UNIT, MEDIA_UNIT])
 def test_every_exec_start_runs_the_venv_python_in_isolated_mode(name: str) -> None:
     (command,) = _unit(name)["Service"]["ExecStart"]
     interpreter, *arguments = command.split()
@@ -233,7 +245,11 @@ def test_the_embed_unit_leaves_qdrants_cap_alone() -> None:
     service = _unit(EMBED_UNIT)["Service"]
     assert "ExecStartPre" not in service
     assert [line for line in service["ExecStopPost"] if "set-property" in line] == []
-    assert "systemctl" not in " ".join(service["ExecStopPost"])
+    # Its one use of systemctl is starting the pages pass.
+    uses = [line for line in service["ExecStopPost"] if "systemctl" in line]
+    assert len(uses) == 1
+    assert uses[0].count("systemctl") == 1
+    assert f"systemctl start --no-block {PAGES_UNIT}" in uses[0]
     assert [name for name in _environment(EMBED_UNIT) if name.startswith("QDRANT_")] == []
     assert "QDRANT_MEMORY" not in (UNITS / EMBED_UNIT).read_text(encoding="utf-8")
 
@@ -274,6 +290,254 @@ def test_the_embed_unit_has_no_timer_and_the_installer_does_not_enable_it() -> N
     assert enabled is not None
     assert EMBED_UNIT not in enabled.group(1)
     assert EMBED_UNIT in installer
+
+
+# -- the reader's pages pass, after the catch-up ----------------------------------------------
+
+#: The pages pass's state file on the box, which its first run (the operator's) writes.
+_PAGES_STATE = "/var/lib/wiki-mirror/state/pages.json"
+
+#: The embed unit's line that starts the pages pass, as written (`$$` is systemd's `$`).
+_START_PAGES = (
+    "-+/bin/sh -c 'case \"$$SERVICE_RESULT:$$EXIT_STATUS\" in success:*|exit-code:2) "
+    f"if [ -e {_PAGES_STATE} ]; then "
+    "/usr/bin/systemctl start --no-block wiki-mirror-pages.service; fi ;; esac'"
+)
+
+#: The sandbox lines the embed unit carries and the reader's two units keep.
+_HARDENING = (
+    "NoNewPrivileges",
+    "PrivateTmp",
+    "PrivateDevices",
+    "ProtectSystem",
+    "ProtectHome",
+    "ProtectKernelTunables",
+    "ProtectKernelModules",
+    "ProtectControlGroups",
+    "RestrictSUIDSGID",
+    "RestrictRealtime",
+    "RestrictNamespaces",
+    "LockPersonality",
+    "SystemCallArchitectures",
+    "CapabilityBoundingSet",
+)
+
+
+def test_the_embed_unit_starts_the_pages_pass_after_the_argument_file_is_dealt_with() -> None:
+    posts = _unit(EMBED_UNIT)["Service"]["ExecStopPost"]
+    assert len(posts) == 2
+    assert "embed.args" in posts[0]
+    assert posts[1] == _START_PAGES
+
+
+@pytest.mark.parametrize("ran_before", [True, False], ids=["state-file", "no-state-file"])
+@pytest.mark.parametrize(
+    ("result", "status", "starts"),
+    [
+        ("success", "0", True),  # a catch-up, or nothing to do
+        ("exit-code", "2", True),  # a refusal, which is not retried
+        ("exit-code", "1", False),  # retried: the pass would hold the lock against the retry
+        ("signal", "TERM", False),  # stopped by the operator
+        ("oom-kill", "KILL", False),
+        ("timeout", "TERM", False),
+        ("exit-code", "203", False),
+    ],
+)
+def test_the_pages_pass_starts_after_a_success_or_a_refusal_once_one_was_run_by_hand(
+    tmp_path: Path, result: str, status: str, starts: bool, ran_before: bool
+) -> None:
+    # The script a shell is handed once systemd has turned `$$` into `$`, with `systemctl`
+    # replaced by a recorder and the state file moved under `tmp_path`.
+    script = _START_PAGES.removeprefix("-+/bin/sh -c '").removesuffix("'").replace("$$", "$")
+    stub = tmp_path / "systemctl"
+    stub.write_text(f'#!/bin/sh\necho "$*" >> "{tmp_path / "calls"}"\n', encoding="utf-8")
+    stub.chmod(0o755)
+    state = tmp_path / "pages.json"
+    if ran_before:
+        state.write_text("{}", encoding="utf-8")
+    script = script.replace("/usr/bin/systemctl", str(stub)).replace(_PAGES_STATE, str(state))
+    finished = subprocess.run(  # noqa: S603 - a fixed shell running a line of a repo file
+        ["/bin/sh", "-c", script],
+        env={"SERVICE_RESULT": result, "EXIT_STATUS": status},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert finished.returncode == 0, finished.stderr
+    calls = tmp_path / "calls"
+    started = calls.read_text(encoding="utf-8") if calls.exists() else ""
+    expected = "start --no-block wiki-mirror-pages.service\n" if starts and ran_before else ""
+    assert started == expected
+
+
+def test_the_state_file_the_embed_unit_looks_for_is_the_one_a_pages_pass_writes(
+    tmp_path: Path,
+) -> None:
+    # `read_pages_state` reads the file `run_pages` writes: at the default data directory it
+    # must be the path written into the unit.
+    default = MirrorConfig.model_fields["data_dir"].default
+    path = Path(_PAGES_STATE)
+    assert path.is_relative_to(default)
+    moved = tmp_path / path.relative_to(default)
+    moved.parent.mkdir(parents=True)
+    moved.write_text('{"phase": "complete"}', encoding="utf-8")
+    assert read_pages_state(tmp_path).phase == "complete"
+
+
+def test_a_start_of_the_pages_pass_that_fails_does_not_fail_the_embed_unit() -> None:
+    # `-`: systemd ignores the command's failure (a masked unit), and `+`: it runs as root.
+    command = _unit(EMBED_UNIT)["Service"]["ExecStopPost"][1]
+    prefixes = command[: command.index("/")]
+    assert sorted(prefixes) == ["+", "-"]
+
+
+def test_the_build_unit_knows_nothing_of_the_readers_units() -> None:
+    # The order is build, catch-up, pages: the pages pass hangs off the embed unit alone.
+    unit = _unit(BUILD_UNIT)
+    assert unit["Unit"]["OnSuccess"] == [EMBED_UNIT]
+    directives = " ".join(
+        value for section in unit.values() for values in section.values() for value in values
+    )
+    assert PAGES_UNIT not in directives
+    assert MEDIA_UNIT not in directives
+
+
+def test_the_pages_unit_runs_the_pages_stage_once_as_the_sync_user() -> None:
+    service = _unit(PAGES_UNIT)["Service"]
+    assert service["Type"] == ["oneshot"]
+    assert service["User"] == ["wikimirror-sync"]
+    assert service["Group"] == ["wikimirror"]
+    assert service["UMask"] == ["0027"]
+    assert service["ExecStart"] == ["/opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror pages"]
+    # Resumable, so a failure waits for a person or next month: a retry loop would hold the
+    # build lock against the nightly update.
+    assert "Restart" not in service
+    assert service["TimeoutStartSec"] == ["12h"]
+    assert service["Nice"] == ["10"]
+    assert service["IOSchedulingClass"] == ["idle"]
+    assert service["MemoryMax"] == ["4G"]
+
+
+def test_the_pages_unit_has_no_network_and_writes_only_local_data() -> None:
+    # It parses attacker-editable HTML as the user the firewall lets out on 443.
+    service = _unit(PAGES_UNIT)["Service"]
+    assert service["PrivateNetwork"] == ["true"]
+    assert service["RestrictAddressFamilies"] == ["AF_UNIX"]
+    assert service["ReadWritePaths"] == ["/var/lib/wiki-mirror"]
+    assert service["ProtectSystem"] == ["strict"]
+    assert "EnvironmentFile" not in service  # it holds no credentials
+
+
+def test_the_pages_unit_cannot_read_either_credential_file_of_its_user() -> None:
+    # It writes a file served on the LAN: a flaw in the parser must find no secret to put in it.
+    enterprise = MirrorConfig.model_fields["enterprise_env_file"].default
+    embedding = _unit(EMBED_UNIT)["Service"]["EnvironmentFile"][0].removeprefix("-")
+    assert {f"-{enterprise}", f"-{embedding}"} <= set(_hidden(PAGES_UNIT))
+
+
+def _hidden(name: str) -> list[str]:
+    """Every path a unit's InaccessiblePaths= lines name, in order."""
+    return " ".join(_unit(name)["Service"]["InaccessiblePaths"]).split()
+
+
+def test_the_pages_unit_can_reach_no_socket_of_the_fetcher_the_resolver_or_the_bus() -> None:
+    # PrivateNetwork= does not isolate a Unix socket that has a path.
+    notify = MirrorConfig.model_fields["media_socket"].default.parent
+    wanted = {f"-{notify}", "-/run/systemd/resolve", "-/run/dbus"}
+    assert wanted <= set(_hidden(PAGES_UNIT))
+
+
+def test_the_pages_unit_keeps_the_embed_units_hardening() -> None:
+    embed, pages = _unit(EMBED_UNIT)["Service"], _unit(PAGES_UNIT)["Service"]
+    for key in _HARDENING:
+        assert pages[key] == embed[key], key
+
+
+def test_the_pages_unit_asserts_the_nas_mount_like_the_build() -> None:
+    mount = _unit(BUILD_UNIT)["Unit"]["AssertPathIsMountPoint"]
+    assert _unit(PAGES_UNIT)["Unit"]["AssertPathIsMountPoint"] == mount
+
+
+def test_the_pages_unit_has_no_timer_and_nothing_enables_it() -> None:
+    assert "Install" not in _unit(PAGES_UNIT)
+    assert not (UNITS / "wiki-mirror-pages.timer").exists()
+
+
+# -- the reader's image fetcher ----------------------------------------------------------------
+
+
+def test_the_media_unit_runs_the_fetcher_as_its_own_user_in_the_shared_group() -> None:
+    service = _unit(MEDIA_UNIT)["Service"]
+    assert service["Type"] == ["simple"]
+    assert service["User"] == ["wikimirror-media"]
+    assert service["Group"] == ["wikimirror"]
+    assert service["UMask"] == ["0027"]
+    assert service["ExecStart"] == ["/opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror media"]
+    assert service["Restart"] == ["on-failure"]
+    assert service["RestartSec"] == ["30"]
+    assert service["RestartPreventExitStatus"] == ["2"]
+    assert service["MemoryMax"] == ["512M"]
+    assert service["Nice"] == ["10"]
+
+
+def test_the_media_unit_makes_the_sockets_directory_for_its_group_alone() -> None:
+    service = _unit(MEDIA_UNIT)["Service"]
+    assert service["RuntimeDirectory"] == ["wiki-mirror-media"]
+    assert service["RuntimeDirectoryMode"] == ["0750"]
+    # The program's default socket is in that directory.
+    default = MirrorConfig.model_fields["media_socket"].default
+    assert default.parent == Path("/run") / service["RuntimeDirectory"][0]
+
+
+def test_the_media_unit_is_skipped_where_the_installer_has_made_no_cache_directory() -> None:
+    # The nightly update copies the file to boxes with neither the directory nor the user.
+    unit = _unit(MEDIA_UNIT)
+    assert unit["Unit"]["ConditionPathIsDirectory"] == ["/var/lib/wiki-mirror/media"]
+    assert unit["Service"]["ReadWritePaths"] == ["/var/lib/wiki-mirror/media"]
+
+
+def test_the_media_unit_hides_the_build_lock_the_articles_and_qdrant() -> None:
+    # A flock needs only a read descriptor, so a lock the fetcher can open it can hold.
+    data = MirrorConfig.model_fields["data_dir"].default
+    assert _hidden(MEDIA_UNIT) == [
+        f"-{data / 'state'}",  # state/build.lock is in here
+        f"-{data / 'articles'}",
+        f"-{data / 'qdrant'}",
+    ]
+
+
+def test_the_media_unit_sees_only_the_settings_file_of_the_settings_directory() -> None:
+    # A tmpfs of its own: the key hashes are not there, a rename over them changes nothing, and
+    # the lock `wiki-mirror key` takes on the directory is out of reach.
+    service = _unit(MEDIA_UNIT)["Service"]
+    directory = DEFAULT_CONFIG_PATH.parent
+    assert MirrorConfig.model_fields["clients_file"].default.parent == directory
+    assert service["TemporaryFileSystem"] == [f"{directory}:ro"]
+    assert service["BindReadOnlyPaths"] == [f"-{DEFAULT_CONFIG_PATH}"]
+    assert "BindPaths" not in service
+
+
+def test_the_media_unit_keeps_its_socket_directory_across_restarts() -> None:
+    # The pages unit masks it; a directory made again would not be masked in a running pass.
+    assert _unit(MEDIA_UNIT)["Service"]["RuntimeDirectoryPreserve"] == ["yes"]
+
+
+def test_the_media_unit_hides_nothing_the_fetcher_opens() -> None:
+    cache = Path(_unit(MEDIA_UNIT)["Service"]["ReadWritePaths"][0])
+    socket_dir = MirrorConfig.model_fields["media_socket"].default.parent
+    hidden = [Path(entry.removeprefix("-")) for entry in _hidden(MEDIA_UNIT)]
+    for needed in (cache, socket_dir, DEFAULT_CONFIG_PATH):
+        assert not [path for path in hidden if needed.is_relative_to(path)], needed
+
+
+def test_the_media_unit_is_hardened_holds_no_key_and_can_be_enabled() -> None:
+    embed, unit = _unit(EMBED_UNIT)["Service"], _unit(MEDIA_UNIT)
+    service = unit["Service"]
+    for key in _HARDENING:
+        assert service[key] == embed[key], key
+    assert service["RestrictAddressFamilies"] == ["AF_INET AF_INET6 AF_UNIX"]
+    assert "EnvironmentFile" not in service
+    assert unit["Install"]["WantedBy"] == ["multi-user.target"]
 
 
 MAINTAIN_UNIT = "wiki-mirror-maintain.service"
@@ -370,20 +634,19 @@ def test_the_final_output_refusals_are_counted_and_the_log_comes_first() -> None
 
 
 def test_the_services_that_must_never_dial_out_are_counted_and_refused() -> None:
-    lines = [line for line in _chain("output") if '"service_refused"' in line]
+    counted = [line for line in _chain("output") if '"service_refused"' in line]
+    lines = [line for line in counted if '"wikimirror", "qdrant"' in line]
     assert len(lines) == 2
-    assert all('"wikimirror", "qdrant"' in line and " reject " in f" {line} " for line in lines)
-    assert not any(line.endswith("drop") for line in lines)
+    assert all(" reject " in f" {line} " for line in lines)
+    assert not any(line.endswith("drop") for line in counted)
+    assert len(counted) == 4, "the other two are the image fetcher's, on loopback"
 
 
 def test_the_services_refusals_are_logged_before_they_are_refused() -> None:
     output = _chain("output")
-    counted = [i for i, line in enumerate(output) if 'counter name "service_refused"' in line]
-    logged = [
-        i
-        for i, line in enumerate(output)
-        if '"wikimirror", "qdrant"' in line and "log prefix" in line and "limit rate" in line
-    ]
+    services = [i for i, line in enumerate(output) if '"wikimirror", "qdrant"' in line]
+    counted = [i for i in services if 'counter name "service_refused"' in output[i]]
+    logged = [i for i in services if "log prefix" in output[i] and "limit rate" in output[i]]
     assert len(logged) == 1
     assert logged[0] < min(counted)
 
@@ -624,13 +887,109 @@ def test_the_firewall_is_checked_as_a_whole_before_it_is_applied() -> None:
 def test_every_user_the_ruleset_names_is_one_the_installer_checks_for() -> None:
     named = set(re.findall(r'skuid (?:\{ )?((?:"[^"]+"(?:, )?)+)', "\n".join(_uncommented(NFT))))
     users = {user for group in named for user in re.findall(r'"([^"]+)"', group)}
-    assert users == {"root", "_apt", "wikimirror", "wikimirror-sync", "qdrant"}
+    assert users == {
+        "root", "_apt", "wikimirror", "wikimirror-sync", "wikimirror-media", "qdrant",
+    }  # fmt: skip
     installer = (DEPLOY / "install.sh").read_text(encoding="utf-8")
     check = re.search(r"for user in (.*?); do\n\s+id ", installer)
     assert check is not None, "the installer's user-exists check moved"
     checked = set(check.group(1).replace('"$API_USER"', "wikimirror").replace(
-        '"$SYNC_USER"', "wikimirror-sync").replace('"$QDRANT_USER"', "qdrant").split())
+        '"$SYNC_USER"', "wikimirror-sync").replace('"$MEDIA_USER"', "wikimirror-media").replace(
+        '"$QDRANT_USER"', "qdrant").split())
     assert users == checked, "an unknown name fails the whole ruleset load at boot"
+
+
+# -- the image fetcher's egress ---------------------------------------------------------------
+
+#: The IPv4 prefixes of the "Public IPs" table of wikitech's IP_and_AS_allocations (page edited
+#: 2026-12-17): six whole, and the upper half of 185.15.56.0/22, whose lower half holds Cloud
+#: Services. A change here is a change to who the fetcher may reach: a security change.
+WIKIMEDIA_PREFIXES = {
+    "185.15.58.0/23", "91.198.174.0/24", "195.200.68.0/24", "193.46.90.0/24",
+    "198.35.26.0/23", "208.80.152.0/22", "103.102.166.0/24",
+}  # fmt: skip
+MEDIA_RULE = (
+    'meta nfproto ipv4 meta skuid "wikimirror-media" ip daddr @wikimedia_media '
+    "tcp dport 443 accept"
+)
+
+
+def _wikimedia_elements() -> list[str]:
+    """The prefixes the `wikimedia_media` set lists, after checking it is an IPv4 interval set."""
+    declared = re.search(r"set wikimedia_media \{(.*?)\n    \}", NFT, re.S)
+    assert declared is not None, "the set moved"
+    body = "\n".join(_uncommented(declared.group(1)))
+    assert "type ipv4_addr" in body
+    assert "flags interval" in body
+    elements = re.search(r"elements = \{([^}]*)\}", body)
+    assert elements is not None, body
+    return [element.strip() for element in elements.group(1).split(",")]
+
+
+def test_the_wikimedia_set_holds_exactly_the_listed_ipv4_prefixes() -> None:
+    assert sorted(_wikimedia_elements()) == sorted(WIKIMEDIA_PREFIXES)
+
+
+def test_the_wikimedia_set_covers_no_cloud_services_address() -> None:
+    # Anyone with a Wikimedia Cloud account can run a server in there.
+    cloud = ipaddress.ip_network("185.15.56.0/23")
+    assert not [p for p in _wikimedia_elements() if ipaddress.ip_network(p).overlaps(cloud)]
+
+
+def test_the_image_fetcher_is_admitted_by_one_rule_to_wikimedia_on_443_and_nothing_wider() -> None:
+    accepts = [line for line in _chain("output") if line.endswith("accept")]
+    assert [line for line in accepts if "wikimirror-media" in line] == [MEDIA_RULE]
+    # And the set serves that rule alone: no other user inherits the fetcher's destinations.
+    assert [line for line in _uncommented(NFT) if "@wikimedia_media" in line] == [MEDIA_RULE]
+
+
+def test_the_image_fetcher_is_refused_everything_on_loopback_but_port_53() -> None:
+    # Qdrant has no authentication, and loopback is otherwise open to every user. An exception
+    # for one port, not a list of refused ones, so a service that appears later is covered.
+    output = _chain("output")
+    match = 'meta skuid "wikimirror-media" oifname "lo" th dport != 53'
+    rules = [line for line in output if "wikimirror-media" in line and 'oifname "lo"' in line]
+    assert rules == [
+        f"{match} limit rate 10/minute burst 5 packets log prefix "
+        '"wiki-mirror-service-refused: " level warn',
+        f'{match} meta l4proto tcp counter name "service_refused" reject with tcp reset',
+        f'{match} counter name "service_refused" reject with icmpx type admin-prohibited',
+    ]
+    assert output.index(rules[-1]) < output.index('oifname "lo" accept')
+
+
+def test_the_image_fetcher_is_not_one_of_the_services_that_are_refused_everything() -> None:
+    # Off the box it has its one accept; its only refusals of its own are the loopback ones.
+    output = _chain("output")
+    shared = [line for line in output if '"wikimirror", "qdrant"' in line]
+    assert len(shared) == 3
+    assert not [line for line in shared if "wikimirror-media" in line]
+    own = [line for line in output if "wikimirror-media" in line and "reject" in line]
+    assert all('oifname "lo"' in line for line in own)
+
+
+def test_the_image_fetchers_rule_comes_after_the_service_refusals_and_the_dns_rules() -> None:
+    # It is a generic accept like the others: nothing above the refusals may be added for it, and
+    # it is read after the lookup rules it depends on.
+    output = _chain("output")
+    at = output.index(MEDIA_RULE)
+    assert at > max(_service_refusals(output))
+    dns = [i for i, line in enumerate(output) if re.search(r"dport (\{ )?53\b", line)]
+    assert len(dns) == 2
+    assert at > max(dns)
+
+
+def test_the_shipped_settings_example_offers_the_media_settings_with_the_codes_values() -> None:
+    text = (DEPLOY / "mirror.yaml").read_text(encoding="utf-8")
+    cap = re.search(r"^# media_cache_gb: (\d+)\s", text, re.M)
+    assert cap is not None
+    assert int(cap.group(1)) == MirrorConfig.model_fields["media_cache_gb"].default
+    line = re.search(r"^# media_contact: null\s+# e\.g\. (\S+) or (\S+)$", text, re.M)
+    assert line is not None
+    for example in line.groups():
+        assert MirrorConfig(media_contact=example).media_contact == example
+    # Where the socket is is not an operator's choice: the unit makes that directory.
+    assert "media_socket" not in text
 
 
 # -- the dependencies are pinned, complete and installed from wheels --------------------------
@@ -790,14 +1149,16 @@ def test_every_shipped_unit_is_installed_and_the_update_timer_is_opt_in() -> Non
     assert declared is not None, "the installer's UNITS array moved"
     installed = set(declared.group(1).split())
     assert installed == {unit.name for unit in UNITS.glob("wiki-mirror*")}
-    # What is always enabled and started: the services and the monthly build and maintenance
-    # timers, not the update timer, which is added only on --auto-update or when it is already
-    # enabled (test_install_repo_and_updates.py runs both ways).
+    # What is always enabled and started: the services (the image fetcher among them) and the
+    # monthly build and maintenance timers, not the update timer, which is added only on
+    # --auto-update or when it is already enabled (test_install_repo_and_updates.py runs both
+    # ways).
     always = re.search(r"local to_enable=\((.*?)\)", installer)
     assert always is not None, "the installer's enable list moved"
     assert set(always.group(1).split()) == {
         "wiki-mirror-qdrant.service",
         "wiki-mirror.service",
+        "wiki-mirror-media.service",
         "wiki-mirror-build.timer",
         "wiki-mirror-maintain.timer",
     }

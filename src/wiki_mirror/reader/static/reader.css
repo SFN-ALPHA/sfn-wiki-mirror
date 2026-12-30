@@ -3,11 +3,14 @@
  *
  * How it fits: linked by reader/templates/base.html and the sign-in page, served by
  * reader.pages at /reader/static/reader.css.
- * Design pointer: docs/ROADMAP.md "The reader".
+ * Design pointer: docs/ROADMAP.md "The reader" and "Phase 2: real pages".
  *
- * Constraints: no web font, image or external URL (the Content-Security-Policy allows only this
- * origin, and nothing may leave the network). The file is reachable without signing in. Every
- * colour is a custom property, so a theme is a change of properties and nothing else.
+ * Constraints: no web font, image or external URL (the stylesheet is allowed only from this
+ * origin, and it must not make a browser ask anyone else for anything). The file is reachable
+ * without signing in. Every colour is a custom property, so a theme is a change of properties and
+ * nothing else. The rules for cleaned articles (the classes are Wikipedia's, kept by
+ * wiki_mirror.pagehtml; Wikipedia's own stylesheets are not copied) are all scoped under
+ * .wm-page, so that article content cannot borrow or disturb the reader's own furniture.
  */
 
 :root {
@@ -26,6 +29,13 @@
   --focus: #3366cc;
   --error-bg: #fee7e6;
   --error-border: #b32424;
+  /* For cleaned articles. */
+  --missing: #bf3c2c;
+  --yes-bg: #d5fdd5;
+  --no-bg: #ffe0e0;
+  --partial-bg: #fdfdd5;
+  --target-bg: #eaf3ff;
+  --image-bg: transparent;
 }
 
 /* The dark set is written twice: once to follow the system, unless the page asks for light, and
@@ -47,6 +57,13 @@
     --focus: #88a3e8;
     --error-bg: #3c1a18;
     --error-border: #fd7865;
+    --missing: #fd7865;
+    --yes-bg: #14351c;
+    --no-bg: #3c1a18;
+    --partial-bg: #36320f;
+    --target-bg: #1b2a44;
+    /* Much of Wikipedia's line art is black on transparent: it needs a light ground. */
+    --image-bg: #eaecf0;
   }
 }
 
@@ -66,6 +83,12 @@
   --focus: #88a3e8;
   --error-bg: #3c1a18;
   --error-border: #fd7865;
+  --missing: #fd7865;
+  --yes-bg: #14351c;
+  --no-bg: #3c1a18;
+  --partial-bg: #36320f;
+  --target-bg: #1b2a44;
+  --image-bg: #eaecf0;
 }
 
 *,
@@ -566,6 +589,724 @@ button:hover {
   padding: 0.3em 0.6em;
 }
 
+/* Cleaned article pages (templates/page.html) */
+
+/* Article content stays inside this box. Markup that pagehtml allows can be scaled or positioned
+   (MathML attributes, `nowrap` text, a wide image), and it must never extend over the reader's
+   header, where an invisible oversized link could take clicks meant for the search box. `clip`
+   rather than a scroll container; `hidden` is for browsers without `clip`. `flow-root` keeps a
+   tall floated box inside, which `clip` alone would cut off, and `position` makes this box the
+   containing block of anything positioned within it. Wide tables and formulas scroll by their
+   own rules below. */
+.wm-page {
+  display: flow-root;
+  position: relative;
+  overflow: hidden;
+  overflow: clip;
+}
+
+.wm-page h2,
+.wm-page h3,
+.wm-page h4 {
+  /* Keeps a heading's rule from running behind a floated box. */
+  display: flow-root;
+  scroll-margin-top: 0.5em;
+}
+
+.wm-page h2 {
+  margin-top: 1.4em;
+}
+
+.wm-page ul,
+.wm-page ol {
+  margin: 0.3em 0 0.8em;
+  padding-left: 1.6em;
+}
+
+.wm-page section > ul,
+.wm-page section > ol {
+  /* Bullets beside a floated figure stay clear of it. */
+  display: flow-root;
+}
+
+.wm-page dt {
+  font-weight: bold;
+}
+
+.wm-page dd {
+  margin: 0 0 0.2em 1.6em;
+}
+
+.wm-page blockquote {
+  margin: 1em 0;
+  padding: 0 2em;
+}
+
+.wm-page pre {
+  overflow-x: auto;
+  padding: 0.6em 1em;
+  background: var(--infobox-bg);
+  border: 1px solid var(--border-subtle);
+}
+
+.wm-page sup,
+.wm-page sub {
+  line-height: 0;
+}
+
+/* Links: an article is the plain link colour; a link that leaves the reader is marked; a page
+   Wikipedia does not have is red. */
+.wm-page a.external:not(.mw-file-description)::after {
+  content: "\2197";
+  margin-left: 0.1em;
+  font-size: 0.7em;
+  vertical-align: super;
+  line-height: 0;
+}
+
+.wm-page .new {
+  color: var(--missing);
+  text-decoration: none;
+}
+
+.wm-page .mw-selflink {
+  color: var(--text);
+  font-weight: bold;
+}
+
+/* Images, figures, thumbnails and galleries */
+.wm-page img {
+  max-width: 100%;
+  height: auto;
+  vertical-align: middle;
+  background-color: var(--image-bg);
+}
+
+.wm-page .mw-image-border img,
+.wm-page .flagicon img {
+  border: 1px solid var(--border-subtle);
+}
+
+/* A figure is as wide as its image, and the caption wraps under it. */
+.wm-page figure {
+  display: table;
+  float: right;
+  clear: right;
+  max-width: 100%;
+  margin: 0.5em 0 1em 1.5em;
+  padding: 0.2em;
+  background: var(--infobox-bg);
+  border: 1px solid var(--border);
+}
+
+.wm-page figcaption {
+  display: table-caption;
+  caption-side: bottom;
+  padding: 0.3em 0.5em;
+  background: var(--infobox-bg);
+  border: 1px solid var(--border);
+  border-top: 0;
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+
+.wm-page figcaption:empty {
+  display: none;
+}
+
+/* An image with no caption is not a thumbnail: it gets no frame. */
+.wm-page figure:has(> figcaption:empty) {
+  padding: 0;
+  background: transparent;
+  border: 0;
+}
+
+.wm-page figure.mw-halign-left {
+  float: left;
+  clear: left;
+  margin: 0.5em 1.5em 1em 0;
+}
+
+.wm-page figure.mw-halign-center {
+  float: none;
+  margin: 1em auto;
+}
+
+.wm-page figure.mw-halign-none {
+  float: none;
+  margin: 1em 0;
+}
+
+.wm-page .thumb {
+  margin: 0.5em 0 1em;
+}
+
+.wm-page .tright,
+.wm-page .floatright {
+  float: right;
+  clear: right;
+  margin: 0.5em 0 1em 1.5em;
+}
+
+.wm-page .tleft,
+.wm-page .floatleft {
+  float: left;
+  clear: left;
+  margin: 0.5em 1.5em 1em 0;
+}
+
+.wm-page .tnone,
+.wm-page .floatnone {
+  float: none;
+}
+
+.wm-page .thumbinner {
+  max-width: 24em;
+  padding: 0.2em;
+  background: var(--infobox-bg);
+  border: 1px solid var(--border);
+}
+
+.wm-page .thumbcaption,
+.wm-page .theader,
+.wm-page .gallerytext {
+  padding: 0.3em 0.5em;
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+
+.wm-page .theader,
+.wm-page .gallerycaption {
+  text-align: center;
+  font-weight: bold;
+}
+
+.wm-page .trow {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.2em;
+}
+
+.wm-page ul.gallery {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5em;
+  padding: 0;
+  list-style: none;
+  clear: both;
+}
+
+.wm-page .gallerycaption {
+  flex-basis: 100%;
+}
+
+.wm-page .gallerybox {
+  flex: 0 1 14em;
+  text-align: center;
+  background: var(--infobox-bg);
+  border: 1px solid var(--border);
+}
+
+.wm-page .gallerybox .thumb {
+  margin: 0.4em;
+}
+
+/* Infoboxes (the box itself is styled with the text view's, above) */
+.wm-page .infobox th,
+.wm-page .infobox td {
+  line-height: 1.45;
+}
+
+.wm-page .infobox-above,
+.wm-page .infobox-title,
+.wm-page .infobox-header,
+.wm-page .infobox-subheader,
+.wm-page .infobox-image,
+.wm-page .infobox-full-data,
+.wm-page .infobox-below {
+  text-align: center;
+}
+
+.wm-page .infobox-above,
+.wm-page .infobox-title {
+  font-size: 1.15em;
+  font-weight: bold;
+}
+
+.wm-page .infobox-above,
+.wm-page .infobox-header {
+  background: var(--header-cell-bg);
+}
+
+.wm-page .infobox-caption,
+.wm-page .ib-settlement-caption {
+  font-size: 0.9em;
+}
+
+/* A figure in an infobox is centred in its cell; floated, it squeezed the caption that follows
+   it into the few pixels beside it (a settlement's map, seen on a December record). */
+.wm-page :is(.infobox, .sidebar) figure {
+  float: none;
+  margin: 0.3em auto;
+}
+
+.wm-page .infobox .infobox,
+.wm-page .infobox-subbox {
+  float: none;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+}
+
+/* Tables. A wide one scrolls inside itself: `.wm-page` cuts off what sticks out of it. Message
+   and side boxes are left as tables, which wrap their text. `:where` keeps this rule weak, so
+   that a floated table keeps its own margins. */
+.wm-page :where(table.wikitable, section > table:not(.infobox, .sidebar, .side-box,
+    .succession-box, .ambox, .ombox, .tmbox, .fmbox, .cmbox, .imbox, .mbox-small,
+    .mbox-small-left)) {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 1em 0;
+}
+
+.wm-page table.wikitable {
+  border: 0;
+}
+
+.wm-page .wikitable th {
+  background: var(--header-cell-bg);
+  text-align: center;
+}
+
+.wm-page .plainrowheaders th[scope="row"] {
+  font-weight: normal;
+  text-align: left;
+}
+
+.wm-page .table-yes,
+.wm-page .table-yes2 {
+  background: var(--yes-bg);
+}
+
+.wm-page .table-no,
+.wm-page .table-no2 {
+  background: var(--no-bg);
+}
+
+.wm-page .table-partial,
+.wm-page .table-pending {
+  background: var(--partial-bg);
+}
+
+.wm-page .table-na,
+.wm-page .table-unknown {
+  background: var(--header-cell-bg);
+  color: var(--muted);
+}
+
+.wm-page .clade td {
+  padding: 0 0.3em;
+}
+
+.wm-page .clade-label {
+  border-left: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+  text-align: center;
+}
+
+.wm-page .clade-slabel {
+  border-left: 1px solid var(--border-strong);
+}
+
+/* Alignment. A table's or a row's reaches its cells, and a cell's own wins over both. */
+.wm-page .wm-ta-left {
+  text-align: left;
+}
+
+.wm-page .wm-ta-center,
+.wm-page .center {
+  text-align: center;
+}
+
+.wm-page .wm-ta-right {
+  text-align: right;
+}
+
+.wm-page table.wm-ta-left :is(th, td) {
+  text-align: left;
+}
+
+.wm-page table.wm-ta-center :is(th, td) {
+  text-align: center;
+}
+
+.wm-page table.wm-ta-right :is(th, td) {
+  text-align: right;
+}
+
+.wm-page tr.wm-ta-left > :is(th, td) {
+  text-align: left;
+}
+
+.wm-page tr.wm-ta-center > :is(th, td) {
+  text-align: center;
+}
+
+.wm-page tr.wm-ta-right > :is(th, td) {
+  text-align: right;
+}
+
+.wm-page tr > :is(th, td).wm-ta-left {
+  text-align: left;
+}
+
+.wm-page tr > :is(th, td).wm-ta-center {
+  text-align: center;
+}
+
+.wm-page tr > :is(th, td).wm-ta-right {
+  text-align: right;
+}
+
+/* Notes, message boxes and side boxes */
+.wm-page .hatnote {
+  margin-bottom: 0.5em;
+  padding-left: 1.6em;
+  font-style: italic;
+}
+
+.wm-page :is(.ambox, .ombox, .tmbox, .fmbox, .cmbox, .imbox, .dmbox) {
+  width: 85%;
+  margin: 0.5em auto;
+  background: var(--infobox-bg);
+  border: 1px solid var(--border);
+  border-left: 0.6em solid var(--link);
+  font-size: 0.875rem;
+}
+
+.wm-page .dmbox {
+  padding: 0.5em 0.8em;
+}
+
+.wm-page .ambox-delete,
+.wm-page .ambox-speedy {
+  border-left-color: var(--error-border);
+}
+
+.wm-page .mbox-image {
+  padding: 0.3em 0 0.3em 0.6em;
+  text-align: center;
+}
+
+.wm-page .mbox-text {
+  padding: 0.3em 0.8em;
+}
+
+.wm-page .mbox-empty-cell {
+  width: 0;
+}
+
+.wm-page :is(.mbox-small, .mbox-small-left) {
+  float: right;
+  clear: right;
+  width: 18em;
+  margin: 0.3em 0 1em 1em;
+}
+
+.wm-page .mbox-small-left {
+  float: left;
+  clear: left;
+  margin: 0.3em 1em 1em 0;
+}
+
+.wm-page :is(.sidebar, .side-box, .quotebox, .portalbox, .portalright) {
+  float: right;
+  clear: right;
+  width: 18em;
+  margin: 0.5em 0 1em 1.5em;
+  padding: 0.3em;
+  background: var(--infobox-bg);
+  border: 1px solid var(--border);
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+
+.wm-page .side-box-left,
+.wm-page .portalleft {
+  float: left;
+  clear: left;
+  margin: 0.5em 1.5em 1em 0;
+}
+
+.wm-page .side-box-flex,
+.wm-page .portalbox-entry {
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+}
+
+.wm-page ul.portalbox {
+  list-style: none;
+}
+
+.wm-page .sidebar :is(th, td) {
+  padding: 0.15em 0.3em;
+  text-align: center;
+}
+
+.wm-page :is(.sidebar-title, .sidebar-heading, .sidebar-list-title) {
+  font-weight: bold;
+}
+
+.wm-page .sidebar-title {
+  font-size: 1.15em;
+}
+
+.wm-page .quotebox {
+  width: 22em;
+  padding: 0.6em 1em;
+}
+
+.wm-page .quotebox-title {
+  text-align: center;
+  font-weight: bold;
+}
+
+.wm-page .templatequotecite {
+  padding-left: 1.6em;
+  font-size: 0.85rem;
+}
+
+.wm-page .asbox {
+  margin: 1.5em 0 0.5em;
+  font-style: italic;
+}
+
+/* References */
+.wm-page .reference,
+.wm-page .mw-ref {
+  font-size: 0.75em;
+  white-space: nowrap;
+}
+
+.wm-page :is(.reflist, .references, .refbegin, .references-small) {
+  font-size: 0.85rem;
+}
+
+.wm-page .references li {
+  break-inside: avoid;
+}
+
+.wm-page .mw-references-columns .references,
+.wm-page .reflist-columns .references,
+.wm-page .refbegin-columns ul,
+.wm-page .div-col {
+  column-width: 22em;
+  column-gap: 2em;
+}
+
+.wm-page .div-col li {
+  break-inside: avoid;
+}
+
+.wm-page .refbegin-hanging-indents li {
+  padding-left: 1.6em;
+  text-indent: -1.6em;
+  list-style: none;
+}
+
+.wm-page :is(li, sup, span, cite):target {
+  background-color: var(--target-bg);
+}
+
+/* Lists laid out in a line, and lists without bullets */
+.wm-page .hlist :is(dl, ol, ul),
+.wm-page :is(dl, ol, ul).hlist {
+  display: inline;
+  margin: 0;
+  padding: 0;
+}
+
+.wm-page .hlist :is(li, dt, dd) {
+  display: inline;
+  margin: 0;
+}
+
+.wm-page .hlist :is(li, dd):not(:last-child)::after {
+  content: " \00b7  ";
+  font-weight: bold;
+}
+
+.wm-page .hlist dt::after {
+  content: ": ";
+}
+
+.wm-page .hlist li li:first-child::before {
+  content: " (";
+}
+
+.wm-page .hlist li li:last-child::after {
+  content: ") ";
+}
+
+.wm-page .plainlist :is(ol, ul),
+.wm-page :is(ol, ul).plainlist {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* Navigation boxes, folded: a quiet box whose summary is its title. */
+.wm-page details.wm-navbox {
+  clear: both;
+  margin: 1em 0 0;
+  border: 1px solid var(--border);
+  font-size: 0.85rem;
+}
+
+.wm-page details.wm-navbox > summary {
+  padding: 0.3em 0.6em;
+  background: var(--header-cell-bg);
+  font-weight: bold;
+  text-align: center;
+  cursor: pointer;
+}
+
+.wm-page .navbox {
+  overflow-x: auto;
+  padding: 0.2em;
+}
+
+.wm-page .navbox-inner {
+  width: 100%;
+}
+
+.wm-page :is(.navbox-title, .navbox-abovebelow) {
+  background: var(--header-cell-bg);
+  text-align: center;
+}
+
+.wm-page .navbox-group {
+  padding: 0.2em 0.6em;
+  background: var(--infobox-bg);
+  font-weight: bold;
+  text-align: right;
+}
+
+.wm-page .navbox-list {
+  padding: 0.2em 0.6em;
+}
+
+/* Text */
+.wm-page .nowrap,
+.wm-page .nowraplinks a {
+  white-space: nowrap;
+}
+
+.wm-page .wrap {
+  white-space: normal;
+}
+
+.wm-page .nobold {
+  font-weight: normal;
+}
+
+.wm-page .noitalic {
+  font-style: normal;
+}
+
+.wm-page .smallcaps {
+  font-variant: small-caps;
+}
+
+.wm-page .IPA {
+  font-family: "Gentium Plus", "Charis SIL", "Doulos SIL", "DejaVu Sans", serif;
+}
+
+.wm-page .IPA-label-small {
+  font-size: 0.85em;
+}
+
+/* The colour itself was a `style` attribute, which is not kept: the key is an outlined box. */
+.wm-page .legend-color {
+  display: inline-block;
+  min-width: 1.25em;
+  border: 1px solid var(--border-strong);
+  text-align: center;
+}
+
+.wm-page .poem {
+  margin: 0.5em 0 1em 1.6em;
+}
+
+.wm-page .texhtml {
+  font-family: "Nimbus Roman No9 L", "Times New Roman", Times, serif;
+  font-size: 1.1em;
+  white-space: nowrap;
+}
+
+.wm-page .sfrac {
+  display: inline-block;
+  vertical-align: -0.5em;
+  text-align: center;
+}
+
+.wm-page .sfrac :is(.num, .den) {
+  display: block;
+  padding: 0 0.1em;
+  line-height: 1.1;
+}
+
+.wm-page .sfrac .den {
+  border-top: 1px solid;
+}
+
+/* Mathematics. The MathML is what is shown here: Wikipedia hides it behind an image the mirror
+   does not keep. */
+.wm-page .mwe-math-mathml-a11y {
+  display: inline;
+}
+
+.wm-page .mwe-math-element-block {
+  display: block;
+  overflow-x: auto;
+  margin: 0.6em 0;
+}
+
+/* Wikipedia hides these with a stylesheet the mirror does not carry. */
+.wm-page .cs1-maint,
+.wm-page .cs1-hidden-error,
+.wm-page .sr-only,
+.wm-page .visualhide,
+.wm-page .infobox-hiddenrow {
+  display: none;
+}
+
+/* The images preference "No images": no image and no empty frame; a caption stays as a note. */
+.wm-images-off .wm-page img {
+  display: none;
+}
+
+.wm-images-off .wm-page figure:not(:has(figcaption:not(:empty))) {
+  display: none;
+}
+
+.wm-images-off .wm-page :is(figure, .thumbinner, .gallerybox) {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+
+.wm-images-off .wm-page figcaption {
+  border: 0;
+  background: transparent;
+}
+
 /* Search lab */
 
 .lab-form {
@@ -719,6 +1460,29 @@ main.signin {
     float: none;
     width: 100%;
     margin: 1em 0;
+  }
+
+  /* A cleaned page on a phone: one column, and any other table or formula too wide scrolls. */
+  .wm-page figure,
+  .wm-page figure.mw-halign-left,
+  .wm-page :is(.thumb, .tright, .tleft, .floatright, .floatleft, .sidebar, .side-box),
+  .wm-page :is(.quotebox, .portalbox, .mbox-small, .mbox-small-left) {
+    float: none;
+    width: auto;
+    margin: 1em auto;
+  }
+
+  .wm-page table:not(.infobox, .infobox table, .navbox-inner) {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .wm-page .mwe-math-element {
+    display: inline-block;
+    max-width: 100%;
+    overflow-x: auto;
+    vertical-align: middle;
   }
 
   main.signin {

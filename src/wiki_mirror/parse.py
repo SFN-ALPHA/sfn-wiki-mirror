@@ -4,7 +4,8 @@ The text this module produces is what the assistant reads and cites, so it is th
 the mirror where quality is the whole job. `parse_record` turns one Enterprise NDJSON
 record into an `Article`; `iter_chunk_articles` streams every record out of a downloaded chunk
 (`<chunk>.tar.gz` holding one `chunk_<n>.ndjson`). `build` runs it in worker processes and
-`store` keeps the result.
+`store` keeps the result. `iter_chunk_records` streams the records themselves, for `pagebuild`,
+which keeps the HTML rather than the text.
 
 What the text looks like (docs/DESIGN.md section 5):
 
@@ -68,7 +69,7 @@ from selectolax.lexbor import LexborHTMLParser, LexborNode
 from wiki_mirror.records import Article, text_hash
 from wiki_mirror.text.sanitize import sanitize
 
-__all__ = ["PARSER_VERSION", "iter_chunk_articles", "parse_record"]
+__all__ = ["PARSER_VERSION", "iter_chunk_articles", "iter_chunk_records", "parse_record"]
 
 logger = logging.getLogger("wiki_mirror.parse")
 
@@ -294,6 +295,92 @@ def iter_chunk_articles(path: Path) -> Iterator[Article]:
             parsed half-way would be marked done and its articles lost for the month.
     """
     kept = skipped = malformed = failed = 0
+    for line_number, line in _chunk_lines(path):
+        try:
+            record = json.loads(line)
+        except ValueError:
+            malformed += 1
+            logger.warning(
+                "skipped a malformed NDJSON line (%d so far)",
+                malformed,
+                extra={"component": "parse", "event": "malformed_line", "line": line_number},
+            )
+            continue
+        if not isinstance(record, dict):
+            malformed += 1
+            continue
+        try:
+            article = parse_record(record)
+        except Exception as exc:
+            # Deliberately broad: a parser bug on one odd page would otherwise abort ~20,000
+            # neighbours. Each skip is logged and the total is logged at the end, so a
+            # systematic failure is loud.
+            failed += 1
+            logger.warning(
+                "skipped a record the parser raised on (%s)",
+                type(exc).__name__,
+                extra={"component": "parse", "event": "record_failed", "line": line_number},
+            )
+            continue
+        if article is None:
+            skipped += 1
+            continue
+        kept += 1
+        yield article
+    logger.info(
+        "parsed a chunk: %d kept, %d skipped, %d malformed, %d failed",
+        kept,
+        skipped,
+        malformed,
+        failed,
+        extra={"component": "parse", "event": "chunk_parsed", "chunk": path.name},
+    )
+
+
+def iter_chunk_records(path: Path) -> Iterator[dict[str, object]]:
+    """Stream the decoded records of one downloaded chunk, unparsed, one line at a time.
+
+    For a stage that needs the record itself (`pagebuild`, which wants the HTML). The archive is
+    read exactly as `iter_chunk_articles` reads it.
+
+    Args:
+        path: A chunk archive, `<chunk>.tar.gz` holding one or more `.ndjson` members.
+
+    Yields:
+        Every line that decodes to a JSON object, in file order, of any namespace. Other lines
+        are skipped and counted in one warning when the archive ends.
+
+    Raises:
+        tarfile.ReadError: The file is not a tar archive.
+        EOFError: The gzip stream is truncated.
+        OSError: The file cannot be read, or the gzip stream is corrupt (`zlib.error` is raised
+            as itself). A corrupt archive is never skipped.
+    """
+    malformed = 0
+    for _, line in _chunk_lines(path):
+        try:
+            record = json.loads(line)
+        except ValueError:
+            malformed += 1
+            continue
+        if not isinstance(record, dict):
+            malformed += 1
+            continue
+        yield record
+    if malformed:
+        logger.warning(
+            "skipped %d malformed NDJSON lines",
+            malformed,
+            extra={"component": "parse", "event": "malformed_lines", "chunk": path.name},
+        )
+
+
+def _chunk_lines(path: Path) -> Iterator[tuple[int, bytes]]:
+    """The non-blank lines of a chunk's `.ndjson` members, numbered from 1 within each member.
+
+    Streams: a member is never held whole. Raises what a damaged or unreadable archive raises
+    (see `iter_chunk_articles`).
+    """
     with tarfile.open(path, "r:gz") as archive:
         for member in archive:
             if not member.isfile() or not member.name.endswith(".ndjson"):
@@ -303,55 +390,8 @@ def iter_chunk_articles(path: Path) -> Iterator[Article]:
                 continue
             with stream:
                 for line_number, line in enumerate(stream, start=1):
-                    if not line.strip():
-                        continue
-                    try:
-                        record = json.loads(line)
-                    except ValueError:
-                        malformed += 1
-                        logger.warning(
-                            "skipped a malformed NDJSON line (%d so far)",
-                            malformed,
-                            extra={
-                                "component": "parse",
-                                "event": "malformed_line",
-                                "line": line_number,
-                            },
-                        )
-                        continue
-                    if not isinstance(record, dict):
-                        malformed += 1
-                        continue
-                    try:
-                        article = parse_record(record)
-                    except Exception as exc:
-                        # Deliberately broad: a parser bug on one odd page would otherwise abort
-                        # ~20,000 neighbours. Each skip is logged and the total is logged at the
-                        # end, so a systematic failure is loud.
-                        failed += 1
-                        logger.warning(
-                            "skipped a record the parser raised on (%s)",
-                            type(exc).__name__,
-                            extra={
-                                "component": "parse",
-                                "event": "record_failed",
-                                "line": line_number,
-                            },
-                        )
-                        continue
-                    if article is None:
-                        skipped += 1
-                        continue
-                    kept += 1
-                    yield article
-    logger.info(
-        "parsed a chunk: %d kept, %d skipped, %d malformed, %d failed",
-        kept,
-        skipped,
-        malformed,
-        failed,
-        extra={"component": "parse", "event": "chunk_parsed", "chunk": path.name},
-    )
+                    if line.strip():
+                        yield line_number, line
 
 
 def html_to_text(html: str) -> str:

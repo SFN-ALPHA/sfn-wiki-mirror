@@ -143,6 +143,17 @@ class MirrorConfig(BaseModel):
     #: (`X-Priority: 3` on the reference box's router), and a person waiting on a search must
     #: not get background priority. Empty by default, which is the server's normal priority.
     query_embedding_headers: dict[str, str] = Field(default_factory=dict)
+    #: The operator's contact (an email address or a URL), sent in the image fetcher's
+    #: User-Agent: Wikimedia's User-Agent policy requires one, and an earlier sample without one
+    #: was refused with 429 (docs/ROADMAP.md, Phase 3). Unset means the fetcher is off. It is the
+    #: operator's own address: never logged, never in the statistics (see `wiki_mirror.mediacache`).
+    media_contact: str | None = None
+    #: The image cache's size cap, GB. 10,000 articles read is about 3.5 GB, so 20 is generous
+    #: (docs/ROADMAP.md, Phase 3); the copies viewed longest ago are deleted when it is full.
+    media_cache_gb: int = Field(default=20, ge=1, le=10_000)
+    #: The Unix datagram socket on which the API tells the image fetcher what was viewed. Its
+    #: directory is the fetcher unit's to make; a local socket, so no network egress for the API.
+    media_socket: Path = Path("/run/wiki-mirror-media/notify.sock")
     #: The primary bearer key. Required by `serve`; the build stages never need it.
     api_key: SecretStr | None = None
 
@@ -217,6 +228,32 @@ class MirrorConfig(BaseModel):
             if not (text.isascii() and text.isprintable()):
                 msg = "header values must be printable ASCII (no control or non-ASCII characters)"
                 raise ValueError(msg)
+        return value
+
+    @field_validator("media_contact")
+    @classmethod
+    def _media_contact_fits_a_user_agent(cls, value: str | None) -> str | None:
+        """Refuse a contact that cannot sit inside the User-Agent's parentheses.
+
+        Printable ASCII, because httpx cannot send anything else and a line break would start a
+        header of its own; no parentheses, which would end or nest the comment the contact is in.
+        The message never repeats the value: it is the operator's address.
+        """
+        if value is None:
+            return None
+        if not (
+            3 <= len(value) <= 200
+            and value.isascii()
+            and value.isprintable()
+            and value == value.strip()
+            and "(" not in value
+            and ")" not in value
+        ):
+            msg = (
+                "must be 3 to 200 printable ASCII characters, with no parentheses and no space "
+                "at either end"
+            )
+            raise ValueError(msg)
         return value
 
     @field_validator("api_key")

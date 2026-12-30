@@ -24,7 +24,11 @@ a plain start replaces either flag, and the unit's default without the file is `
 `--dry-run` and `--repair --dry-run` (the foreground plan or sweep as the sync user, the program's
 exit code passed on, no key file read, nothing started), and the refusals: a run or a build
 already going (a dry run refuses on any active state, a retry wait included), and an unknown or
-conflicting argument. The only wall clock is the child process's own, in "minutes ago".
+conflicting argument. `pages-now` is qualified over the same recorder: the start, and the refusals
+(the pages, build or embed unit active or waiting to retry, the build lock held); `embed-now` and
+`build-now` refuse in turn while a pages pass is running. The reader's two lines in `status` are
+qualified over a stub `systemctl` answering per unit and a real state file
+read by the real interpreter. The only wall clock is the child process's own, in "minutes ago".
 
 See deploy/README.md and docs/OPERATIONS.md ("The `wiki-mirror` commands").
 """
@@ -1194,6 +1198,335 @@ def test_cli_status_keeps_the_key_out_of_the_curl_arguments(installed: Installed
     _status(installed, _health_body())
     arguments = (installed.root / "stubs" / "curl.args").read_text(encoding="utf-8")
     assert _API_KEY not in arguments
+
+
+# -- `wiki-mirror pages-now`, and the logs of the reader's units --------------------------------
+
+
+def test_cli_pages_now_resets_a_failed_run_and_starts_the_pages_unit(
+    installed: Installed,
+) -> None:
+    log = _systemd_stubs(installed)
+    # No lock file yet: nothing has ever run here, and the pass itself says what is missing.
+    result = installed.run("pages-now", env=_embed_env(installed))
+    assert result.returncode == 0, result.stderr
+    assert log.read_text(encoding="utf-8").splitlines()[-2:] == [
+        "systemctl reset-failed wiki-mirror-pages.service",
+        "systemctl start --no-block wiki-mirror-pages.service",
+    ]
+    assert "wiki-mirror logs pages" in result.stdout
+    assert not (installed.root / "data" / "state" / "build.lock").exists()
+
+
+@pytest.mark.parametrize(
+    "busy", ["wiki-mirror-build.service", "wiki-mirror-embed.service", "wiki-mirror-pages.service"]
+)
+@pytest.mark.parametrize("state", ["active", "activating"])
+def test_cli_pages_now_while_a_unit_that_needs_the_lock_is_active_refuses_and_starts_nothing(
+    installed: Installed, busy: str, state: str
+) -> None:
+    # `activating` is a oneshot running its process, and also the wait between retries
+    # (auto-restart), during which a pass would take the lock the retry needs.
+    log = _by_unit_systemd_stubs(installed, active={busy: state})
+    result = installed.run("pages-now", env=_embed_env(installed))
+    assert result.returncode == 1
+    assert f"wiki-mirror logs {busy.removeprefix('wiki-mirror-').removesuffix('.service')}" in (
+        result.stderr
+    )
+    assert "start" not in log.read_text(encoding="utf-8")
+
+
+@_NEEDS_FLOCK
+@pytest.mark.parametrize("held", [True, False])
+def test_cli_pages_now_refuses_only_while_the_build_lock_is_held(
+    installed: Installed, held: bool
+) -> None:
+    log = _systemd_stubs(installed)
+    env = _embed_env(installed)
+    lock_file = Path(env["DATA_DIR"]) / "state" / "build.lock"
+    lock_file.parent.mkdir(parents=True)
+    lock_file.write_text("", encoding="utf-8")
+    descriptor = os.open(lock_file, os.O_RDWR)
+    try:
+        if held:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = installed.run("pages-now", env=env)
+    finally:
+        os.close(descriptor)
+    assert result.returncode == (1 if held else 0), result.stderr
+    assert ("the build lock is held" in result.stderr) is held
+    assert ("start" not in log.read_text(encoding="utf-8")) is held
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ("embed-now",),
+        ("embed-now", "--full"),
+        ("embed-now", "--repair"),
+        ("embed-now", "--dry-run"),
+        ("embed-now", "--repair", "--dry-run"),
+        ("build-now",),
+    ],
+)
+@pytest.mark.parametrize("state", ["active", "activating"])
+def test_cli_a_run_that_needs_the_lock_is_refused_while_a_pages_pass_is_running(
+    installed: Installed, arguments: tuple[str, ...], state: str
+) -> None:
+    # The pass holds the build lock for hours: an embed run would spend its six starts on it.
+    log = _by_unit_systemd_stubs(installed, active={"wiki-mirror-pages.service": state})
+    _runuser_stub(installed)
+    env = _embed_env(installed)
+    Path(env["DATA_DIR"]).mkdir()
+    result = installed.run(*arguments, env=env)
+    assert result.returncode == 1
+    assert "a pages pass is running - follow it with: wiki-mirror logs pages" in result.stderr
+    assert "runuser" not in result.stdout
+    assert "start" not in log.read_text(encoding="utf-8")
+    assert not Path(env["EMBED_ARGS_FILE"]).exists()
+
+
+def test_cli_build_now_with_no_pages_pass_running_starts_the_build_unit(
+    installed: Installed,
+) -> None:
+    log = _systemd_stubs(installed)
+    result = installed.run("build-now")
+    assert result.returncode == 0, result.stderr
+    assert log.read_text(encoding="utf-8").splitlines()[-1] == (
+        "systemctl start --no-block wiki-mirror-build.service"
+    )
+
+
+@pytest.mark.parametrize(
+    ("arguments", "uid", "message"),
+    [((), "1000", "needs root"), (("--full",), "0", "usage: wiki-mirror pages-now")],
+)
+def test_cli_pages_now_without_root_or_with_an_argument_starts_nothing(
+    installed: Installed, arguments: tuple[str, ...], uid: str, message: str
+) -> None:
+    log = _systemd_stubs(installed)
+    result = installed.run("pages-now", *arguments, uid=uid, env=_embed_env(installed))
+    assert result.returncode == 1
+    assert message in result.stderr
+    assert not log.exists(), "systemd was not asked anything"
+
+
+@pytest.mark.parametrize("name", ["pages", "media"])
+def test_cli_logs_of_an_idle_reader_unit_shows_its_recent_history(
+    installed: Installed, name: str
+) -> None:
+    _systemd_stubs(installed)
+    result = installed.run("logs", name)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f"journalctl -u wiki-mirror-{name}.service -n 100 --no-pager"
+
+
+@pytest.mark.parametrize("name", ["pages", "media"])
+def test_cli_logs_of_a_running_reader_unit_follows_it(installed: Installed, name: str) -> None:
+    _systemd_stubs(installed, active="active")
+    result = installed.run("logs", name)
+    assert result.stdout.strip() == f"journalctl -u wiki-mirror-{name}.service -f -n 60"
+
+
+def test_cli_names_the_new_commands_and_logs_in_its_help_and_errors(installed: Installed) -> None:
+    usage = installed.run("--help", uid="1000").stdout
+    assert "wiki-mirror pages-now" in usage
+    assert "wiki-mirror logs [api|build|embed|pages|media|maintain|qdrant]" in usage
+    assert "pages-now" in installed.run("frobnicate").stderr
+    assert "api|build|embed|pages|media|maintain|qdrant" in installed.run("logs", "x").stderr
+
+
+# -- `wiki-mirror status`: the reader's pages pass and image fetcher ----------------------------
+
+
+def _pages_state(phase: str, **fields: object) -> dict[str, object]:
+    """A `state/pages.json` as `pagebuild` writes it."""
+    state: dict[str, object] = {
+        "snapshot_date": "2026-10-01",
+        "phase": phase,
+        "chunks_total": 435,
+        "chunks_done": 120,
+        "pages": 2000000,
+        "cleaner_version": 1,
+        "error": "",
+        "updated_at": "2026-10-03T01:00:00Z",
+    }
+    return {**state, **fields}
+
+
+def _reader_status(
+    installed: Installed,
+    *,
+    state: dict[str, object] | str | None = None,
+    held: bool = False,
+    pages_active: str = "inactive",
+    pages_result: str = "success",
+    pages_load: str = "loaded",
+    media_active: str = "inactive",
+    media_load: str = "loaded",
+) -> str:
+    """Run `status` with the reader's units answering as given; return stdout.
+
+    Args:
+        installed: The scratch box.
+        state: The pages state file (a string is written as it is); None leaves no file.
+        held: Hold the build lock from this process for the length of the run.
+        pages_active: `systemctl is-active` of the pages unit.
+        pages_result: Its `Result`.
+        pages_load: Its `LoadState`.
+        media_active: `systemctl is-active` of the image fetcher's unit.
+        media_load: Its `LoadState`.
+    """
+    _status_box(installed, _health_body())
+    _executable(
+        installed.root / "stubs" / "systemctl",
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        '  is-active) case "$2" in\n'
+        f"    wiki-mirror-pages.service) echo {pages_active} ;;\n"
+        f"    wiki-mirror-media.service) echo {media_active} ;;\n"
+        "    wiki-mirror-build.service) echo inactive ;;\n"
+        "    *) echo active ;; esac ;;\n"
+        '  show) case "$2:$4" in\n'
+        f"    wiki-mirror-pages.service:LoadState) echo {pages_load} ;;\n"
+        f"    wiki-mirror-pages.service:Result) echo {pages_result} ;;\n"
+        f"    wiki-mirror-media.service:LoadState) echo {media_load} ;;\n"
+        "    *) echo ;; esac ;;\n"
+        "  is-enabled) echo disabled ;;\n"
+        "esac\n",
+    )
+    directory = installed.root / "data" / "state"
+    directory.mkdir(parents=True)
+    if state is not None:
+        text = state if isinstance(state, str) else json.dumps(state)
+        (directory / "pages.json").write_text(text, encoding="utf-8")
+    lock_file = directory / "build.lock"
+    lock_file.write_text("", encoding="utf-8")
+    descriptor = os.open(lock_file, os.O_RDWR)
+    try:
+        if held:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = installed.run("status", env={"DATA_DIR": str(installed.root / "data")})
+    finally:
+        os.close(descriptor)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def _unit_line(out: str, unit: str) -> str:
+    """The one line of `status` that names `unit`, without its indent."""
+    (line,) = [line for line in out.splitlines() if f"wiki-mirror-{unit}.service" in line]
+    return " ".join(line.split())
+
+
+def test_cli_status_a_complete_pages_pass_shows_its_snapshot_and_counts(
+    installed: Installed,
+) -> None:
+    out = _reader_status(installed, state=_pages_state("complete", chunks_done=435))
+    assert _unit_line(out, "pages") == (
+        "+ wiki-mirror-pages.service complete: snapshot 2026-10-01, 435 of 435 chunks, "
+        "2000000 pages"
+    )
+
+
+def test_cli_status_a_running_pages_pass_shows_how_far_it_is(installed: Installed) -> None:
+    out = _reader_status(installed, state=_pages_state("running"), pages_active="activating")
+    assert _unit_line(out, "pages") == (
+        "! wiki-mirror-pages.service RUNNING: snapshot 2026-10-01, 120 of 435 chunks, "
+        "2000000 pages (wiki-mirror logs pages)"
+    )
+
+
+def test_cli_status_a_pages_pass_that_has_written_no_state_yet_is_running(
+    installed: Installed,
+) -> None:
+    out = _reader_status(installed, pages_active="activating")
+    assert _unit_line(out, "pages") == (
+        "! wiki-mirror-pages.service RUNNING (wiki-mirror logs pages)"
+    )
+
+
+def test_cli_status_a_failed_pages_pass_shows_both_reasons(installed: Installed) -> None:
+    state = _pages_state("failed", error="BuildError: 1 of 315 chunks failed")
+    out = _reader_status(installed, state=state, pages_result="exit-code")
+    assert _unit_line(out, "pages") == (
+        "! wiki-mirror-pages.service last run FAILED (exit-code; BuildError: 1 of 315 chunks "
+        "failed) - wiki-mirror logs pages"
+    )
+
+
+def test_cli_status_a_pages_unit_that_failed_before_writing_any_state_is_failed(
+    installed: Installed,
+) -> None:
+    # The NAS not mounted, or the kernel killed it: systemd knows, the state file does not.
+    out = _reader_status(installed, pages_result="oom-kill")
+    assert "last run FAILED (oom-kill)" in _unit_line(out, "pages")
+
+
+@_NEEDS_FLOCK
+@pytest.mark.parametrize(
+    ("held", "expected"),
+    [
+        (False, "stopped part way (snapshot 2026-10-01, 120 of 435 chunks, 2000000 pages)"),
+        (True, "state says running (snapshot 2026-10-01, 120 of 435 chunks, 2000000 pages)"),
+    ],
+)
+def test_cli_status_a_state_left_running_by_an_idle_unit_is_judged_by_the_build_lock(
+    installed: Installed, held: bool, expected: str
+) -> None:
+    out = _reader_status(installed, state=_pages_state("running"), held=held)
+    assert expected in _unit_line(out, "pages")
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        (None, "no pages pass yet - wiki-mirror pages-now"),
+        ("{not json", "the pages state file is unreadable"),
+    ],
+)
+def test_cli_status_without_a_readable_pages_state_says_so(
+    installed: Installed, state: str | None, expected: str
+) -> None:
+    assert expected in _unit_line(_reader_status(installed, state=state), "pages")
+
+
+def test_cli_status_when_the_state_cannot_be_read_at_all_claims_nothing(
+    installed: Installed,
+) -> None:
+    # A package older than the script (a rolled-back update) has no `pagebuild` to import.
+    _status_box(installed, _health_body())
+    _executable(
+        installed.app / ".venv" / "bin" / "python",
+        '#!/bin/sh\ncase "$*" in *pagebuild*) exit 1 ;; esac\n'
+        f'exec "{sys.executable}" "$@"\n',
+    )
+    result = installed.run("status", env={"DATA_DIR": str(installed.root / "data")})
+    assert result.returncode == 0, result.stderr
+    assert "wiki-mirror-pages.service" in result.stdout
+    assert "no pages pass yet" not in result.stdout
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("active", "load", "expected"),
+    [
+        ("active", "loaded", "+ wiki-mirror-media.service active"),
+        ("inactive", "loaded", "wiki-mirror-media.service inactive"),
+        ("inactive", "not-found", "wiki-mirror-media.service not installed"),
+        ("failed", "loaded", "! wiki-mirror-media.service failed - wiki-mirror logs media"),
+    ],
+)
+def test_cli_status_shows_the_image_fetchers_unit(
+    installed: Installed, active: str, load: str, expected: str
+) -> None:
+    out = _reader_status(installed, media_active=active, media_load=load)
+    assert _unit_line(out, "media") == expected
+
+
+def test_cli_status_a_pages_unit_that_is_not_installed_says_so(installed: Installed) -> None:
+    out = _reader_status(installed, pages_load="not-found")
+    assert _unit_line(out, "pages") == "wiki-mirror-pages.service not installed"
 
 
 # -- `wiki-mirror search` ----------------------------------------------------------------------

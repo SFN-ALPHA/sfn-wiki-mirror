@@ -15,7 +15,8 @@
 #                     can stop the run is checked BEFORE the 15-25 minute Python build, not after it.
 #   2. Packages       git, nftables, sqlite3, zstd, and (only if Python must be built) the
 #                     compiler and -dev libraries.
-#   3. Users, dirs    wikimirror (API), wikimirror-sync (build jobs), qdrant; the directory contract.
+#   3. Users, dirs    wikimirror (API), wikimirror-sync (build jobs), wikimirror-media (image
+#                     fetcher), qdrant; the directory contract.
 #   4. Deploy key     only when the repository is fetched over SSH (git@github.com:path or
 #                     ssh://git@github.com/path; GitHub is the only SSH host supported), which is
 #                     for mirroring a private fork: verified registered on GitHub (never
@@ -34,7 +35,8 @@
 #                     The API's own key for the embedding server (EMBEDDING_API_KEY in mirror.env)
 #                     is the operator's to add, never written or touched here; the installer only
 #                     says when an embedding server is named and that line is missing.
-#   9. Units          the systemd units installed; qdrant + API + the monthly build timer + the
+#   9. Units          the systemd units installed; qdrant + API + the image fetcher (which stays
+#                     inactive until media_contact is set) + the monthly build timer + the
 #                     15-minute maintenance timer enabled. The nightly update timer (02:20 local
 #                     time) is enabled only with --auto-update, or when it already is (a re-run
 #                     never turns it off).
@@ -44,7 +46,8 @@
 #                     new one removed) if it does not, so the next boot never loads a ruleset
 #                     that failed its check.
 #  11. Operator CLI   /usr/local/bin/wiki-mirror and /usr/sbin/wiki-mirror.
-#  12. Verify         Qdrant and the API answer; the firewall admits and refuses what it should.
+#  12. Verify         Qdrant and the API answer; the image fetcher's user and directory exist; the
+#                     firewall admits and refuses what it should.
 #
 # **Per-site settings.** The firewall names the LAN and, optionally, an embedding server and its
 # port, which differ at every site, so they are not in the repository: they live in
@@ -78,6 +81,8 @@
 #   * The API's key for the embedding server (EMBEDDING_API_KEY in mirror.env). The operator
 #     issues it on the embedding server, a separate one from the bulk run's, and adds the line;
 #     the installer never writes, rewrites or prints it.
+#   * The contact address Wikimedia asks for (media_contact in mirror.yaml). It is the
+#     operator's own; until it is set, no image is fetched.
 #   * The first build. `wiki-mirror build-now` is the operator's call: it downloads about 150 GB and runs
 #     for hours.
 #
@@ -129,6 +134,7 @@ SITE_OWNER_GID="${SITE_OWNER_GID:-0}"
 # The lowest-privilege identities the services run as (docs/DESIGN.md section 6).
 API_USER=wikimirror
 SYNC_USER=wikimirror-sync
+MEDIA_USER=wikimirror-media
 QDRANT_USER=qdrant
 SHARED_GROUP=wikimirror
 
@@ -1054,8 +1060,9 @@ ensure_group() {
     run groupadd --system "$1"
 }
 
-# A login-less system account. The two wikimirror accounts share the primary group `wikimirror`, which
-# is what lets the API read what the build user writes without either being root.
+# A login-less system account. The three wikimirror accounts share the primary group
+# `wikimirror`, which is what lets the API read what the build user and the image fetcher write
+# without any of them being root.
 ensure_user() {
     local user="$1" group="$2"
     if id "$user" >/dev/null 2>&1; then
@@ -1075,6 +1082,9 @@ setup_users_and_dirs() {
     ensure_group "$SHARED_GROUP"
     ensure_user "$API_USER" "$SHARED_GROUP"
     ensure_user "$SYNC_USER" "$SHARED_GROUP"
+    # The image fetcher's own user, because the firewall tells identities apart by user: it alone
+    # gets the rule for Wikimedia's networks. Before the firewall step, which names it.
+    ensure_user "$MEDIA_USER" "$SHARED_GROUP"
     # Qdrant's own user and group: a compromise of a parse job (wikimirror-sync) must not be able
     # to write the index directly, and Qdrant gets no network egress at all.
     if ! id "$QDRANT_USER" >/dev/null 2>&1; then
@@ -1090,6 +1100,9 @@ setup_users_and_dirs() {
     ensure_dir 2751 "$SYNC_USER" "$SHARED_GROUP" "$DATA_DIR"
     ensure_dir 2750 "$SYNC_USER" "$SHARED_GROUP" "$DATA_DIR/articles"
     ensure_dir 2750 "$SYNC_USER" "$SHARED_GROUP" "$DATA_DIR/state"
+    # The image cache: written by the fetcher alone, read by the API through group wikimirror.
+    # Its parent is not the fetcher's to write, so the fetcher cannot replace the directory.
+    ensure_dir 2750 "$MEDIA_USER" "$SHARED_GROUP" "$DATA_DIR/media"
     local sub
     for sub in "" /storage /snapshots /tmp; do
         ensure_dir 0700 "$QDRANT_USER" "$QDRANT_USER" "$DATA_DIR/qdrant$sub"
@@ -1443,6 +1456,7 @@ install_config() {
 UNITS=(wiki-mirror-qdrant.service wiki-mirror.service
        wiki-mirror-build.service wiki-mirror-build.timer
        wiki-mirror-embed.service
+       wiki-mirror-pages.service wiki-mirror-media.service
        wiki-mirror-maintain.service wiki-mirror-maintain.timer
        wiki-mirror-update.service wiki-mirror-update.timer)
 
@@ -1467,10 +1481,15 @@ install_units() {
         skip "units"
     fi
 
-    # Qdrant, the API, the monthly build timer and the maintenance timer, always. NOT the build,
-    # embed, maintain or update services: they are started by their timers (or by the operator:
-    # `wiki-mirror build-now`, `wiki-mirror embed-now`, `wiki-mirror update`), never by this
+    # Qdrant, the API, the image fetcher, the monthly build timer and the maintenance timer,
+    # always. NOT the build, embed, pages, maintain or update services: they are started by their
+    # timers, by the unit before them, or by the operator (`wiki-mirror build-now`,
+    # `wiki-mirror embed-now`, `wiki-mirror pages-now`, `wiki-mirror update`), never by this
     # installer.
+    #
+    # The image fetcher is safe to enable on every box: with no media_contact in mirror.yaml it
+    # exits 0 at once and stays inactive, having opened no socket and no connection. An operator
+    # who sets one only has to restart it.
     #
     # The maintenance timer is on everywhere, unlike the update timer: the job only reads, resumes
     # a paused collection and applies the code's own settings, so it is safe on any box, and
@@ -1485,8 +1504,8 @@ install_units() {
     # is the state `enabled` exactly, as `wiki-mirror status` reads it: `is-enabled` also exits 0
     # for enabled-runtime, static, indirect and alias, none of which is an operator's decision to
     # follow upstream (and an enabled-runtime timer would not survive a reboot).
-    local to_enable=(wiki-mirror-qdrant.service wiki-mirror.service wiki-mirror-build.timer wiki-mirror-maintain.timer)
-    local what="qdrant, the API and the monthly build and maintenance timers"
+    local to_enable=(wiki-mirror-qdrant.service wiki-mirror.service wiki-mirror-media.service wiki-mirror-build.timer wiki-mirror-maintain.timer)
+    local what="qdrant, the API, the image fetcher and the monthly build and maintenance timers"
     if $AUTO_UPDATE || [[ "$(systemctl is-enabled wiki-mirror-update.timer 2>/dev/null || true)" == enabled ]]; then
         to_enable+=(wiki-mirror-update.timer)
         what+=" and the nightly update timer"
@@ -1678,7 +1697,7 @@ install_firewall() {
     # package itself (uid 42 on Debian), and the ruleset needs it because apt downloads as `_apt`.
     # This is the check that all of them exist.
     local user
-    for user in root _apt "$API_USER" "$SYNC_USER" "$QDRANT_USER"; do
+    for user in root _apt "$API_USER" "$SYNC_USER" "$MEDIA_USER" "$QDRANT_USER"; do
         id "$user" >/dev/null 2>&1 || $DRY_RUN || die "user $user is missing; the ruleset names it"
     done
 
@@ -1833,6 +1852,14 @@ verify() {
         REMAINING+=("Diagnose why the API is not answering (wiki-mirror logs api)")
     fi
 
+    # The image fetcher's user and cache; without the directory its unit is skipped silently.
+    if id "$MEDIA_USER" >/dev/null 2>&1 && [[ -d "$DATA_DIR/media" ]]; then
+        ok "$MEDIA_USER and $DATA_DIR/media exist (the image fetcher)"
+    else
+        warn "$MEDIA_USER or $DATA_DIR/media is missing - the image fetcher cannot run"
+        REMAINING+=("The image fetcher's user or directory is missing: run this installer again")
+    fi
+
     # The firewall, by behaviour rather than by reading the rules. Any HTTP status counts as
     # "connected"; only a refused/timed-out connection is a failure.
     if curl -sS --max-time 10 -o /dev/null https://github.com 2>/dev/null; then
@@ -1902,6 +1929,9 @@ ${BOLD}Next:${RESET}
   Update        wiki-mirror update
                 ${update_note}
   Firewall      nft list counters    (what has been refused)
+  Images        saved on this box only once media_contact is set in $CONF_DIR/mirror.yaml
+                (an email address or URL that Wikimedia can use to reach you, sent in the
+                fetcher's User-Agent as their policy asks), then: systemctl restart wiki-mirror-media
   Site values   $SITE_FILE; after editing it, run this installer again to re-render the firewall
 
   The command is linked in /usr/local/bin and /usr/sbin, so it is found from \`pct enter\` too.

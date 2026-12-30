@@ -16,7 +16,10 @@ previous file back when the check fails; a dry run reports each of these as a bl
 touches nothing; with an embedding server the API user (not only the build user) is admitted to
 that one host and port, above the refusals that cover it, and Qdrant to nothing; and the
 configuration stage mentions a missing `EMBEDDING_API_KEY` line, once, without ever writing or
-printing a key, while the verify step claims of the API user only what it probes.
+printing a key, while the verify step claims of the API user only what it probes. The image
+fetcher's user and cache directory are made before the firewall step, which will not load without
+that user, its rule is rendered with or without an embedding server, and the verify step says
+whether the user and directory exist.
 
 The installer is exercised two ways, both without root or a box: `install.sh --show-firewall`
 as a child process (the mode `update.sh` uses), and by sourcing the script and calling one
@@ -86,6 +89,11 @@ EMBEDDING_MARKER = re.compile(r"^\s*# [<>]{3} embedding-server$", re.M)
 API_USER_RULE = 'meta skuid "wikimirror" ip daddr $EMBEDDING_V4 tcp dport $EMBEDDING_PORT accept'
 BUILD_USER_RULE = (
     'meta skuid "wikimirror-sync" ip daddr $EMBEDDING_V4 tcp dport $EMBEDDING_PORT accept'
+)
+#: The image fetcher's one rule, which no site value changes.
+MEDIA_USER_RULE = (
+    'meta nfproto ipv4 meta skuid "wikimirror-media" ip daddr @wikimedia_media '
+    "tcp dport 443 accept"
 )
 
 
@@ -783,6 +791,7 @@ def nft_runner() -> list[str]:
 #: machine and nft refuses a name it cannot resolve.
 _RULESET_USERS = {
     "wikimirror-sync": "1002",
+    "wikimirror-media": "1004",
     "wikimirror": "1001",
     "qdrant": "1003",
     "_apt": "42",
@@ -795,7 +804,7 @@ def _nft_check(
 ) -> subprocess.CompletedProcess[str]:
     """Run `nft -c` on a rendered ruleset, with its users written as the numbers nft accepts."""
     numeric = re.sub(
-        r'"(wikimirror-sync|wikimirror|qdrant|_apt|root)"',
+        r'"(wikimirror-sync|wikimirror-media|wikimirror|qdrant|_apt|root)"',
         lambda match: _RULESET_USERS[match.group(1)],
         ruleset,
     )
@@ -832,6 +841,19 @@ def test_nft_check_rejects_the_embedding_rule_when_its_defines_are_missing(
     result = _nft_check(nft_runner, broken, tmp_path)
     assert result.returncode != 0
     assert "EMBEDDING_V4" in result.stderr
+
+
+@pytest.mark.parametrize("settings", [VALID, NO_EMBEDDING], ids=["embedding", "no-embedding"])
+def test_show_firewall_admits_the_image_fetcher_with_and_without_an_embedding_server(
+    site: Site, settings: str
+) -> None:
+    site.write(settings)
+    result = site.run("--show-firewall")
+    assert result.returncode == 0, result.stderr
+    lines = [line.strip() for line in result.stdout.splitlines()]
+    assert lines.count(MEDIA_USER_RULE) == 1
+    assert "set wikimedia_media {" in lines
+    assert not PLACEHOLDER.search(result.stdout)
 
 
 def _render(site: Site, template: Path, settings: str) -> subprocess.CompletedProcess[str]:
@@ -1332,11 +1354,11 @@ def test_install_firewall_dry_run_with_a_blocked_site_file_renders_nothing(site:
 
 # -- the firewall stage for real, against stubbed nft and systemctl ---------------------------
 
-#: Stubs first on PATH. `id` finds every user (the box's users do not exist here), `nft` and
-#: `systemctl` log their arguments (and `nft -c` can be told to fail), and `install` drops the
-#: -o/-g that only root may use and runs the real one.
+#: Stubs first on PATH. `id` finds every user (the box's users do not exist here) but the one in
+#: STUB_MISSING_USER, `nft` and `systemctl` log their arguments (and `nft -c` can be told to
+#: fail), and `install` drops the -o/-g that only root may use and runs the real one.
 _STUBS = {
-    "id": "#!/bin/sh\nexit 0\n",
+    "id": '#!/bin/sh\n[ "$1" = "${STUB_MISSING_USER:-}" ] && exit 1\nexit 0\n',
     "nft": (
         '#!/bin/sh\necho "nft $*" >> "$STUB_LOG"\n'
         'if [ "$1" = "-c" ] && [ "${STUB_NFT_CHECK_EXIT:-0}" != 0 ]; then\n'
@@ -1390,6 +1412,17 @@ def test_install_firewall_installs_the_rendering_checks_the_whole_ruleset_then_a
         "systemctl enable --quiet nftables.service",
     ]
     assert stat.S_IMODE(site.installed.stat().st_mode) == 0o644
+
+
+def test_install_firewall_without_the_image_fetchers_user_writes_and_loads_nothing(
+    site: Site,
+) -> None:
+    # nft refuses the whole file over one unknown name, which at boot would leave no ruleset.
+    result = _apply_firewall(site, STUB_MISSING_USER="wikimirror-media")
+    assert result.returncode == 1
+    assert "user wikimirror-media is missing" in result.stderr
+    assert not site.installed.exists()
+    assert site.calls() == []
 
 
 def _backup(site: Site) -> Path:
@@ -1762,8 +1795,9 @@ def test_install_config_an_embedding_url_in_any_ordinary_spelling_is_noticed(
 
 
 #: Stubs for `verify`: curl and runuser answer and log; the API user's probes are refused
-#: (exit 22) unless STUB_API_REACHES is set.
+#: (exit 22) unless STUB_API_REACHES is set, and `id` is the one above.
 _VERIFY_STUBS = {
+    "id": _STUBS["id"],
     "curl": '#!/bin/sh\necho "curl $*" >> "$STUB_LOG"\nexit 0\n',
     "runuser": (
         '#!/bin/sh\necho "runuser $*" >> "$STUB_LOG"\n'
@@ -1817,6 +1851,83 @@ def test_verify_still_warns_when_the_api_user_reaches_the_internet(site: Site) -
     result = _verify(site, embedding=True, STUB_API_REACHES="1")
     assert "wikimirror REACHED the internet" in result.stdout
     assert "is refused outbound connections" not in result.stdout
+
+
+def test_verify_says_the_image_fetchers_user_and_directory_exist(site: Site) -> None:
+    data = site.root / "data"
+    (data / "media").mkdir(parents=True)
+    result = _verify(site, embedding=True, DATA_DIR=str(data))
+    assert result.returncode == 0, result.stderr
+    assert f"wikimirror-media and {data}/media exist" in result.stdout
+
+
+@pytest.mark.parametrize("missing", ["user", "directory"])
+def test_verify_without_the_image_fetchers_user_or_directory_warns(
+    site: Site, missing: str
+) -> None:
+    data = site.root / "data"
+    data.mkdir()
+    env = {"DATA_DIR": str(data)}
+    if missing == "user":
+        (data / "media").mkdir()
+        env["STUB_MISSING_USER"] = "wikimirror-media"
+    result = _verify(site, embedding=True, **env)
+    assert result.returncode == 0, result.stderr
+    assert f"wikimirror-media or {data}/media is missing" in result.stdout
+    assert "media exist" not in result.stdout
+
+
+# -- the image fetcher's user and directory ---------------------------------------------------
+
+
+def _dry_run_users(site: Site) -> subprocess.CompletedProcess[str]:
+    """Plan the users-and-directories step on a box with none of the accounts yet."""
+    stubs = site.root / "stubs"
+    stubs.mkdir(exist_ok=True)
+    for name, body in (("id", "#!/bin/sh\nexit 1\n"), ("getent", "#!/bin/sh\nexit 2\n")):
+        (stubs / name).write_text(body, encoding="utf-8")
+        (stubs / name).chmod(0o755)
+    return site.call(
+        "DRY_RUN=true; setup_users_and_dirs",
+        PATH=f"{stubs}:{os.environ['PATH']}",
+        DATA_DIR=str(site.root / "data"),
+    )
+
+
+def test_setup_users_dry_run_creates_the_image_fetchers_user_in_the_shared_group(
+    site: Site,
+) -> None:
+    result = _dry_run_users(site)
+    assert result.returncode == 0, result.stderr
+    assert (
+        "would run: useradd --system --gid wikimirror --no-create-home --home-dir /nonexistent "
+        "--shell /usr/sbin/nologin wikimirror-media\n"
+    ) in result.stdout
+
+
+def test_setup_users_dry_run_gives_the_image_cache_to_the_fetcher_and_its_group_to_read(
+    site: Site,
+) -> None:
+    result = _dry_run_users(site)
+    cache = site.root / "data" / "media"
+    assert f"would run: install -d -o wikimirror-media -g wikimirror {cache}\n" in result.stdout
+    assert f"would run: chmod 2750 {cache}\n" in result.stdout
+    assert not cache.exists(), "a dry run makes nothing"
+
+
+def test_main_makes_the_users_before_the_units_and_the_firewall_that_name_them(
+    site: Site,
+) -> None:
+    steps = (
+        "preflight install_packages setup_users_and_dirs verify_deploy_key build_python "
+        "clone_checkout setup_venv install_qdrant install_config install_units install_firewall "
+        "install_cli verify summary"
+    )
+    result = site.call(f'for s in {steps}; do eval "$s() {{ echo step:$s; }}"; done; main')
+    assert result.returncode == 0, result.stderr
+    ran = [line for line in result.stdout.splitlines() if line.startswith("step:")]
+    users = ran.index("step:setup_users_and_dirs")
+    assert users < ran.index("step:install_units") < ran.index("step:install_firewall")
 
 
 # -- usage ------------------------------------------------------------------------------------

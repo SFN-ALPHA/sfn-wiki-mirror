@@ -1,8 +1,9 @@
 """A browser's reader preferences, kept in a cookie so that nothing is written on the box.
 
-How it fits: `reader.pages` reads them for every page it renders (`read_prefs`), and the settings
-form saves them (`prefs_from_form`, `set_prefs_cookie`); `templates/base.html` turns theme and
-text size into attributes the stylesheet keys on.
+How it fits: `reader.pages` reads them for every page it renders and every image it answers
+(`read_prefs`), and the settings form saves them (`prefs_from_form`, `set_prefs_cookie`);
+`templates/base.html` turns theme, text size and "no images" into attributes and a class the
+stylesheet keys on.
 
 Design pointer: docs/ROADMAP.md "The reader".
 
@@ -30,6 +31,7 @@ from wiki_mirror.search import SEARCH_MODES
 
 __all__ = [
     "AUTO_MODE",
+    "IMAGE_CHOICES",
     "PREFS_COOKIE",
     "READER_MODES",
     "RESULT_COUNTS",
@@ -51,7 +53,7 @@ _MAX_AGE: Final = 365 * 24 * 60 * 60
 #: The longest cookie value read. An encoded `Prefs` is under 100 characters.
 _MAX_VALUE_CHARS: Final = 256
 
-#: The most fields read from the cookie; `Prefs` has four.
+#: The most fields read from the cookie; `Prefs` has five.
 _MAX_FIELDS: Final = 8
 
 #: `auto` follows the system's light or dark setting.
@@ -64,6 +66,9 @@ RESULT_COUNTS: Final = (10, 20)
 AUTO_MODE: Final = "auto"
 #: Every search method the reader accepts, in a URL or a preference.
 READER_MODES: Final = (AUTO_MODE, *SEARCH_MODES)
+#: Where an article's images may come from: the box's copies and Wikimedia for the rest (`on`),
+#: the box's copies only (`local`), or nowhere (`off`) (docs/ROADMAP.md, "Phase 3: images").
+IMAGE_CHOICES: Final = ("on", "local", "off")
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +81,8 @@ class Prefs:
     mode: str = AUTO_MODE
     #: Results on a search page.
     results: int = 20
+    #: One of `IMAGE_CHOICES`.
+    images: str = "on"
 
 
 def prefs_from_form(fields: Mapping[str, str]) -> Prefs:
@@ -88,12 +95,14 @@ def prefs_from_form(fields: Mapping[str, str]) -> Prefs:
     theme = fields.get("theme", "")
     text_size = fields.get("text_size", "")
     mode = fields.get("mode", "")
+    images = fields.get("images", "")
     results = {str(count): count for count in RESULT_COUNTS}
     return Prefs(
         theme=theme if theme in THEMES else default.theme,
         text_size=text_size if text_size in TEXT_SIZES else default.text_size,
         mode=mode if mode in READER_MODES else default.mode,
         results=results.get(fields.get("results", ""), default.results),
+        images=images if images in IMAGE_CHOICES else default.images,
     )
 
 

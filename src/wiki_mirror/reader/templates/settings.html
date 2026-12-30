@@ -1,13 +1,15 @@
 {#
-Settings: this browser's preferences, the mirror's status, and the tools.
+Settings: this browser's preferences, the mirror's status, article pages, images and the tools.
 
-How it fits: rendered by `reader.pages` for GET /reader/settings with `choices` (the four
+How it fits: rendered by `reader.pages` for GET /reader/settings with `choices` (the five
 preferences and their options), `status` (a selection of the health report) and `semantic` (the
-semantic index's state from it); the last two are None when the report failed. The preferences
-form posts back to the same path; sign-out is `reader.auth`'s.
+semantic index's state from it), both None when the report failed, `pages` (the served
+snapshot's article pages and the pass that builds them) and `images` (the image fetcher's
+statistics). The forms post to `reader.pages`; sign-out is `reader.auth`'s.
 Design pointer: docs/ROADMAP.md "The reader".
 
-Constraints: the status values are shown as text only; the report is never dumped whole.
+Constraints: the status values are shown as text only; the report is never dumped whole. The
+statistics are counts: no page names an image or an article.
 -#}
 {% extends "base.html" %}
 {% block title %}Settings{% endblock %}
@@ -106,11 +108,65 @@ Constraints: the status values are shown as text only; the report is never dumpe
   </section>
 
   <section>
+    <h2>Article pages</h2>
+    <p>{{ pages.pages }}</p>
+    {% if pages.pass_state %}
+    <dl class="status">
+      <dt>Pages pass</dt>
+      <dd>{{ pages.pass_state }}
+        {% if pages.error %}
+        <p class="muted">{{ pages.error }}</p>
+        {% endif %}
+      </dd>
+      {% if pages.progress %}
+      <dt>Progress</dt>
+      <dd>
+        {% if pages.value is not none %}
+        <progress value="{{ pages.value }}" max="100">{{ pages.value }}%</progress>
+        {% endif %}
+        {{ pages.progress }}
+      </dd>
+      {% endif %}
+      <dt>Updated</dt>
+      <dd>{{ pages.updated }}</dd>
+    </dl>
+    {% endif %}
+  </section>
+
+  <section>
+    <h2>Images</h2>
+    <dl class="status">
+      <dt>Fetcher</dt>
+      <dd>{{ images.state }}
+        {% if images.detail %}
+        <p class="muted">{{ images.detail }}</p>
+        {% endif %}
+      </dd>
+      {% if images.cache is not none %}
+      <dt>Cache</dt>
+      <dd>
+        {% if images.cache_value is not none %}
+        <progress value="{{ images.cache_value }}" max="100">{{ images.cache_value }}%</progress>
+        {% endif %}
+        {{ images.cache }}
+      </dd>
+      {% endif %}
+      {% for label, value in images.counts %}
+      <dt>{{ label }}</dt>
+      <dd>{{ value }}</dd>
+      {% endfor %}
+    </dl>
+  </section>
+
+  <section>
     <h2>Tools</h2>
     <ul>
       <li><a href="/reader/lab">Search lab</a></li>
       <li><a href="/reader/random">Random article</a></li>
     </ul>
+    <form method="post" action="/reader/tools/recheck-images">
+      <p><button type="submit">Re-check every cached image</button></p>
+    </form>
     <form method="post" action="/reader/sign-out">
       <button type="submit">Sign out</button>
     </form>

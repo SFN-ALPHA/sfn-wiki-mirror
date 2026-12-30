@@ -27,6 +27,12 @@ paths named there: every `EmbedRefused` is exit 2 and leaves the build state alo
 `choose_mode` and through the engine; and for real: over the safety valve, the store of the
 applied snapshot gone, settings that differ), a dry run where a full run would start (2), another
 embed failure (1), and a dry run that needs no key and writes no state and no change list.
+`pages` runs under the build lock over the newest snapshot with a finished index and a complete
+article store (once with the real stage, over a hand-made chunk archive), passing over a newer
+month that was parsed but never indexed, and `status` shows its state; failure paths named
+there: no indexed snapshot, a failing pass and a held lock all exit 1 and leave `build.json`
+byte for byte. `media` takes no lock and returns the fetcher's own status (the
+fetcher is a stand-in: no loop is started).
 
 See docs/DESIGN.md section 6.
 """
@@ -40,6 +46,7 @@ import json
 import logging
 import sqlite3
 import stat
+import tarfile
 from collections.abc import Callable, Collection
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -64,14 +71,18 @@ from tests.fixtures.wiki_mirror_fakes import (
     make_config,
     make_snapshot,
     memory_client,
+    write_store,
 )
 from wiki_mirror import __main__ as cli
+from wiki_mirror import index
 from wiki_mirror.build import (
     BuildError,
     BuildLockedError,
     BuildState,
     build_lock,
+    chunk_path,
     read_build_state,
+    snapshot_dir,
     write_build_state,
 )
 from wiki_mirror.catchup import CatchUpReport, RepairReport
@@ -79,6 +90,7 @@ from wiki_mirror.embed import EmbedError, EmbedRefused, semantic_state_file
 from wiki_mirror.keys import hash_key
 from wiki_mirror.maintain import QDRANT_TIMEOUT_SECONDS, UnitReading, run_maintenance
 from wiki_mirror.maintenance_record import QdrantUnitReport, read_maintenance_record
+from wiki_mirror.pagestore import pages_path, read_page
 from wiki_mirror.records import Article, SnapshotMeta
 from wiki_mirror.serving import ServedSnapshot
 from wiki_mirror.store import store_path
@@ -811,7 +823,7 @@ def test_maintain_gives_the_qdrant_client_a_short_timeout_and_closes_it(
     assert qdrant.closed is True
 
 
-@pytest.mark.parametrize("command", ["download", "parse", "index", "build"])
+@pytest.mark.parametrize("command", ["download", "parse", "index", "build", "pages"])
 def test_every_stage_command_runs_under_the_build_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
@@ -825,7 +837,7 @@ def test_every_stage_command_runs_under_the_build_lock(
             held.append(True)
         return make_snapshot()
 
-    for stage in ("_download", "_parse", "_index"):
+    for stage in ("_download", "_parse", "_index", "_pages"):
         monkeypatch.setattr(cli, stage, probe)
     code, _, _ = _run(["--config", str(_settings(tmp_path)), command])
     assert code == 0
@@ -1598,6 +1610,256 @@ def test_status_runs_while_a_build_holds_the_lock(
         code, out, _ = _run(["--config", str(_settings(tmp_path)), "status"])
     assert code == 0
     assert json.loads(out)["build"]["phase"] == "idle"
+
+
+# -- pages: the reader's pages pass, and media: its image fetcher ---------------------------------
+
+
+def _pages_settings(tmp_path: Path) -> Path:
+    """Settings for a pages pass in this process, with the NAS under `tmp_path`."""
+    return _settings(
+        tmp_path, f"snapshot_dir: {tmp_path / 'nas'}\nparse_workers: 1\nmin_free_disk_gb: 0\n"
+    )
+
+
+def _store(tmp_path: Path, date: str, *, complete: bool = True) -> None:
+    """Leave an article store of the snapshot of `date`, as a build (or a killed parse) does."""
+    write_store(
+        make_config(tmp_path), [make_article(1, "One")], make_snapshot(date), finalize=complete
+    )
+
+
+def _indexed(tmp_path: Path, *dates: str) -> None:
+    """Leave what a build of each snapshot leaves: a complete store and a finished index state."""
+    client = memory_client()
+    for date in dates:
+        build_snapshot(
+            make_config(tmp_path), client, [make_article(1, "One")], make_snapshot(date)
+        )
+
+
+def _index_state(tmp_path: Path, tag: str, *, finished: bool) -> None:
+    """Write the index state of the collection born `tag`, as `index` serialises it."""
+    state = index._IndexState(
+        born=tag,
+        last_page_id=1,
+        passages=1,
+        over_stride=0,
+        empty=0,
+        complete=finished,
+        applied_snapshot=tag if finished else "",
+    )
+    path = index.index_state_file(tmp_path / "data", tag)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(state.as_json(), encoding="utf-8")
+
+
+def _passes(monkeypatch: pytest.MonkeyPatch, problem: Exception | None = None) -> list[str]:
+    """Replace the pages stage with a recorder of the snapshot dates it was given."""
+    dates: list[str] = []
+
+    def run_pages(config: object, snapshot: SnapshotMeta) -> Path:
+        dates.append(snapshot.date)
+        if problem is not None:
+            raise problem
+        return Path("unused")
+
+    monkeypatch.setattr(cli, "run_pages", run_pages)
+    return dates
+
+
+def _build_json(tmp_path: Path) -> Path:
+    """The build state's file."""
+    return tmp_path / "data" / "state" / "build.json"
+
+
+def test_pages_builds_the_newest_indexed_snapshots_pages_file_and_status_shows_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = str(_pages_settings(tmp_path))
+    _indexed(tmp_path, "2026-09-01", "2026-10-01")
+    snapshot = make_snapshot("2026-10-01")
+    record = {
+        "identifier": 7,
+        "name": "Seven",
+        "version": {"identifier": 70},
+        "article_body": {"html": "<p>Seven is a number.</p>"},
+    }
+    payload = (json.dumps(record) + "\n").encode()
+    directory = snapshot_dir(make_config(tmp_path, snapshot_dir=tmp_path / "nas"), snapshot)
+    directory.mkdir(parents=True)
+    with tarfile.open(chunk_path(directory, snapshot.chunk_ids[0]), "w:gz") as archive:
+        member = tarfile.TarInfo("chunk.ndjson")
+        member.size = len(payload)
+        archive.addfile(member, io.BytesIO(payload))
+    code, _, err = _run(["--config", settings, "pages"])
+    assert (code, err) == (0, "")
+    page = read_page(pages_path(tmp_path / "data", snapshot), 7)
+    assert page is not None
+    assert "Seven is a number." in page.html
+    assert not _build_json(tmp_path).exists()
+    monkeypatch.setattr(cli, "QdrantClient", lambda **_: memory_client())
+    report = json.loads(_run(["--config", settings, "status"])[1])["pages"]
+    assert (report["snapshot_date"], report["phase"]) == ("2026-10-01", "complete")
+    assert (report["chunks_done"], report["chunks_total"], report["pages"]) == (1, 1, 1)
+
+
+@pytest.mark.parametrize("state", [None, "unfinished"])
+def test_pages_passes_over_a_newer_complete_store_that_was_never_indexed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str | None
+) -> None:
+    # A build that parsed, then failed to index: its month is not the one served.
+    _indexed(tmp_path, "2026-10-01")
+    _store(tmp_path, "2026-11-01")
+    if state is not None:
+        _index_state(tmp_path, "20261101", finished=False)
+    dates = _passes(monkeypatch)
+    assert _run(["--config", str(_pages_settings(tmp_path)), "pages"])[0] == 0
+    assert dates == ["2026-10-01"]
+
+
+def test_pages_passes_over_an_indexed_snapshot_whose_store_is_not_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _indexed(tmp_path, "2026-10-01")
+    _store(tmp_path, "2026-11-01", complete=False)
+    _index_state(tmp_path, "20261101", finished=True)
+    dates = _passes(monkeypatch)
+    assert _run(["--config", str(_pages_settings(tmp_path)), "pages"])[0] == 0
+    assert dates == ["2026-10-01"]
+
+
+def test_pages_closes_the_article_store_before_the_long_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _indexed(tmp_path, "2026-10-01")
+    closed: list[bool] = []
+    real_close = cli.ArticleStore.close
+
+    def close(store: Any) -> None:
+        closed.append(True)
+        real_close(store)
+
+    def run_pages(config: object, snapshot: SnapshotMeta) -> Path:
+        assert closed == [True]
+        return Path("unused")
+
+    monkeypatch.setattr(cli.ArticleStore, "close", close)
+    monkeypatch.setattr(cli, "run_pages", run_pages)
+    assert _run(["--config", str(_pages_settings(tmp_path)), "pages"])[0] == 0
+
+
+@pytest.mark.parametrize(
+    "leftover", ["nothing", "incomplete store", "store never indexed", "index but no store"]
+)
+def test_pages_without_an_indexed_snapshot_exits_1_and_says_to_build_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leftover: str
+) -> None:
+    if leftover == "incomplete store":
+        _store(tmp_path, "2026-10-01", complete=False)
+    elif leftover == "store never indexed":
+        _store(tmp_path, "2026-10-01")
+    elif leftover == "index but no store":
+        _index_state(tmp_path, "20261001", finished=True)
+    dates = _passes(monkeypatch)
+    code, _, err = _run(["--config", str(_pages_settings(tmp_path)), "pages"])
+    assert code == 1
+    assert "no indexed snapshot to build pages for; run a build first" in err
+    assert dates == []
+    assert not _build_json(tmp_path).exists()
+
+
+@pytest.mark.parametrize(
+    "problem", [BuildError("2 of 435 chunks failed"), OSError("disk full"), RuntimeError("boom")]
+)
+def test_a_failing_pages_pass_exits_1_and_leaves_build_json_byte_identical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: Exception
+) -> None:
+    _indexed(tmp_path, "2026-10-01")
+    write_build_state(tmp_path / "data", BuildState(phase="serving", chunks_total=435))
+    before = _build_json(tmp_path).read_bytes()
+    _passes(monkeypatch, problem)
+    code, _, err = _run(["--config", str(_pages_settings(tmp_path)), "pages"])
+    assert code == 1
+    assert f"pages failed: {type(problem).__name__}" in err
+    assert _build_json(tmp_path).read_bytes() == before
+    with build_lock(tmp_path / "data"):  # the lock was let go
+        pass
+
+
+def test_pages_while_the_build_lock_is_held_exits_1_and_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _indexed(tmp_path, "2026-10-01")
+    write_build_state(tmp_path / "data", BuildState(phase="parsing", chunks_parsed=120))
+    before = _build_json(tmp_path).read_bytes()
+    dates = _passes(monkeypatch)
+    with build_lock(tmp_path / "data"):
+        code, _, err = _run(["--config", str(_pages_settings(tmp_path)), "pages"])
+    assert code == 1
+    assert "a build is already running" in err
+    assert dates == []
+    assert _build_json(tmp_path).read_bytes() == before
+    assert not (tmp_path / "data" / "state" / "pages.json").exists()
+
+
+@pytest.mark.parametrize("status", [0, 1])
+def test_media_returns_the_fetchers_status_without_holding_the_build_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    seen: list[Path] = []
+
+    def run_media(config: Any) -> int:
+        # The lock is free while the fetcher runs: a build never waits for it.
+        with build_lock(config.data_dir):
+            seen.append(config.data_dir)
+        return status
+
+    monkeypatch.setattr(cli, "run_media", run_media)
+    assert _run(["--config", str(_settings(tmp_path)), "media"])[0] == status
+    assert seen == [tmp_path / "data"]
+    assert not _build_json(tmp_path).exists()
+
+
+def test_media_starts_while_a_build_holds_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "run_media", lambda config: 0)
+    with build_lock(tmp_path / "data"):
+        code, _, err = _run(["--config", str(_settings(tmp_path)), "media"])
+    assert (code, err) == (0, "")
+
+
+def test_status_shows_where_the_pages_pass_stands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = {
+        "snapshot_date": "2026-10-01",
+        "phase": "failed",
+        "chunks_total": 435,
+        "chunks_done": 120,
+        "pages": 2_000_000,
+        "cleaner_version": 1,
+        "error": "BuildError: 1 of 315 chunks failed",
+        "updated_at": "2026-10-03T01:00:00Z",
+    }
+    path = tmp_path / "data" / "state" / "pages.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(cli, "read_build_state", FakeStateStore().read)
+    monkeypatch.setattr(cli, "QdrantClient", lambda **_: memory_client())
+    code, out, _ = _run(["--config", str(_settings(tmp_path)), "status"])
+    assert code == 0
+    assert json.loads(out)["pages"] == state
+
+
+def test_status_before_any_pages_pass_says_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "read_build_state", FakeStateStore().read)
+    monkeypatch.setattr(cli, "QdrantClient", lambda **_: memory_client())
+    report = json.loads(_run(["--config", str(_settings(tmp_path)), "status"])[1])["pages"]
+    assert (report["phase"], report["snapshot_date"], report["error"]) == ("idle", "", "")
 
 
 # -- key --------------------------------------------------------------------------------------

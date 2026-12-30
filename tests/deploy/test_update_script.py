@@ -12,8 +12,9 @@ like a running build; a build is a quiet deferral unattended and a refusal by ha
 changes `deploy/FORMAT` is held when built data exists and not otherwise; and an exit it
 did not plan still leaves a `failed` record; the firewall the checkout would produce for the
 site is compared with the installed one (through the installer's own `--show-firewall`) and only
-ever reported, never applied, and never fails the update. What systemd, pip and the real API do
-is qualified on the box.
+ever reported, never applied, and never fails the update. The image fetcher is restarted after a
+healthy update and after a rollback, and one that does not restart is noted and changes no
+outcome. What systemd, pip and the real API do is qualified on the box.
 
 See docs/DESIGN.md section 12 and docs/OPERATIONS.md ("The nightly update").
 """
@@ -63,9 +64,11 @@ _AMBIENT_GIT = frozenset({"GIT_SSH_COMMAND", "GIT_SSH", "GIT_TERMINAL_PROMPT"})
 _STUBS = {
     # `id -u` says 0 so the root check passes; anything else is the real `id`.
     "id": '#!/bin/sh\n[ "$1" = "-u" ] && echo 0 && exit 0\nexec /usr/bin/id "$@"\n',
-    # `show <unit> -p <Property> --value` answers from the environment; every call is logged.
+    # `show <unit> -p <Property> --value` answers from the environment, `try-restart` exits as
+    # told; every call is logged.
     "systemctl": (
         '#!/bin/sh\necho "systemctl $*" >> "$STUB_LOG"\n'
+        '[ "$1" = try-restart ] && exit "${STUB_TRY_RESTART_EXIT:-0}"\n'
         'if [ "$1" = show ]; then\n'
         '  case "$4" in\n'
         '    ActiveState) echo "${STUB_ACTIVE:-inactive}" ;;\n'
@@ -777,6 +780,80 @@ def test_update_rollback_that_cannot_reinstall_is_failed_with_rollback_incomplet
     assert "rollback itself was incomplete" in record["detail"]
     installs = _pip_calls(box)
     assert len(installs) == 2, "one install of the new version, one attempt at the rollback"
+
+
+# -- the image fetcher ------------------------------------------------------------------------
+
+FETCHER_UNIT = "wiki-mirror-media.service"
+FETCHER_RESTART = f"systemctl try-restart {FETCHER_UNIT}"
+API_RESTART = "systemctl restart wiki-mirror.service"
+FETCHER_NOTE = "the image fetcher did not restart"
+
+
+def _publish_with_fetcher(box: Box) -> str:
+    """A new commit on a box that has the fetcher's unit installed; return the commit's id."""
+    (box.root / "units" / FETCHER_UNIT).write_text("[Unit]\n", encoding="utf-8")
+    return box.publish({"README.md": "new\n"})
+
+
+def test_update_restarts_a_running_image_fetcher_once_the_new_version_is_healthy(
+    box: Box,
+) -> None:
+    (box.root / "units" / "wiki-mirror-pages.service").write_text("[Unit]\n", encoding="utf-8")
+    _publish_with_fetcher(box)
+    result = box.run("--unattended")
+    assert result.returncode == 0, result.stderr
+    calls = box.calls()
+    assert calls.count(FETCHER_RESTART) == 1
+    assert calls.index(API_RESTART) < calls.index(FETCHER_RESTART)
+    assert not [call for call in calls if "wiki-mirror-pages" in call], "never the pages pass"
+    assert FETCHER_NOTE not in box.record()["detail"]
+
+
+def test_update_rollback_restarts_the_image_fetcher_on_the_restored_code(box: Box) -> None:
+    _publish_with_fetcher(box)
+    result = box.run("--unattended", STUB_CURL_EXIT="22")
+    assert result.returncode == 1
+    calls = box.calls()
+    # Not for the version that never became healthy: only once the old one is back.
+    assert calls.count(FETCHER_RESTART) == 1
+    restarted = [call for call in calls if call in (API_RESTART, FETCHER_RESTART)]
+    assert restarted == [API_RESTART, API_RESTART, FETCHER_RESTART]
+    assert box.record()["outcome"] == "rolled_back"
+
+
+def test_update_an_image_fetcher_that_does_not_restart_is_noted_and_the_update_stands(
+    box: Box,
+) -> None:
+    new = _publish_with_fetcher(box)
+    result = box.run("--unattended", STUB_TRY_RESTART_EXIT="1")
+    assert result.returncode == 0, result.stderr
+    assert f"could not restart {FETCHER_UNIT}" in result.stdout
+    record = box.record()
+    assert record["outcome"] == "updated"
+    assert FETCHER_NOTE in record["detail"]
+    assert box.head() == new
+    assert box.calls().count(API_RESTART) == 1, "no rollback"
+
+
+def test_update_an_image_fetcher_that_does_not_restart_leaves_a_rollback_rolled_back(
+    box: Box,
+) -> None:
+    _publish_with_fetcher(box)
+    result = box.run("--unattended", STUB_CURL_EXIT="22", STUB_TRY_RESTART_EXIT="1")
+    assert result.returncode == 1
+    record = box.record()
+    assert record["outcome"] == "rolled_back"
+    assert "did not become healthy" in record["detail"]
+    assert FETCHER_NOTE in record["detail"]
+
+
+def test_update_on_a_box_without_the_fetchers_unit_asks_nothing_of_it(box: Box) -> None:
+    box.publish({"README.md": "new\n"})
+    result = box.run("--unattended", STUB_TRY_RESTART_EXIT="5")
+    assert result.returncode == 0, result.stderr
+    assert not [call for call in box.calls() if FETCHER_UNIT in call]
+    assert FETCHER_NOTE not in box.record()["detail"]
 
 
 # -- the firewall note ------------------------------------------------------------------------

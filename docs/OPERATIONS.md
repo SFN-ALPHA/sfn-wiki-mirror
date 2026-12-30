@@ -32,8 +32,8 @@ The reference deployment, with the example addresses above:
 | Size | 32 GB RAM (8 GB is enough for keyword search alone; with the semantic index, a monthly build was killed for memory at 16 GB on 2026-11-02, see [The monthly build](#the-monthly-build)), local NVMe disk. The maintainer's box has 24 vCPU on a host it shares with other containers. |
 | Snapshots | NFS dataset `192.168.1.40:/mnt/tank/wikipedia-mirror` (a NAS), mounted on the Proxmox host and bind-mounted at `/mnt/wikipedia` |
 | Python | 3.13, built from source by the installer (Debian 12 ships 3.11) |
-| Users | `wikimirror` (API), `wikimirror-sync` (download, parse, index), `qdrant`, `root` |
-| Services | `wiki-mirror-qdrant`, `wiki-mirror` (API), `wiki-mirror-build` (oneshot), `wiki-mirror-maintain` (oneshot), `wiki-mirror-update` (oneshot, run by its timer), `wiki-mirror-embed` (oneshot, installed but not enabled: started by `wiki-mirror embed-now` and by `OnSuccess=` of the build unit) |
+| Users | `wikimirror` (API), `wikimirror-sync` (download, parse, index), `wikimirror-media` (the reader's image fetcher), `qdrant`, `root` |
+| Services | `wiki-mirror-qdrant`, `wiki-mirror` (API), `wiki-mirror-media` (the image fetcher, off until `media_contact` is set), `wiki-mirror-build` (oneshot), `wiki-mirror-maintain` (oneshot), `wiki-mirror-update` (oneshot, run by its timer), `wiki-mirror-embed` (oneshot, installed but not enabled: started by `wiki-mirror embed-now` and by `OnSuccess=` of the build unit), `wiki-mirror-pages` (oneshot, installed but not enabled: started by `wiki-mirror pages-now` and after a catch-up) |
 | Timers | `wiki-mirror-build.timer` (monthly), `wiki-mirror-maintain.timer` (every 15 minutes, see [The maintenance job](#the-maintenance-job)), `wiki-mirror-update.timer` (nightly; opt-in, see [The nightly update](#the-nightly-update)) |
 
 ### Memory and disk guidance
@@ -47,6 +47,8 @@ Memory, with the box at 32 GB:
 | Build | `MemoryMax=5G` | `Nice=10`, idle I/O priority: a build never makes search slow. |
 | Embed | `MemoryMax=2G` | Same priorities; holds only a few windows of vectors. |
 | Maintenance job | `MemoryMax=256M` | A Python process with the Qdrant client holds about 100 MB, and runs for seconds. |
+| Pages pass | `MemoryMax=4G` | Same priorities as the build. Holds the build lock, so never beside a build. |
+| Image fetcher | `MemoryMax=512M` | One connection, one image at a time. |
 
 `systemctl status` shows a `Memory:` line that includes reclaimable page cache. A Qdrant with its semantic index
 on disk shows a large figure there on purpose: Qdrant memory-maps those files and the kernel keeps the parts in
@@ -72,6 +74,12 @@ storage holds two snapshots of about 151 GB each. Never put the store or Qdrant 
 **One figure to plan with** ([SIZING.md](SIZING.md) has the arithmetic): **250 GB of fast local disk** for the
 store, the index and the headroom a monthly build needs, plus **about 300 GB** of bulk storage for the two retained
 snapshots. On a single disk that is about 550 GB.
+
+**The web reader's extras come on top of that figure.** A pages file ([Article pages](#article-pages)) is about 60 GB
+per snapshot (an estimate from one chunk, not a measured total). It lives beside its article store in `articles/` and
+is deleted with it. A monthly build keeps the previous snapshot's store, so from the second month expect two pages
+files, about 120 GB (a third while the semantic index needs an older store). The image cache ([Images](#images)) takes up to
+`media_cache_gb` (20 GB by default).
 
 `vm.max_map_count` (a kernel setting, changeable only on the Proxmox host) may need raising before the semantic
 index (W2) is loaded: `sysctl -w vm.max_map_count=1048576` on the host.
@@ -219,7 +227,7 @@ lives in `/etc/wiki-mirror/site.env` (root:root 0644; no secret belongs in it), 
 | Key | Required | What it is | Example |
 |---|---|---|---|
 | `LAN_CIDR` | yes | The IPv4 network your clients and this box share. SSH and the API port are admitted from it, and DNS, NTP and ping go to it. It must be a private network (see below), this box must have an address inside it, and the resolver in `/etc/resolv.conf` must be inside it. | `192.168.1.0/24` |
-| `EMBEDDING_HOST` | no | IPv4 address of the embedding server, for the semantic index's embedding run and for the API's `semantic` and `hybrid` searches: an Ollama node, or the front end of an Ollama-compatible cluster ([The embedding server](#the-embedding-server)). It opens two egress rules, each for this one address and port: the only LAN host the build user (`wikimirror-sync`) may open a connection to, and the only connection of any kind the API user (`wikimirror`) may open ([Turning on semantic and hybrid search](#turning-on-semantic-and-hybrid-search)). Leave it out if you will not run the embedding or those searches, or if Ollama runs on this box (loopback is already admitted to every user). | `192.168.1.60` |
+| `EMBEDDING_HOST` | no | IPv4 address of the embedding server, for the semantic index's embedding run and for the API's `semantic` and `hybrid` searches: an Ollama node, or the front end of an Ollama-compatible cluster ([The embedding server](#the-embedding-server)). It opens two egress rules, each for this one address and port: the only LAN host the build user (`wikimirror-sync`) may open a connection to, and the only connection of any kind the API user (`wikimirror`) may open ([Turning on semantic and hybrid search](#turning-on-semantic-and-hybrid-search)). Leave it out if you will not run the embedding or those searches, or if Ollama runs on this box (loopback is already admitted to every user but the image fetcher). | `192.168.1.60` |
 | `EMBEDDING_PORT` | no | That server's TCP port (Ollama's own is 11434). Give both `EMBEDDING_HOST` and `EMBEDDING_PORT`, or neither; there is no default. | `11434` |
 
 The file is plain `KEY=value` lines, one per key, no quotes and no spaces; blank lines and whole-line `#` comments
@@ -296,12 +304,14 @@ needs the read-only deploy key described in [Private fork](#private-fork-the-dep
 It is idempotent: re-run it after a failure, a restore, a site-file edit or a template change. It checks Debian
 12/13, free disk (it warns when it is low; [SIZING.md](SIZING.md) has the figures), the site file, the snapshot
 mount and writability and the resolver (inside `LAN_CIDR`), plus the deploy key for an SSH clone; installs packages;
-creates the users and directories; builds CPython 3.13 from python.org source (checksum-verified); clones to
+creates the users and directories (among them `wikimirror-media` and `/var/lib/wiki-mirror/media`, for the reader's
+image fetcher); builds CPython 3.13 from python.org source (checksum-verified); clones to
 `/opt/wiki-mirror`; installs the package into a venv with every dependency at the exact version in
 `deploy/constraints.txt`, from wheels only (nothing compiles on the box, nothing newer arrives by
 accident); installs Qdrant 1.12.6 (checksum-verified; it leaves another version it finds in place, [Changing Qdrant's version](#changing-qdrants-version)); writes `mirror.yaml`, `qdrant.yaml`, a generated
-`WIKI_MIRROR_API_KEY` and an empty `clients.json`; installs and enables the Qdrant unit, the API and the monthly
-build timer, and installs the nightly update timer, enabling it only with `--auto-update`; renders the firewall from
+`WIKI_MIRROR_API_KEY` and an empty `clients.json`; installs and enables the Qdrant unit, the API, the image fetcher
+(which stays off until `media_contact` is set), the monthly build timer and the maintenance timer; installs the embed
+and pages units without enabling them; installs the nightly update timer, enabling it only with `--auto-update`; renders the firewall from
 the template and the site file and applies it; installs `/usr/local/bin/wiki-mirror` and `/usr/sbin/wiki-mirror`; and proves
 Qdrant, the API and the firewall by behaviour (including a fetch as apt's own user).
 
@@ -368,15 +378,20 @@ $ curl -s -o /dev/null -w '%{http_code}\n' http://<mirror-host>:8300/v1/wiki/hea
 
 | Command | What it does |
 |---|---|
-| `wiki-mirror status` | Services, the mirror's health and, when it is `degraded`, each reason as a red line; the semantic index, the search modes a search can use now and, when `semantic` and `hybrid` are off, why; the maintenance job's last run, Qdrant's restarts and memory, and any collection the job holds; the build unit, the three timers, the checkout's commit, the firewall counters. Exits non-zero if the API does not answer. |
-| `wiki-mirror build-now` | Starts the build unit in the background and returns. Resets the retry limit. Refuses if a build is running. |
-| `wiki-mirror embed-now [--dry-run\|--full\|--repair [--dry-run]]` | Brings the semantic index up to the served snapshot ([below](#the-semantic-index-w2-the-first-embedding-run)), in the background, and returns: the first run, or one that was interrupted, resumes a full embedding; after that it is a catch-up of hours ([the monthly catch-up](#the-monthly-catch-up)), which also starts by itself after each successful build, so `embed-now` is for the first run and for resuming. Always writes the unit's argument file (`EMBED_ARGS=`, `EMBED_ARGS=--full` or `EMBED_ARGS=--repair`). Resets the retry limit. Refuses if a run or a build is going. `--dry-run` plans the catch-up in the foreground and prints its counts, writing nothing; run it first. `--full` embeds every passage into a new collection (days), on purpose only. `--repair` checks every point of the semantic collection against the article store of the snapshot it reflects and fixes the ones that disagree, in place and in hours, for a collection whose point count no longer matches its state ([A point count that differs from its state](#a-point-count-that-differs-from-its-state)); `--repair --dry-run` does the same read in the foreground, writes nothing and says what is wrong. `--repair` cannot be combined with `--full`. |
-| `wiki-mirror logs [api\|build\|embed\|maintain\|qdrant]` | Follows a unit's journal (default `api`). For an idle build, embed or maintenance unit it prints the last 100 lines instead. |
+| `wiki-mirror status` | Services (with one line for the pages pass and one for the image fetcher), the mirror's health and, when it is `degraded`, each reason as a red line; the semantic index, the search modes a search can use now and, when `semantic` and `hybrid` are off, why; the maintenance job's last run, Qdrant's restarts and memory, and any collection the job holds; the build unit, the three timers, the checkout's commit, the firewall counters. Exits non-zero if the API does not answer. |
+| `wiki-mirror build-now` | Starts the build unit in the background and returns. Resets the retry limit. Refuses if a build or a pages pass is running. |
+| `wiki-mirror embed-now [--dry-run\|--full\|--repair [--dry-run]]` | Brings the semantic index up to the served snapshot ([below](#the-semantic-index-w2-the-first-embedding-run)), in the background, and returns: the first run, or one that was interrupted, resumes a full embedding; after that it is a catch-up of hours ([the monthly catch-up](#the-monthly-catch-up)), which also starts by itself after each successful build, so `embed-now` is for the first run and for resuming. Always writes the unit's argument file (`EMBED_ARGS=`, `EMBED_ARGS=--full` or `EMBED_ARGS=--repair`). Resets the retry limit. Refuses if a run, a build or a pages pass is going. `--dry-run` plans the catch-up in the foreground and prints its counts, writing nothing; run it first. `--full` embeds every passage into a new collection (days), on purpose only. `--repair` checks every point of the semantic collection against the article store of the snapshot it reflects and fixes the ones that disagree, in place and in hours, for a collection whose point count no longer matches its state ([A point count that differs from its state](#a-point-count-that-differs-from-its-state)); `--repair --dry-run` does the same read in the foreground, writes nothing and says what is wrong. `--repair` cannot be combined with `--full`. |
+| `wiki-mirror pages-now` | Starts the reader's pages pass in the background and returns ([Article pages](#article-pages)). Refuses while a pass, a build or an embedding run is going or waiting to retry, or the build lock is held. |
+| `wiki-mirror logs [api\|build\|embed\|pages\|media\|maintain\|qdrant]` | Follows a unit's journal (default `api`). For an idle build, embed, pages, media or maintenance unit it prints the last 100 lines instead. |
 | `wiki-mirror update [--accept-format-change]` | The update ([below](#the-nightly-update)). |
 | `wiki-mirror search "<query>" [limit] [--mode lexical\|semantic\|hybrid]` | A real query through the real API, default 5 results, in the keyword mode unless you ask for another. An unknown mode is refused before anything is sent. Put `--` before a query that starts with dashes. A `semantic` or `hybrid` search the service cannot serve prints its reason and exits 1 ([when a search says `semantic_unavailable`](#when-a-search-says-semantic_unavailable)); it never falls back to keywords. |
 | `wiki-mirror key add <name>` / `list` / `revoke <name>` | Agent keys ([API.md](API.md#client-keys)). |
 
-The Python entry point behind it is `python -m wiki_mirror <download|parse|index|build|embed|maintain|serve|status|key>`.
+The two status lines read, for the pages pass: `RUNNING`, `complete`, `last run FAILED`, `stopped part way` or
+`no pages pass yet`; for the fetcher, what systemd says (`active`, `inactive`, which is normal while `media_contact`
+is unset, or a failure), and `not installed` where a unit is missing.
+
+The Python entry point behind it is `python -m wiki_mirror <download|parse|index|build|embed|pages|media|maintain|serve|status|key>`.
 `download`, `parse` and `index` run one stage by hand, for resuming one that failed. Exit codes: 0 success, 1 a
 stage failed, 2 a configuration or usage error, or an `embed` that refuses to run and wants a person to decide (the
 catch-up's safety valve and the like, [the monthly catch-up](#the-monthly-catch-up); systemd does not retry 2).
@@ -395,8 +410,9 @@ graph (N of M indexed)` while Qdrant works on it, which is normal after an embed
 restarts after a failure at 0 or long ago, its memory well under its cap, and no problem lines; all three
 timers enabled (the update timer only if you chose it); a `last update` row whose outcome is `updated` or
 `current`; and **`service_refused` at 0**.
-Anything above 0 there means Qdrant tried to open an outbound connection, which it never should, or the API user
-tried one other than to the embedding server (its one permitted connection, and only on a box that names one in
+Anything above 0 there means the image fetcher tried to reach something on this box other than DNS (the check under
+[Images](#images) does that on purpose), Qdrant tried to open an outbound connection, which it never should, or the
+API user tried one other than to the embedding server (its one permitted connection, and only on a box that names one in
 `site.env`): read the kernel log on the Proxmox host (`journalctl -k | grep wiki-mirror`). The Semantic index section
 also lists the search modes a search can use now (`lexical, semantic, hybrid` once the semantic index is complete and
 of the snapshot being served) and, if `semantic` and `hybrid` are off, the reason.
@@ -411,9 +427,11 @@ $ curl -s -o /dev/null -w '%{http_code}\n' http://<mirror-host>:8300/v1/wiki/hea
 
 ## The reader
 
-Web pages for searching and reading the mirror, served by the API process on its own port. There is nothing to
-install, enable or open in the firewall: it arrives with the code, and input to :8300 from `LAN_CIDR` is already
-allowed. Routes and statuses: [API.md](API.md#the-reader). The decision: [D19](DECISIONS.md#d19).
+Web pages for searching and reading the mirror, served by the API process on its own port. The reader itself needs
+nothing installed, enabled or opened in the firewall: it arrives with the code, and input to :8300 from `LAN_CIDR` is
+already allowed. Two extras need a step: [Article pages](#article-pages) and [Images](#images). Routes and statuses:
+[API.md](API.md#the-reader). The decisions: [D19](DECISIONS.md#d19), [D21](DECISIONS.md#d21),
+[D22](DECISIONS.md#d22).
 
 **Sign a browser in.**
 
@@ -439,8 +457,9 @@ article, anything else lists results), article pages, "Random article", and:
 * **Search lab** (`/reader/lab`): one question through `lexical`, `semantic` and `hybrid` side by side, with each
   mode's latency and a marker on articles more than one mode found. Use it to see what each mode finds and misses.
 * **Settings** (`/reader/settings`): this browser's preferences (theme, text size, search method, results per
-  search); the mirror's status, reasons, snapshot, article and passage counts, search modes and, if not all modes are
-  usable, why; the semantic index (below); and sign out.
+  search, images); the mirror's status, reasons, snapshot, article and passage counts, search modes and, if not all
+  modes are usable, why; the semantic index (below); article pages; images; "Re-check every cached image"; and sign
+  out.
 
 **The semantic index on the settings page.** One section says where the semantic index stands:
 
@@ -469,8 +488,112 @@ semantic index. A browser that fixed `semantic` or `hybrid` in its settings gets
 with the reason, no results, and a link to search automatically; a fixed method is never replaced. The lab shows the
 reason in that column and still answers in the others.
 
-Article pages are built from the stored text, so they have no links, references or images. Those are planned
-([ROADMAP.md](ROADMAP.md#the-reader)).
+### Article pages
+
+An article has two views. The **page view** is the article as Wikipedia renders it, with links to local articles,
+tables, the infobox and references. It comes from a pages file of cleaned HTML, one for each snapshot
+([D21](DECISIONS.md#d21)). The **text view** is the plain text the mirror stores (what agents read): headings, lists,
+the infobox and data tables, with no links, references or images. A link under the title switches between them.
+
+**Until a pages file exists**, every article shows the text view with the line "Shown as text: this snapshot's article
+pages have not been built yet." The settings page says the same under "Article pages". No pass has run over a whole
+snapshot yet, on any box, so treat the time and size below as estimates.
+
+**The first pass is yours to start**, on the box:
+
+```bash
+# wiki-mirror pages-now
+# wiki-mirror logs pages            # follow it (chunks done, pages)
+# wiki-mirror status                # the wiki-mirror-pages.service line
+# systemctl stop wiki-mirror-pages  # stop it
+```
+
+It reads the newest indexed snapshot's chunks on the NAS, downloads nothing, and takes **about 3 hours** with five
+workers and **about 60 GB** of local disk for this snapshot's file (both estimates from one chunk; two snapshots are
+normally kept, [Memory and disk guidance](#memory-and-disk-guidance)). It refuses to start a new file without room
+for it above `min_free_disk_gb`. Pages appear in the reader when the whole pass has finished, not before; the settings
+page shows its progress.
+
+**It resumes.** A stop, a failure or a reboot keeps the chunks done; run `wiki-mirror pages-now` again. Nothing
+restarts it by itself. While it runs it holds the build lock: `build-now` and `embed-now` refuse, a monthly build
+waits and retries, and the nightly update defers.
+
+**After the first pass it runs every month by itself**, after the catch-up (build, then catch-up, then pages). From the
+moment the new snapshot is served until the pass ends, the reader shows the text view and says why. A catch-up that
+uses up its retries starts no pages pass that month; `wiki-mirror pages-now` starts it by hand.
+
+**A page is shown only when it is safe and current:** of the same revision as the stored text, and written by a cleaner
+version still served. Otherwise the text view says why.
+
+### Images
+
+Pages name their images, and the mirror holds no copies until you set it up. With the browser's images setting at its
+default, a browser loads an image the box has no copy of from Wikimedia. The image fetcher keeps copies of the images of
+the articles people read ([D22](DECISIONS.md#d22)). It has not yet run on a real box.
+
+**Turn local copies on:**
+
+1. On a box installed before the fetcher existed, run `/opt/wiki-mirror/deploy/install.sh` again. It adds the user
+   `wikimirror-media`, the directory `/var/lib/wiki-mirror/media`, the firewall rule, and enables the unit. The nightly
+   update does none of this.
+2. In `/etc/wiki-mirror/mirror.yaml` set `media_contact` to an email address or URL that Wikimedia can use to reach
+   you, for example `ops@example.org`. Their User-Agent policy asks for it. It is sent to Wikimedia with the fetcher's
+   requests and nowhere else, and never logged. It must be 3 to 200 printable ASCII characters, with no parentheses and
+   no space at either end.
+3. `systemctl restart wiki-mirror-media`
+
+**Check it**, on the box:
+
+```bash
+# getent ahostsv4 upload.wikimedia.org thumb.wikimedia.org
+# runuser -u wikimirror-media -- curl -sS --max-time 5 http://127.0.0.1:6333/healthz
+```
+
+Every address the first prints must be inside the set under [Network](#network). The second must fail at once, because
+the fetcher may not reach Qdrant; `wiki-mirror status` then shows the `service_refused` counter higher.
+
+Without a contact the unit exits at once, opens nothing and stays inactive.
+
+**Each browser chooses** on the settings page:
+
+| Images setting | The box's copy | Images the box lacks |
+|---|---|---|
+| Local copies, and Wikimedia for the rest (default) | Shown | Loaded from Wikimedia by the browser, and queued for the fetcher |
+| Local copies only | Shown | Not shown |
+| No images | Not shown | Not shown |
+
+**What Wikimedia sees.** With the default setting, the reading device's address, which images it loads, and the
+mirror's origin as referrer, never the article's address. The other two settings send nothing from the browser. The
+fetcher also sends its requests, with your contact address, from the box.
+
+**Two tools.** "Refresh this article's images" (at the foot of a page view) asks the fetcher to check that article's
+images now. "Re-check every cached image" (settings) checks every copy again, one at a time at the fetcher's usual
+pace.
+
+**The fetcher's pace and limits.** At most one request a second on one connection, no redirect followed, 20 MiB a file
+at most. A copy viewed 30 days or more after its last check is checked again. When the cache passes `media_cache_gb`,
+the copies viewed longest ago are deleted, down to 95% of the cap. SVG originals are never saved. After a 429 or 503 it
+pauses (at least a minute, at most an hour).
+
+**The statistics** on the settings page are counts since the cache was made; no image or article is named.
+
+| Line | Means |
+|---|---|
+| Fetcher | `Running`, `Paused until` a time (Wikimedia asked it to slow down), `Off` with the reason, or `Not running` (no statistics yet) |
+| Cache | Size against the cap, and the number of files |
+| Articles viewed | Article pages shown |
+| Images shown from this box / from Wikimedia | Image loads answered by a copy, or redirected |
+| Downloaded | Files and bytes fetched |
+| Re-checked / Updated / Removed upstream | Copies checked again; found changed and replaced; found deleted at Wikimedia and removed |
+| Removed to stay under the cap | Copies deleted for room |
+| Failures | Requests that failed or were refused |
+| Waiting to be fetched | The queue, held in memory: a restart forgets it, and the next view asks again |
+| Last throttled by Wikimedia | When, or `never` |
+| Last report | When the fetcher last wrote these figures. Not a heartbeat: an idle or hung fetcher writes nothing |
+
+The cache is the only trace of what was read: its files, and a private index (image names and when each was last
+viewed) that only the fetcher's user can read. An update restarts a running fetcher, so it does not stay on
+replaced code ([The nightly update](#the-nightly-update)).
 
 **In the log.** Query text, titles and keys are never written.
 
@@ -587,7 +710,7 @@ node, or an Ollama-compatible cluster behind one URL. Either way the work runs o
    * No key file is needed.
 
    **For Ollama on this box**, use `embedding_url: http://127.0.0.1:11434` and leave the embedding pair out of
-   `site.env`: the firewall already admits loopback. Do this only with a GPU. On the CPU, about 41.8M passages take weeks.
+   `site.env`: the firewall already admits loopback to every user but the image fetcher. Do this only with a GPU. On the CPU, about 41.8M passages take weeks.
 
 Ollama unloads a model after five idle minutes (`OLLAMA_KEEP_ALIVE`). A continuous run keeps it loaded. After a
 pause, the first requests wait while it loads again, which the run's retries absorb.
@@ -749,6 +872,10 @@ collection older than the keyword index and **catches it up in place**, embeddin
 ([D14](DECISIONS.md#d14); [ROADMAP.md](ROADMAP.md#the-semantic-catch-up)). A full run, a new collection of every
 passage (about two days of embedding, about three with Qdrant's search-graph build), is only the first run, the resume of an unfinished one, or `wiki-mirror embed-now --full`,
 which you ask for on purpose.
+
+The catch-up is the second step of the month (build, catch-up, pages). When it ends in success (including "nothing to
+do") or in a refusal (exit 2), its unit starts the reader's [pages pass](#article-pages), but only once a first pass
+has been run by hand.
 
 **When.** By itself, since 2026-12-03 ([D15](DECISIONS.md#d15)): `wiki-mirror-build.service` has
 `OnSuccess=wiki-mirror-embed.service`, so a build that succeeds starts the embed unit with `--catch-up-only`, which
@@ -1124,7 +1251,7 @@ purpose, in five steps; [SECURITY.md](../SECURITY.md) says what it costs.
 **Before you start**, the semantic index must be complete (`wiki-mirror status`, Semantic index: `embedding run
 complete`), and `embedding_url` in `mirror.yaml` and the pair `EMBEDDING_HOST` / `EMBEDDING_PORT` in `site.env` must
 be set as for the embedding run ([The embedding server](#the-embedding-server)). With Ollama on this box
-(`embedding_url: http://127.0.0.1:11434`) loopback is already admitted to every user, so there is no firewall step
+(`embedding_url: http://127.0.0.1:11434`) loopback is already admitted to every user but the image fetcher, so there is no firewall step
 and no key: skip steps 1 to 3.
 
 1. **Create a key of its own for the API on the embedding server.** Make it a second key, named so you can tell it
@@ -1434,6 +1561,9 @@ cap.
 
 ## The monthly build
 
+The month runs in this order: the build, then the semantic catch-up, then, once an operator has run the first one, the
+reader's [pages pass](#article-pages).
+
 `wiki-mirror-build.timer` fires on the **2nd of each month at 05:00 UTC** (plus up to an hour of random
 delay). Wikimedia Enterprise publishes on the 1st at 00:00 UTC and recommends consuming between 04:00 and 08:00
 UTC; the 2nd gives a day of margin. `Persistent=true` runs a missed build at the next boot. Check it with
@@ -1473,10 +1603,21 @@ usually find the build running and defer.
 
 Root-run, fast-forward only, from `main`. It refuses while a build runs or if the checkout has local changes,
 reinstalls the package under the pins in `constraints.txt`, syncs changed systemd units, restarts the **API** (not
-Qdrant, not a build), waits for health, and **rolls back** to the previous commit if the new one does not come
+Qdrant, not a build), waits for health, restarts a running image fetcher, and **rolls back** to the previous commit if the new one does not come
 up within 60 seconds. [The reader](#the-reader) is part of the API process, so it needs no step of its own. A firewall change in the checkout is reported, not applied (the template is rendered for your
 `site.env` first, so only a real difference is reported): apply it deliberately with
 `/opt/wiki-mirror/deploy/install.sh`. If `site.env` cannot be rendered, the update says so and carries on.
+
+**A box that only takes the update** gets the new code and unit files. It does not get the image fetcher's user,
+directory or firewall rule until `install.sh` is re-run: the fetcher's unit is skipped and the reader keeps working,
+loading images from Wikimedia once pages exist. No pages pass starts until an operator runs
+[`wiki-mirror pages-now`](#article-pages).
+
+**The image fetcher is restarted too.** After a healthy update, and after a rollback, the update runs
+`systemctl try-restart wiki-mirror-media.service`, which touches only a running fetcher. If that restart fails the
+update still succeeds: the log says `warning: could not restart wiki-mirror-media.service ...` and the update record's
+detail ends with `; the image fetcher did not restart`. The one exception is the update that first brings this step:
+it runs the old script, which restarts nothing, and no fetcher is running on such a box yet.
 
 **The automatic nightly update is opt-in** ([D4](DECISIONS.md#d4) built it; the installer leaves it off). Enable it
 with `install.sh --auto-update` or, any time, `systemctl enable --now wiki-mirror-update.timer`; turn it off with
@@ -1564,14 +1705,16 @@ caps it, and a test compares the two). Upgrade the server and the client togethe
 ## Network
 
 Input is SSH and :8300 from the site's LAN (`LAN_CIDR` in [`site.env`](#4-the-site-file)), nothing else. Output is
-per user, because the destinations cannot be listed. Replies to connections already open and loopback (Qdrant, a
-local Ollama) are admitted before any of this, to every user:
+per user, because the destinations cannot be listed. Replies to connections already open are admitted before any of
+this, and so is loopback (Qdrant, the API, a local Ollama) for every user but the image fetcher, which on loopback may
+reach only DNS (port 53):
 
 | User | May open | Why |
 |---|---|---|
 | `wikimirror` (the API) | When `site.env` names an embedding server: tcp to that one address and port, and nothing else. Without one: nothing. It is refused DNS and NTP too, so it cannot look a name up | The API embeds the question of a `semantic` or `hybrid` search itself ([D10](DECISIONS.md#d10), [Turning on semantic and hybrid search](#turning-on-semantic-and-hybrid-search)). A compromised API process can reach that one server with its key and no other host |
 | `qdrant` | Nothing, with no exception | It is reached over loopback and dials nothing |
 | `wikimirror-sync` (download, parse, index, embed, maintain) | tcp 443 to the internet, meaning anywhere except the private and shared ranges (10/8, 172.16/12, 192.168/16, 100.64/10); and, when `site.env` names an embedding server, tcp to that one address and port | The parse job handles editable web content, so it cannot reach a router or NAS admin page on the LAN (Enterprise and the S3 bucket its downloads redirect to cannot be named by address) |
+| `wikimirror-media` (the reader's image fetcher) | tcp 443 to the Wikimedia addresses listed below, and nothing else beyond DNS, NTP and LAN ping. On loopback only DNS (port 53): not Qdrant, not the API port. Those refusals count in `service_refused` | Saves the images of articles people read ([Images](#images)) |
 | `root` | tcp 80/443 anywhere (PyPI, GitHub), git-over-SSH to GitHub's published ranges (for an SSH clone), DHCP renewals (udp 68 to 67, LAN only) | Installs and updates; it parses nothing an attacker edits |
 | `_apt` | tcp 80/443 over IPv4 | `apt` fetches as its own sandbox user |
 | everyone else | DNS and NTP to the LAN resolver, ping to the LAN | Not given to `wikimirror` or `qdrant`: their refusals come first |
@@ -1580,12 +1723,21 @@ The API's rule and the build user's rule come from the same two lines in `site.e
 neither. The `wikimirror` and `qdrant` refusals sit above every other accept except that one rule, on purpose, so
 that no later rule can widen what those two may do.
 
+**The fetcher's addresses** are seven elements: `185.15.58.0/23`, `91.198.174.0/24`, `195.200.68.0/24`,
+`193.46.90.0/24`, `198.35.26.0/23`, `208.80.152.0/22` and `103.102.166.0/24`. Six are whole prefixes of Wikimedia's
+published table (wikitech, `IP and AS allocations`, page edited 2026-12-17); the first is the upper half of the
+seventh, `185.15.56.0/22`. Its lower half, `185.15.56.0/23`, holds Wikimedia Cloud Services, where anyone with an
+account can run a server, so it is left out (wikitech, `Help:Cloud VPS IP space`, edited 2026-08-20). The list is a
+tripwire: if Wikimedia moves, images stop being saved, the fetcher's failures and `out_refused` rise, and pages still
+show their images from Wikimedia in the browser.
+
 **Refused is rejected, not dropped.** Everything the output chain does not admit is refused with an immediate
 error (a TCP reset or an ICMP admin-prohibited) after being counted (`out_refused`, `service_refused`) and,
-rate-limited, logged with the prefix `wiki-mirror-egress-refused` (or `...-service-refused` for `wikimirror`
-and `qdrant`; `journalctl -k | grep service-refused` names the destination). A silent drop would turn a blocked
+rate-limited, logged with the prefix `wiki-mirror-egress-refused` (or `...-service-refused` for `wikimirror`,
+`qdrant` and the image fetcher's loopback attempts; `journalctl -k | grep service-refused` names the destination). A silent drop would turn a blocked
 connection into a hang for the whole connect timeout. Input stays a drop. **`service_refused` should stay at 0:** for
-the API user it counts any connection except the one to the embedding server, for Qdrant any at all.
+the API user it counts any connection except the one to the embedding server, for Qdrant any at all, and for the image
+fetcher any connection over loopback except to port 53.
 
 ## Alerts
 
@@ -1664,7 +1816,7 @@ is not a fault. If you want to know when it pauses or fails, add a second check 
 | Embed stops "was started with different settings (chunker / model / dimensions / text form ...)" | The embedding settings or the code changed since the collection was started, so new vectors would not mix with the old | Put the setting back (`embedding_model`, `embedding_dimensions` in `mirror.yaml`) and `wiki-mirror embed-now`, or accept the cost of starting over: delete the collection and its state file, as in the previous row. |
 | Embed logs "the checkpoint at page id N ... does not match Qdrant" | Qdrant holds fewer (or more) points than the state recorded, usually after a power loss or host crash | Nothing: the run steps its checkpoint back and re-embeds from there. See [Interruptions and resuming](#interruptions-and-resuming). Repeated every restart means Qdrant keeps losing data; check the disk and `wiki-mirror logs qdrant`. |
 | `wiki-mirror search --mode semantic` (or `hybrid`) prints `error: semantic_unavailable: <reason>` | The service cannot serve that mode and says why: no usable semantic index for the snapshot served (normal after each monthly build, until the catch-up), or the embedding server could not embed the question | The reason is one of a fixed list: [When a search says `semantic_unavailable`](#when-a-search-says-semantic_unavailable). `lexical` is unaffected. |
-| `service_refused` is above 0 in `wiki-mirror status`, after semantic search was turned on or the embedding server moved | The API user tried a connection the firewall refuses: usually `embedding_url` holds a hostname (the API cannot resolve one) or another port than `EMBEDDING_PORT`, or the ruleset was not re-applied after `site.env` changed. Anything else Qdrant or the API opens is a compromise until shown otherwise | On the Proxmox host `journalctl -k \| grep service-refused` names the destination. If it is the embedding server's address, write `embedding_url` with the address and port in `site.env` and `systemctl restart wiki-mirror`; if the rule is missing, run `install.sh` ([Turning on semantic and hybrid search](#turning-on-semantic-and-hybrid-search), step 3). If it is anywhere else, treat the API process as compromised. |
+| `service_refused` is above 0 in `wiki-mirror status`, after semantic search was turned on or the embedding server moved | The API user tried a connection the firewall refuses: usually `embedding_url` holds a hostname (the API cannot resolve one) or another port than `EMBEDDING_PORT`, or the ruleset was not re-applied after `site.env` changed. Anything else Qdrant or the API opens is a compromise until shown otherwise. The counter also counts the image fetcher's loopback attempts (port 53 aside), which the [Images](#images) check makes on purpose and nothing else should | On the Proxmox host `journalctl -k \| grep service-refused` names the destination. If it is the embedding server's address, write `embedding_url` with the address and port in `site.env` and `systemctl restart wiki-mirror`; if the rule is missing, run `install.sh` ([Turning on semantic and hybrid search](#turning-on-semantic-and-hybrid-search), step 3). If it is anywhere else, treat the API process as compromised. |
 | Build fails "not enough free disk to create ..." | Less than `min_free_disk_gb` (20) free when it went to create a store or collection | `df -h /`; free space (see "no space" below) or lower the floor in `mirror.yaml` if you judge it too high; `wiki-mirror build-now`. |
 | Parse fails "(N corrupt files deleted; download again)" | A snapshot chunk was truncated or corrupt (an interrupted download, an NFS fault) | Nothing to repair: the build deleted the bad file and its `.etag`. `wiki-mirror build-now` downloads those chunks again (they count against the monthly budget). Repeats on the same chunk point at the NAS. |
 | Parse fails "holds a different snapshot" or "is already built ... from a different chunk list" | The store of that date is finished, and Enterprise now lists different chunks for it | The build will not mix two versions. Delete that date's store (`/var/lib/wiki-mirror/articles/<identifier>_<date>.db`) only if it is not the serving or the previous one, then `wiki-mirror build-now`. |
@@ -1695,6 +1847,13 @@ is not a fault. If you want to know when it pauses or fails, add a second check 
 | Health `degraded` with "the last code update is held: a format change needs a person's decision"; health `update` says `held` ("format store=... -> ...") | The target commit changes `FORMAT` and built data exists, so restarting the API on it would serve unreadable or misaligned data until a rebuild of many hours. Nothing changed; exit 0. It stays `degraded` until a person acts, so that nobody misses it | Decide: accept it (`wiki-mirror update --accept-format-change`, then `wiki-mirror build-now`). Leaving it keeps the old code serving but the status `degraded`; a later run that finds nothing to hold (say the commit was reverted on `main`) clears it. |
 | Health `degraded` with "the last code update was rolled back", health `update` says `rolled_back`, the update unit is `failed` | The new commit installed but the API did not become healthy within 60 s, or its install or restart failed. The previous commit is back and serving | `journalctl -u wiki-mirror-update -n 80` and `journalctl -u wiki-mirror -n 50` name why. The same commit is tried again the next night (and fails again); fix it on `main`, or `systemctl disable --now wiki-mirror-update.timer` until you have. |
 | Health `degraded` with "the last code update failed"; health `update` says `failed` ("stopped unexpectedly (exit N)", "the checkout has local changes", "could not fetch from origin", "cannot fast-forward") | The update stopped before or without a clean rollback: a dirty or diverged checkout, no route to GitHub, or an unexpected shell error. Only a message saying the rollback was incomplete means the box may be in neither version | The journal line starting `update:` names it. `git -C /opt/wiki-mirror status` for a local change (commit, stash or discard it: someone edited production). If the rollback was incomplete: compare `git -C /opt/wiki-mirror log --oneline -1` with `/opt/wiki-mirror/.venv/.installed-commit`, then `wiki-mirror update` or `git reset --hard <good commit>` and the pip lines in `update.sh`. |
+| The reader says "this snapshot's article pages have not been built yet" | No pages file for the snapshot served: no first pass yet, a new snapshot whose pass has not finished, or a month whose catch-up used up its retries | `wiki-mirror status` (the pages line). If no pass is running, `wiki-mirror pages-now` ([Article pages](#article-pages)) |
+| `wiki-mirror status` says the pages pass `last run FAILED` or `stopped part way`, or the settings page says `The last pass failed` or `No progress since` | A missing chunk on the NAS, a chunk that failed, no disk room, or the unit was stopped, killed or ran past 12 hours | `wiki-mirror logs pages`, which names the cause; fix it (a missing chunk means the NAS does not hold all of the snapshot's archives), then `wiki-mirror pages-now`: chunks already done are kept. Search and health are not affected |
+| The reader says "this snapshot's article pages cannot be used and have to be built again" (a damaged file also logs `pages file unusable` in the API) | The `.pages` file is damaged, or was written by a cleaner version no longer served | `wiki-mirror pages-now` builds it again. If it says the file is already built and the reader still refuses it, delete that snapshot's `.pages` file under `/var/lib/wiki-mirror/articles` and run it again |
+| The settings page says the image fetcher is `Off` | `media_contact` is unset, or the fetcher stopped | Set `media_contact` and `systemctl restart wiki-mirror-media` ([Images](#images)) |
+| The settings page says the fetcher is `Not running` | No statistics exist: the unit has never started, or this box has not re-run `install.sh` (its directory is missing, so the unit is skipped) | `wiki-mirror status`, `wiki-mirror logs media`; run `install.sh`, then `systemctl restart wiki-mirror-media` |
+| Images are not being saved: `Failures` or `out_refused` rising, or the fetcher is `Paused` | Wikimedia's addresses changed and the firewall prefixes are out of date, or Wikimedia is throttling (429, 503) | `wiki-mirror logs media`; `journalctl -k \| grep wiki-mirror` on the Proxmox host. A pause ends by itself; a prefix change needs the firewall template updated and `install.sh` re-run ([Network](#network)). Pages still show images from Wikimedia |
+| The update record's detail (`wiki-mirror status`, `update detail`) ends with "the image fetcher did not restart"; the update log says `could not restart wiki-mirror-media.service` | The update went through, but `systemctl try-restart` of the fetcher failed, so it may still run the replaced code. Search is not affected | `systemctl restart wiki-mirror-media`; `wiki-mirror logs media` |
 | `wiki-mirror: command not found` after `pct enter <ctid>` | Only a box installed before 2026-11-29: it lacks the `/usr/sbin/wiki-mirror` link, and `pct enter` has no `/usr/local/bin` on its PATH | Run `ln -sfn /opt/wiki-mirror/deploy/wiki-mirror /usr/sbin/wiki-mirror` once, or rerun `install.sh`; otherwise the update after the one that installed this change adds it (an update runs the previous version's script). |
 | Locked out of SSH | A firewall mistake, often a `LAN_CIDR` that does not contain the machine you connect from | On the Proxmox host: `pct enter <ctid>`, then `nft flush ruleset`; fix `site.env` or the file and run `install.sh`. |
 | Whole container lost | | Recreate the container and the bind mount, rewrite `/etc/wiki-mirror/site.env` (worth keeping a copy off the box), redo the Enterprise sign-in (and the deploy key, for a private fork), run `install.sh`, then give clients their keys (a *new* primary key is generated, and the client keys must be re-issued with `wiki-mirror key add`), then `wiki-mirror build-now`. Nothing on the box is irreplaceable: the snapshot is re-downloadable and everything else rebuilds from it. |
@@ -1711,18 +1870,19 @@ dedicated, deleting the container or VM is simpler and removes the firewall too.
 
    ```bash
    # systemctl disable --now wiki-mirror-update.timer wiki-mirror-build.timer wiki-mirror-maintain.timer
-   # systemctl disable --now wiki-mirror.service wiki-mirror-build.service wiki-mirror-update.service wiki-mirror-maintain.service wiki-mirror-embed.service wiki-mirror-qdrant.service
+   # systemctl disable --now wiki-mirror.service wiki-mirror-media.service wiki-mirror-build.service wiki-mirror-update.service wiki-mirror-maintain.service wiki-mirror-embed.service wiki-mirror-pages.service wiki-mirror-qdrant.service
    ```
 
-   (`wiki-mirror-build.service`, `wiki-mirror-update.service`, `wiki-mirror-maintain.service` and
-   `wiki-mirror-embed.service` are oneshots, and the embed unit is installed but never enabled; a "not loaded" or
-   "no installation config" message for an idle one is fine.)
+   (`wiki-mirror-build.service`, `wiki-mirror-update.service`, `wiki-mirror-maintain.service`,
+   `wiki-mirror-embed.service` and `wiki-mirror-pages.service` are oneshots, and the embed and pages units are
+   installed but never enabled; a "not loaded" or "no installation config" message for an idle one is fine.)
 2. **Remove the unit files:**
 
    ```bash
    # rm /etc/systemd/system/wiki-mirror.service /etc/systemd/system/wiki-mirror-qdrant.service
    # rm /etc/systemd/system/wiki-mirror-build.service /etc/systemd/system/wiki-mirror-build.timer
-   # rm /etc/systemd/system/wiki-mirror-embed.service
+   # rm /etc/systemd/system/wiki-mirror-embed.service /etc/systemd/system/wiki-mirror-pages.service
+   # rm /etc/systemd/system/wiki-mirror-media.service
    # rm /etc/systemd/system/wiki-mirror-update.service /etc/systemd/system/wiki-mirror-update.timer
    # rm /etc/systemd/system/wiki-mirror-maintain.service /etc/systemd/system/wiki-mirror-maintain.timer
    # systemctl daemon-reload
@@ -1751,11 +1911,12 @@ dedicated, deleting the container or VM is simpler and removes the firewall too.
    ```bash
    # userdel wikimirror
    # userdel wikimirror-sync
+   # userdel wikimirror-media
    # userdel qdrant          # also removes the group qdrant, which the installer made with it
    # groupdel wikimirror
    ```
 
-   The installer created these three system users and the shared group `wikimirror`, with no home directories.
+   The installer created these four system users and the shared group `wikimirror`, with no home directories.
 6. **The downloaded snapshots** are on your storage, not in the paths above: delete `/mnt/wikipedia/snapshots`
    (about 300 GB) if you want the space back. The mount itself (the NFS or bind-mount line in `/etc/fstab`, or the
    Proxmox `mp1` entry) is yours to remove; the installer never made it.

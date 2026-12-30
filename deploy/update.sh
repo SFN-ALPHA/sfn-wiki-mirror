@@ -24,7 +24,8 @@
 # What it does, in order, stopping at the first thing that is wrong:
 #   1. `git fetch`. Nothing at the target: records "current" and stops.
 #   2. Refuses if a build is running, by the unit's state OR by the build lock
-#      (`<data_dir>/state/build.lock`, the non-blocking flock `build_lock` in build.py takes), and
+#      (`<data_dir>/state/build.lock`, the non-blocking flock `build_lock` in build.py takes, which
+#      an embedding run and a pages pass hold too), and
 #      holds that lock until it exits, so a build cannot start in the middle of a package swap.
 #      A restart mid-build is safe (the build is checkpointed) but an installed-package swap
 #      under a running parse is not worth the argument. A build that tries to start during the
@@ -44,6 +45,11 @@
 #      reinstalls it, restarts, and exits non-zero. The same happens if the run stops for any
 #      other reason between the merge and the healthy exit (a failed unit install, a signal):
 #      the exit trap rolls back, so an unattended box is never left on unchecked code.
+#   8. Restarts the image fetcher if it is running (`try-restart`), once the new version is
+#      healthy, and again after any rollback, so it does not stay on replaced code. A fetcher that
+#      does not restart is logged and noted in the record's detail; it neither fails the update
+#      nor rolls it back, since search does not depend on it. The pages pass is never restarted:
+#      it holds the build lock, so step 2 defers the update while one runs.
 #
 # The format guard. deploy/FORMAT is one line - `store=<schema> chunker=<fingerprint>
 # index=<format>` - kept equal to the code's constants by a test. A commit that changes any of
@@ -94,6 +100,10 @@ SRC_DIR="$APP_DIR/deploy"
 MIRROR_ENV="$CONF_DIR/mirror.env"
 STATE_DIR="$DATA_DIR/state"
 API_PORT=8300
+# The image fetcher, the other long-running process of the package, and what the record's detail
+# gains when it could not be restarted.
+FETCHER_UNIT=wiki-mirror-media.service
+FETCHER_NOTE="; the image fetcher did not restart"
 # Where the checkout's files are installed. Variables so a test can point them at a scratch
 # directory; on the box they are always these defaults.
 UNIT_DIR="${UNIT_DIR:-/etc/systemd/system}"
@@ -295,6 +305,20 @@ install_package() {
         && "$VENV/bin/pip" install --quiet "${PIP_PINNED[@]}" --force-reinstall --no-deps "$APP_DIR"
 }
 
+# Restart the image fetcher so it does not go on running code that has been replaced.
+# `try-restart` does nothing to a unit that is not running, which is every box without
+# media_contact. A box with no unit file is skipped without asking, so nothing depends on what
+# systemctl answers for a unit it does not know. Returns 1, after logging, if the restart failed.
+# The unit is Type=simple, so a fetcher that dies just after starting is not seen here;
+# `wiki-mirror status` shows that.
+restart_fetcher() {
+    [[ -e "$UNIT_DIR/$FETCHER_UNIT" ]] || return 0
+    if ! systemctl try-restart "$FETCHER_UNIT"; then
+        log "warning: could not restart $FETCHER_UNIT; it may still run the replaced code (wiki-mirror logs media)"
+        return 1
+    fi
+}
+
 # Restore the previous commit and its install. The outcome is `rolled_back` only if every step
 # worked; if one did not, the box may be in neither state and the record says `failed` plus why.
 rollback() {
@@ -310,6 +334,8 @@ rollback() {
     else
         ROLLBACK_NOTE="; the rollback itself was incomplete - check the box"
     fi
+    # After the verdict above: the fetcher is not part of whether the rollback worked.
+    restart_fetcher || ROLLBACK_NOTE="$ROLLBACK_NOTE$FETCHER_NOTE"
 }
 
 # Say so if the firewall the checkout would produce for this site is not the installed one. It
@@ -461,6 +487,7 @@ for _ in $(seq 1 30); do
     if api_healthy; then
         MERGED=false
         log "healthy at $(git log --oneline -1)"
+        restart_fetcher || format_note="$format_note$FETCHER_NOTE"
         record_outcome updated "healthy at $(git log --oneline -1)$format_note"
         exit 0
     fi

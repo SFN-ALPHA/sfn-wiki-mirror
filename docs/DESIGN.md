@@ -63,7 +63,10 @@ A separate LXC on a Proxmox host (hostname `wikipedia-mirror`) so that:
   address ranges, because the Enterprise API and
   the S3 bucket its downloads redirect to cannot be named by address, and the one optional embedding server; root
   gets what installs and updates need; the API user gets nothing, except a connection to that same optional
-  embedding server (and no name lookup) to embed the question of a semantic search ([D10](DECISIONS.md#d10)). The template is
+  embedding server (and no name lookup) to embed the question of a semantic search ([D10](DECISIONS.md#d10)); the
+  reader's image fetcher, a user of its own, may open tcp 443 to Wikimedia's public networks (Cloud Services' left
+  out) and no other host, and on loopback only DNS
+  ([D22](DECISIONS.md#d22)). The template is
   [`deploy/nftables/wiki-mirror.nft`](../deploy/nftables/wiki-mirror.nft).
 - **Memory is its own.** Its Qdrant holds tens of millions of points.
 - **It is disposable.** A rebuild, a bad snapshot or a runaway embed job touches no other service. Clients reach it
@@ -116,8 +119,9 @@ because they are often the answer.
 - **A web reader** at `/reader/` (added 2026-12-29, [D19](DECISIONS.md#d19)) gives a person with a browser the
   same search and the stored articles as pages: server-rendered, no JavaScript, behind the same guard, signed in
   with a client key kept in a cookie that counts on `/reader` paths only. It is a third door onto the one search
-  path, not a second service. What it shows today and what is planned (the real article HTML with links, then
-  images): [ROADMAP.md](ROADMAP.md#the-reader).
+  path, not a second service. An article is shown as its real HTML, cleaned and stored per snapshot, or as the stored
+  text ([D21](DECISIONS.md#d21)), with images from Wikimedia and from the box's cache ([D22](DECISIONS.md#d22)). What
+  has been built and what has run: [ROADMAP.md](ROADMAP.md#the-reader).
 
 **Citations.** A reply carries `url`, a permanent link to the exact revision the mirror holds
 (`https://en.wikipedia.org/wiki/<Title>?oldid=<revision_id>`), the snapshot date, and the licence (CC BY-SA 4.0).
@@ -144,7 +148,8 @@ build-beside path, which remains the route for rare full rebuilds (section 12.7)
   the guard accepts on `/reader` paths only; the primary key is refused there, form posts from another origin are
   refused, and only the sign-in page, sign-out and the stylesheet answer without a key. Every reader page forbids
   scripts and inline styles and is built from autoescaped templates, because it shows untrusted text to a
-  signed-in browser. Accepted costs: the cookie is a full client key, it crosses the LAN in clear like any bearer
+  signed-in browser; the one value sent as markup is an article's stored page, rebuilt from an allow-list
+  ([D21](DECISIONS.md#d21)). Accepted costs: the cookie is a full client key, it crosses the LAN in clear like any bearer
   key here, and browsers do not scope cookies by port.
 - **Per-site settings, not per-site code.** Three values differ between networks: the LAN (`LAN_CIDR`), the
   embedding server's address (`EMBEDDING_HOST`) and its port (`EMBEDDING_PORT`); the last two are optional (both or
@@ -164,7 +169,9 @@ build-beside path, which remains the route for rare full rebuilds (section 12.7)
   addresses rotate, so an address allowlist cannot work. Only the build user (`wikimirror-sync`) may open HTTPS to the
   internet; the API user (`wikimirror`) may open one connection, to the optional embedding server's address and port
   ([D10](DECISIONS.md#d10)), and nothing else, so a flaw in the code that serves untrusted text cannot phone out to
-  the internet, though it could now reach that one server with the API's own key. The access token is never sent to the presigned URL (S3 refuses it with a 400, observed
+  the internet, though it could now reach that one server with the API's own key. The reader's image fetcher
+  (`wikimirror-media`) is the one other user with egress, to Wikimedia's networks on tcp 443
+  ([D22](DECISIONS.md#d22)). The access token is never sent to the presigned URL (S3 refuses it with a 400, observed
   2026-10-16), and the presigned URL is never logged: its query string is a credential.
 
 ## 7. Phases
@@ -182,8 +189,8 @@ What is built and what is next: [ROADMAP.md](ROADMAP.md#where-it-is-now).
 
 ## 8. Not in scope (now)
 
-- A bulk mirror of images. Since 2026-12-29 the plan is for the reader to cache the images of the articles that
-  are visited ([ROADMAP.md](ROADMAP.md#phase-3-images-cached-as-articles-are-visited)); it is not built.
+- A bulk mirror of images. The reader caches the images of the articles that are visited
+  ([ROADMAP.md](ROADMAP.md#phase-3-images-cached-as-articles-are-visited), [D22](DECISIONS.md#d22)).
 - Other languages, Wiktionary, Wikidata. Wikidata is a strong later candidate for facts (dates, populations,
   constants).
 - Talk, user and project pages.

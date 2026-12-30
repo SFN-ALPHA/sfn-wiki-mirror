@@ -98,6 +98,7 @@ import logging
 import re
 import threading
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -134,6 +135,7 @@ from wiki_mirror.maintenance_record import (
     record_as_dict,
 )
 from wiki_mirror.mcp_server import MCP_PATH, build_mcp_door
+from wiki_mirror.mediacache import MediaNotifier
 from wiki_mirror.progress import read_progress
 from wiki_mirror.reader.auth import (
     build_auth_router,
@@ -1119,8 +1121,16 @@ def create_app(
     )
     app.add_middleware(_Guard, keys=client_keys)
     app.include_router(build_auth_router(client_keys))
+    # The reader tells the image fetcher what was viewed over a local Unix datagram socket, which
+    # is not network egress (CLAUDE.md, constraint 6). The socket lasts as long as the
+    # application; closing it with the application keeps one that is built and dropped (a test)
+    # from leaking it.
+    notifier = MediaNotifier(config.media_socket)
+    weakref.finalize(app, notifier.close)
     # After the sign-in routes: the pages end with a catch-all for unknown reader addresses.
-    app.include_router(build_pages_router(served, health_source))
+    app.include_router(
+        build_pages_router(served, health_source, data_dir=config.data_dir, notifier=notifier)
+    )
     # A route to the SDK's ASGI endpoint, not `mount`: a mount at `/mcp` redirects `/mcp` to
     # `/mcp/`, which an MCP client configured with the bare URL should never have to follow.
     app.router.routes.append(Route(MCP_PATH, endpoint=door.app, include_in_schema=False))

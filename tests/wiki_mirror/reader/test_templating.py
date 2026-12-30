@@ -60,6 +60,36 @@ def test_security_headers_allow_no_script_and_no_inline_style() -> None:
     assert templating.SECURITY_HEADERS["Cache-Control"] == "no-store"
 
 
+_STRICT = (
+    "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; "
+    "frame-ancestors 'none'"
+)
+_WITH_WIKIMEDIA = (
+    "default-src 'none'; style-src 'self'; "
+    "img-src 'self' https://upload.wikimedia.org https://thumb.wikimedia.org; "
+    "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+)
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected"),
+    [(templating.Policy.STRICT, _STRICT), (templating.Policy.WIKIMEDIA_IMAGES, _WITH_WIKIMEDIA)],
+    ids=["strict", "wikimedia_images"],
+)
+def test_page_policy_is_the_chosen_one_and_changes_no_other_header(
+    policy: templating.Policy, expected: str
+) -> None:
+    response = templating.page("<p>x</p>", policy=policy)
+    assert response.headers["content-security-policy"] == expected
+    for header, value in templating.SECURITY_HEADERS.items():
+        if header != "Content-Security-Policy":
+            assert response.headers[header] == value
+
+
+def test_page_without_a_policy_is_strict() -> None:
+    assert templating.page("x").headers["content-security-policy"] == _STRICT
+
+
 def test_render_missing_template_raises() -> None:
     with pytest.raises(TemplateNotFound):
         templating.render("no-such-template.html", {})

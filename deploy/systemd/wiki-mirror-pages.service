@@ -1,0 +1,96 @@
+# The web reader's pages pass: the cleaned HTML of every article, in a pages file per snapshot.
+#
+# `python -m wiki_mirror pages` takes the newest snapshot that has a finished keyword index (by the
+# index states under data_dir/state) and a complete article store, and cleans that snapshot's chunk
+# archives on the NAS into data_dir/articles/<identifier>_<yyyymmdd>.pages (pagebuild.run_pages),
+# saying where it is in data_dir/state/pages.json. A month that was parsed but never indexed is not
+# served, so it is passed over. About 3 hours with five workers on the reference box. It never
+# writes the build state, so a failed pass leaves search and health as they were: the reader keeps
+# its text view and says so.
+#
+# **When it starts.** The first pass is the operator's: `wiki-mirror pages-now`. From then on each
+# successful or refused monthly catch-up starts one (build, then the catch-up, then this): the
+# ExecStopPost in wiki-mirror-embed.service does so once data_dir/state/pages.json, which a pass
+# writes, exists; its header says after which outcomes. Never by the installer, and there is no
+# timer and no [Install] section, so nothing starts it at boot. A pass whose pages file is already
+# complete exits 0 at once.
+#
+# **What it may touch.** It reads the chunks on the NAS and writes local data only
+# (ReadWritePaths). It holds the build lock for as long as it runs, so a build that starts
+# meanwhile waits (exits 1 and is retried) and the nightly update defers.
+#
+# **No network at all.** It parses HTML that anyone can edit (every article of Wikipedia) and it
+# runs as `wikimirror-sync`, the identity the firewall lets reach the internet on 443, so a flaw
+# in the parser must not have a way out. PrivateNetwork=true gives it a network namespace of its
+# own with nothing but a loopback device (so not even Qdrant), and RestrictAddressFamilies=AF_UNIX
+# (a system call filter, which still holds where a namespace cannot be made) refuses every internet
+# socket. Reading the NAS is unaffected: a mounted file system's traffic belongs to the mount, not
+# to the process that reads it. Neither setting isolates a Unix socket that has a path, and this
+# user is in the group that may write to the image fetcher's, so InaccessiblePaths= also hides
+# that socket's directory, the resolver's (it would look up a name for the caller) and D-Bus's.
+# The fetcher's unit keeps its directory across stops and restarts, so that the mask holds for a
+# whole pass. Not covered: a pass that starts before the fetcher's unit has run once since boot
+# finds no directory to hide (`-`), and one made afterwards is visible to it. What a flaw in the
+# parser gains then is what any datagram can do (have chosen Wikimedia image names requested, ask
+# for a re-check of all, skew the counts), each validated and bounded by the fetcher.
+#
+# **No credentials.** It parses HTML that anyone can edit and writes a file that is served on the
+# LAN, and it needs neither of the secrets its user can read. InaccessiblePaths= hides
+# enterprise.env and embedding.env from it, so a flaw in the parser cannot copy one into a page
+# (`-`: a file that is not there is no error). There is no EnvironmentFile= either.
+#
+# **No Restart=.** The pass is checkpointed per chunk, so a failure is for a person
+# (`wiki-mirror pages-now`) or next month to retry; a retry loop would hold the build lock against
+# the nightly update and the next build. TimeoutStartSec=12h bounds a hang: a oneshot has no start
+# timeout unless one is set, and a pass that never ends would hold the lock for ever.
+#
+# MemoryMax=4G: each of the five workers holds one record, and the parent writes batches of 500
+# rows of about 8 KB each. Nice and idle I/O, so that it never makes search slow.
+#
+# AssertPathIsMountPoint, as for the build: a Condition would skip the pass without a word when the
+# NAS is not mounted.
+#
+# `-I` (isolated mode) for the same reason as the API unit; the worker processes inherit it.
+#
+# Install: install.sh copies it (and does not enable it). See docs/ROADMAP.md "Phase 2: real
+# pages".
+
+[Unit]
+Description=Wikipedia mirror reader pages (store each article's cleaned HTML)
+Documentation=file:///opt/wiki-mirror/docs/OPERATIONS.md
+AssertPathIsMountPoint=/mnt/wikipedia
+
+[Service]
+Type=oneshot
+User=wikimirror-sync
+Group=wikimirror
+WorkingDirectory=/var/lib/wiki-mirror
+ExecStart=/opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror pages
+# Group-readable output (the API user is in group wikimirror), nothing for anyone else.
+UMask=0027
+
+TimeoutStartSec=12h
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=4G
+
+# Hardening. One writable place: local data. No network and no credentials (the header).
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/wiki-mirror
+InaccessiblePaths=-/etc/wiki-mirror/enterprise.env -/etc/wiki-mirror/embedding.env
+InaccessiblePaths=-/run/wiki-mirror-media -/run/systemd/resolve -/run/dbus
+RestrictAddressFamilies=AF_UNIX

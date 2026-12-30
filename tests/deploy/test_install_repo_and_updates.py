@@ -78,8 +78,8 @@ CREDENTIALS = "carries credentials"
 SHOWN_PATH = "git.example.org/team/wiki-mirror.git"
 UPDATE_TIMER = "wiki-mirror-update.timer"
 ALWAYS_ENABLED = (
-    "wiki-mirror-qdrant.service wiki-mirror.service wiki-mirror-build.timer "
-    "wiki-mirror-maintain.timer"
+    "wiki-mirror-qdrant.service wiki-mirror.service wiki-mirror-media.service "
+    "wiki-mirror-build.timer wiki-mirror-maintain.timer"
 )
 #: Every state `systemctl is-enabled` can answer that is not `enabled`; several exit 0.
 NOT_ENABLED_STATES = ["disabled", "enabled-runtime", "static", "indirect", "alias", "masked",
@@ -777,9 +777,28 @@ def test_install_units_by_default_enables_everything_but_the_update_timer(box: B
     started = [call for call in box.calls() if call.startswith("systemctl start ")]
     assert started == [f"systemctl start {unit}" for unit in ALWAYS_ENABLED.split()]
     assert (
-        "qdrant, the API and the monthly build and maintenance timers enabled (no build started)"
+        "qdrant, the API, the image fetcher and the monthly build and maintenance timers enabled "
+        "(no build started)"
         in result.stdout
     )
+
+
+def test_install_units_copies_the_pages_unit_and_neither_enables_nor_starts_it(box: Box) -> None:
+    unit = "wiki-mirror-pages.service"
+    result = _install_units(box, auto_update=True)
+    assert result.returncode == 0, result.stderr
+    assert (box.units / unit).read_bytes() == (ROOT / "deploy" / "systemd" / unit).read_bytes()
+    assert not [call for call in box.calls() if unit in call]
+
+
+def test_install_units_copies_enables_and_starts_the_image_fetcher(box: Box) -> None:
+    # Safe on every box: with no media_contact the unit exits 0 at once.
+    unit = "wiki-mirror-media.service"
+    result = _install_units(box, auto_update=False)
+    assert result.returncode == 0, result.stderr
+    assert (box.units / unit).read_bytes() == (ROOT / "deploy" / "systemd" / unit).read_bytes()
+    assert unit in _enable_call(box.calls()).split()
+    assert f"systemctl start {unit}" in box.calls()
 
 
 def test_install_units_asks_systemctl_only_about_the_update_timer(box: Box) -> None:
@@ -806,8 +825,8 @@ def test_install_units_with_auto_update_enables_and_starts_the_update_timer(box:
     assert _enable_call(box.calls()) == f"systemctl enable {ALWAYS_ENABLED} {UPDATE_TIMER}"
     assert f"systemctl start {UPDATE_TIMER}" in box.calls()
     assert (
-        "qdrant, the API and the monthly build and maintenance timers and the nightly update "
-        "timer enabled"
+        "qdrant, the API, the image fetcher and the monthly build and maintenance timers and the "
+        "nightly update timer enabled"
         in result.stdout
     )
     assert "NOT enabled" not in result.stdout
@@ -883,6 +902,14 @@ def test_summary_with_the_update_timer_on_says_when_it_runs(box: Box) -> None:
     assert result.returncode == 0, result.stderr
     assert "updates itself at 02:20 local time" in result.stdout
     assert "OFF" not in result.stdout
+
+
+def test_summary_says_how_to_turn_local_images_on(box: Box) -> None:
+    result = box.call("DRY_RUN=true; summary", CONF_DIR="/etc/wiki-mirror")
+    assert result.returncode == 0, result.stderr
+    assert "media_contact is set in /etc/wiki-mirror/mirror.yaml" in result.stdout
+    assert "Wikimedia can use to reach you" in result.stdout
+    assert "systemctl restart wiki-mirror-media" in result.stdout
 
 
 # -- usage ------------------------------------------------------------------------------------

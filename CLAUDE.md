@@ -50,7 +50,11 @@ Read these before any change. They are the ways this repository can lose data or
 6. **The API user has one egress, and no write access to the data.** Its only outbound connection is the query
    embedding of a `semantic` or `hybrid` search, to the embedding server's host and port with its own key
    (`query_embed`, [D10](docs/DECISIONS.md#d10)). Do not add any other code path that makes the serving process open
-   an outbound connection, or write to the store or the index. Network egress is per Unix user in
+   an outbound connection, or write to the store or the index. The reader's images do not change this: a separate
+   identity, `wikimirror-media`, fetches them, and its only egress is Wikimedia's public networks on port 443
+   ([D22](docs/DECISIONS.md#d22)); the API tells it what was viewed over a local socket, reads its cache and never
+   fetches an image itself. The pages pass that cleans article HTML runs with no network at all
+   ([D21](docs/DECISIONS.md#d21)). Network egress is per Unix user in
    nftables; a change to who may open what is a security change, reviewed as one. The ruleset is a template: the
    site's own addresses (LAN, embedding server) live in `/etc/wiki-mirror/site.env` and are validated by
    `deploy/install.sh` before they reach it. Never write a real address into the repository, in code, a doc or a test;

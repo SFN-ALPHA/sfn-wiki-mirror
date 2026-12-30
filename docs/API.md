@@ -401,18 +401,21 @@ stalled build, a stopped maintenance job, a Qdrant crash and Qdrant near its mem
 ## The reader
 
 Server-rendered web pages over the same snapshot and the same search code, for a person on the LAN, on the API's own
-port: `http://<mirror-host>:8300/reader/`. There is no JavaScript. Nothing is written on the box: a browser's
-preferences and its sign-in live in cookies. How to set it up is in [OPERATIONS.md](OPERATIONS.md#the-reader).
+port: `http://<mirror-host>:8300/reader/`. There is no JavaScript. The API process writes nothing on the box: a
+browser's preferences and its sign-in live in cookies. How to set it up is in [OPERATIONS.md](OPERATIONS.md#the-reader).
 
 | Method and path | What it shows | Statuses |
 |---|---|---|
 | `GET /reader` | Redirect to `/reader/` | 308 |
 | `GET /reader/` | A search box and the snapshot date | 200, 503 |
 | `GET /reader/search?q=&mode=&fulltext=` | Ranked results (10 or 20, a preference). `mode` is `auto`, `lexical`, `semantic` or `hybrid` and defaults to the browser's preference, which is `auto` unless changed (below). Unless `fulltext=1`, a `q` that is an article's title or redirect goes straight to the article. A blank `q` goes home. | 200, 303, 422, 503 |
-| `GET /reader/wiki/<Title>` | The article from the stored text: headings, paragraphs, lists, the infobox beside the lead, data tables, figure captions, a contents sidebar, "Redirected from", a disambiguation note, and a footer with the snapshot date, the `?oldid=` link and the licence | 200, 404, 503 |
+| `GET /reader/wiki/<Title>?view=` | The page view (below): the article's cleaned HTML, with links, tables, infobox, references and images, a contents sidebar, "Redirected from", a disambiguation note, and a footer with the snapshot date, the `?oldid=` link and the licence. With `view=text`, or when there is no page to show, the text view: the same frame around the stored plain text | 200, 404, 503 |
+| `GET /reader/media/<upload\|thumb>/<commons\|en>/<path>` | One image of a page (below) | 200, 302, 404 |
+| `POST /reader/tools/recheck-images` | Asks the image fetcher to check every cached copy again, and goes back to settings | 303 |
+| `POST /reader/tools/refresh-images` | Form field `title`: asks the fetcher to check that article's images (at most 90) now, and goes back to the article. An article with no page to show asks for nothing | 303, 400, 404, 503 |
 | `GET /reader/lab?q=` | One question through `lexical`, `semantic` and `hybrid` side by side, 10 results each, with each mode's latency and a marker on articles another mode also found | 200, 422, 503 |
 | `GET /reader/random` | Redirect to some article | 303, 404, 503 |
-| `GET /reader/settings` | Preferences (theme, text size, search method, results per search), the mirror's status, links to the tools, sign out | 200 |
+| `GET /reader/settings` | Preferences (theme, text size, search method, results per search, images), the mirror's status, the semantic index, article pages (whether the snapshot has them, and a running or failed pass), the image fetcher's counts and cache size, links to the tools, "Re-check every cached image", sign out | 200 |
 | `POST /reader/settings` | Saves the preferences in the `wm_prefs` cookie (one year) | 303, 400 |
 | `GET /reader/sign-in` | The sign-in form; a browser already signed in is sent on | 200, 303 |
 | `POST /reader/sign-in` | Checks the posted key and sets the cookie | 303, 400, 401, 403 |
@@ -454,6 +457,33 @@ host other than the request's `Host`, is refused before authentication: `403`
 `{"error": "forbidden", "detail": "cross-site request"}`. A request with no `Origin` passes. A reverse proxy in front
 of the service must pass the `Host` the browser used, or every form post is refused.
 
+**The two views of an article** ([D21](DECISIONS.md#d21)). The page view is shown when the snapshot's pages file
+holds a page of the same revision as the stored text, written by a cleaner version still served, and `view` is not
+`text`. Otherwise the reply is 200 with the text view and, unless `view=text` had a page to show, a line under the
+title saying why: the pages have not been built, the pages file cannot be used, or there is no stored page for this
+article. Each view links to the other where a page exists. Links in a page to other articles point at
+`/reader/wiki/<Title>`; links to other namespaces and file pages go to Wikipedia.
+
+**Images** ([D22](DECISIONS.md#d22)). The image route answers from the box's copy (200), else redirects to the one
+Wikimedia address the path stands for (302), and only when the browser's images setting is `on`. It is a plain-text
+404 when the path is not an accepted image address, the setting is `off`, or the setting is `local` and the box has no
+copy. The API process never fetches an image. It tells the fetcher about the request only when it is an image load,
+not a navigation (an `Accept` header that is present and does not contain `text/html`).
+
+The headers of a cached image:
+
+```
+X-Content-Type-Options: nosniff
+Cache-Control: private, no-cache
+Content-Security-Policy: default-src 'none'; sandbox
+```
+
+The redirect carries `Cache-Control: no-store` and `Referrer-Policy: origin`; the 404 carries `nosniff` and
+`no-store`.
+
+**The `wm_prefs` cookie** holds `theme`, `text_size`, `mode`, `results` and `images`. `images` is `on` (the box's
+copies, and Wikimedia for the rest; the default), `local` (the box's copies only) or `off`.
+
 **Headers on every reader page:**
 
 ```
@@ -463,11 +493,11 @@ Referrer-Policy: same-origin
 Cache-Control: no-store
 ```
 
-The stylesheet is the exception to the last: it may be cached for an hour. Wikipedia text reaches a page only through
-autoescaped templates.
-
-The pages are built from the stored plain text, so they have no links between articles, no references and no images.
-Those are planned, not built ([ROADMAP.md](ROADMAP.md#the-reader)).
+The one exception is the page view of an article while the browser's images setting is `on`: its `img-src` also admits
+`https://upload.wikimedia.org` and `https://thumb.wikimedia.org`, and nothing else differs. The stylesheet is the
+exception to `no-store`: it may be cached for an hour. Wikipedia text reaches a page only through autoescaped
+templates, except an article's stored page, which was rebuilt from an allow-list before it was stored
+([D21](DECISIONS.md#d21)).
 
 ## Errors
 
@@ -543,6 +573,9 @@ would print query strings):
 | Reader search (`reader_search`) | request id, client name, `mode`, `query_chars`, result count. An exact title that goes straight to its article is logged as the article read that follows, not as a search |
 | Reader article (`reader_article`) | request id, client name, page id |
 | Reader search lab (`reader_lab`) | request id, client name, `query_chars`, result count per mode (-1 for a mode that failed) |
+| Reader pages file unusable (`reader_pages_unusable`) | request id, the class of the error |
+| Reader re-check of all images asked (`reader_recheck`) | request id only |
+| Reader refresh of an article's images asked (`reader_refresh`) | request id, number of images |
 | Reader sign-in (`reader_sign_in`) | request id, client name |
 | Reader sign-in refused (`reader_sign_in_failed`) | request id, reason (`key`, `primary`, or why the form could not be read) |
 | Reader page asked for without a key (`reader_sign_in_required`) | request id only |
@@ -551,6 +584,9 @@ would print query strings):
 A reader search that cannot be served logs `semantic_unavailable`, an index failure `index_error`, and a settings page
 whose health report failed `reader_health_error`. The names in brackets are the records' `event` fields; the journal
 prints the message text, which [OPERATIONS.md](OPERATIONS.md#the-reader) shows how to search.
+
+The image route logs nothing per image. The image fetcher's own lines carry counts, statuses and error classes, never
+an image's name, path or address, or the contact address.
 
 **Query text, titles asked for, article text, keys and key hashes are never logged.** Errors name fields and
 rules, not values.

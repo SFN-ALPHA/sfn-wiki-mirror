@@ -15,8 +15,10 @@ kept apart by Unix user, not by address:
 * **The service** (user `wikimirror`) runs all the time. It has no internet and listens on :8300 for the LAN. It
   reads the store and queries Qdrant, which listens on loopback only.
 
-Two more identities exist: Qdrant runs as its own user, `qdrant`, with no outbound access, and the nightly code
-update (`update.sh`) runs as root, because it installs code and restarts units.
+Three more identities exist: Qdrant runs as its own user, `qdrant`, with no outbound access; the reader's image
+fetcher runs as `wikimirror-media`, which may reach Wikimedia's networks and nothing else
+([D22](DECISIONS.md#d22)); and the nightly code update (`update.sh`) runs as root, because it installs code and
+restarts units.
 
 ```mermaid
 flowchart LR
@@ -30,6 +32,13 @@ flowchart LR
     QD --> API[API + MCP door<br/>:8300, user wikimirror]
     API -->|HTTP, bearer key| APPS[Applications]
     API -->|MCP /mcp, own key each| AGENTS[MCP clients and agents]
+    NAS --> PAGES[pages pass<br/>5 workers, no network]
+    PAGES --> PF[(pages file<br/>cleaned HTML)]
+    PF --> API
+    API -.->|datagram: what was viewed| MF[image fetcher<br/>user wikimirror-media]
+    WM[Wikimedia media servers] -->|HTTPS, 1 request a second| MF
+    MF --> MC[(image cache)]
+    MC --> API
     GH[GitHub main] -->|02:20 nightly if enabled, user root| UPD[update.sh]
     UPD -.restarts.-> API
 ```
@@ -49,8 +58,13 @@ flowchart LR
 | Search | `search.py` | The three search modes (`lexical`, `semantic`, `hybrid`) behind one result shape: query encoding, passage ranking from one or both collections, reciprocal rank fusion keyed on (point id, `text_hash`), article folding, exact-title priority, snippets cut from the store, windowed article reads. |
 | Query embedding | `query_embed.py` | A synchronous client that embeds one question through the embedding server, with the model and vector length the semantic index recorded in its state. One typed error, no retries, a 3 s connect and 15 s read timeout, one shared HTTP client, at most four embeddings at once and a 30 s pause after three unanswered calls in a row, the API's own key from `EMBEDDING_API_KEY`. |
 | API and MCP door | `api.py`, `mcp_server.py`, `keys.py` | FastAPI app with a pure-ASGI guard in front: authentication, request ids, JSON errors. `/mcp` is the MCP SDK's Streamable HTTP endpoint behind the same guard. |
-| Reader | `reader/` (`auth.py`, `pages.py`, `article.py`, `prefs.py`, `forms.py`, `templating.py`, `templates/`, `static/`) | Web pages under `/reader/` in the API process: sign-in, search, search lab, article pages from the stored text, settings. Jinja2 templates, autoescaped; no JavaScript; reads the store and index, writes nothing ([D19](DECISIONS.md#d19)). |
-| CLI | `__main__.py`, `deploy/wiki-mirror` | `python -m wiki_mirror <download|parse|index|build|embed|maintain|serve|status|key>` (`embed` takes `--full`, `--dry-run`, `--catch-up-only` or `--repair`, and `--repair` takes `--dry-run`); `wiki-mirror` is the operator wrapper (`wiki-mirror embed-now [--dry-run|--full|--repair [--dry-run]]`). |
+| Reader | `reader/` (`auth.py`, `pages.py`, `article.py`, `prefs.py`, `forms.py`, `templating.py`, `templates/`, `static/`) | Web pages under `/reader/` in the API process: sign-in, search, search lab, article pages (the cleaned HTML of the pages file, or the stored text), the image route, settings. Jinja2 templates, autoescaped; no JavaScript; reads the store, the index, the pages file and the image cache, writes nothing ([D19](DECISIONS.md#d19), [D21](DECISIONS.md#d21), [D22](DECISIONS.md#d22)). |
+| Page cleaner | `pagehtml.py` | Turns one record's Parsoid HTML into the fragment the reader sends: an allow-list that writes every element, attribute and address itself. A security control. `CLEANER_VERSION` is recorded in each pages file, and the reader refuses one below `MIN_SERVED_CLEANER_VERSION`. |
+| Pages file | `pagestore.py` | The per-snapshot SQLite file of cleaned pages, `articles/<identifier>_<yyyymmdd>.pages`, with its own schema version (the store's schema and `deploy/FORMAT` do not change). Kept and deleted with its snapshot's article store. |
+| Pages pass | `pagebuild.py`, `wiki-mirror-pages.service` | Cleans a snapshot's chunk archives into its pages file ([below](#the-pages-pass)). |
+| Image addresses | `mediaurl.py` | The one grammar for a Wikimedia image address, shared by the cleaner, the reader's image route and the fetcher. |
+| Image fetcher | `mediacache.py`, `wiki-mirror-media.service` | A process of its own (`wikimirror-media`): told over a local datagram socket what was viewed, downloads at most one image a second into the cache, keeps it under `media_cache_gb`, re-checks old copies and publishes counts to `media/stats.json`. The same module holds the API's side (`MediaNotifier`, `read_cached`, `read_media_stats`) ([D22](DECISIONS.md#d22)). |
+| CLI | `__main__.py`, `deploy/wiki-mirror` | `python -m wiki_mirror <download|parse|index|build|embed|pages|media|maintain|serve|status|key>` (`embed` takes `--full`, `--dry-run`, `--catch-up-only` or `--repair`, and `--repair` takes `--dry-run`); `wiki-mirror` is the operator wrapper (`wiki-mirror embed-now [--dry-run|--full|--repair [--dry-run]]`, `wiki-mirror pages-now`). |
 | Update path | `deploy/update.sh`, `update_record.py` | Self-update from `main` (nightly, if the operator opted in) with a format guard and rollback; writes `state/update.json`. |
 
 DESIGN.md sections: the article store and index in [§5](DESIGN.md#5-the-design), the Enterprise snapshot in
@@ -117,6 +131,29 @@ anything. It is not part of `build`.
 The operator's view is in [OPERATIONS.md](OPERATIONS.md#the-semantic-index-w2-the-first-embedding-run); the design in
 [DESIGN.md §12.5](DESIGN.md#125-first-semantic-build-w2).
 
+### The pages pass
+
+`python -m wiki_mirror pages`, run as `wiki-mirror-pages.service` (user `wikimirror-sync`, never enabled, no timer),
+fills the web reader's pages file for the newest snapshot that has a finished keyword index and a complete article
+store ([D21](DECISIONS.md#d21)). It reads that snapshot's chunk archives on the NAS, cleans each record in
+`parse_workers` processes and writes from one. The first pass is the operator's (`wiki-mirror pages-now`). After
+that, the catch-up's unit starts one when it ends in success or in a refusal, once `state/pages.json` exists, so the
+monthly order is build, catch-up, pages. It has not yet run over a whole snapshot; the estimates are about 3 hours and
+about 60 GB a snapshot's file, with two normally kept (about 120 GB from the second month).
+
+* **Same lock.** It holds `state/build.lock`, so a build and the nightly update wait.
+* **Checkpointed per chunk.** The file is written as `.pages.building` and renamed when every chunk is in. A run
+  resumes an unfinished file of the same snapshot and cleaner version. A finished file of the same snapshot and
+  cleaner version is left untouched.
+* **Its own state.** `state/pages.json` says how far it is. It never writes `build.json` or opens the article store,
+  so a failed pass leaves search and health as they were and the reader on the text view. It never deletes a chunk
+  archive.
+* **No network and no credentials.** The unit has a private network namespace, may open only Unix sockets and cannot
+  see the two credential files.
+* **No automatic retry.** The unit has no `Restart=` and a 12 h start timeout.
+
+The operator's view is in [OPERATIONS.md](OPERATIONS.md#article-pages).
+
 ### The maintenance job
 
 `python -m wiki_mirror maintain`, run every 15 minutes by `wiki-mirror-maintain.timer` as the oneshot
@@ -163,9 +200,12 @@ Paths are inside the container. The defaults are in `config.py` and can be chang
 |---|---|---|---|
 | `/mnt/wikipedia/snapshots/<identifier>_<yyyymmdd>/` | Downloaded Enterprise chunks (`.tar.gz`, about 151 GB), `.etag` sidecars, `snapshot.json`. Two kept (`retain_snapshots`). | Bulk storage mounted at `/mnt/wikipedia` (NFS from a NAS, bind-mounted by the Proxmox host, or a bind-mounted local directory) | No: re-downloadable |
 | `/var/lib/wiki-mirror/articles/<identifier>_<yyyymmdd>.db` | The article store, 25 GB for the 2026-10-01 snapshot | Local (NVMe) | No: rebuildable from the snapshot |
+| `/var/lib/wiki-mirror/articles/<identifier>_<yyyymmdd>.pages` | The reader's pages file for that snapshot, about 60 GB (estimate); `.pages.building` while a pass writes it | Local | No: rebuildable from the chunks |
+| `/var/lib/wiki-mirror/media/` | The image cache: `files/<kk>/<key>` (the copies, up to `media_cache_gb`), `index.db` (what the fetcher knows of them, mode 0600), `stats.json` (counts for the settings page). Owned by `wikimirror-media`; the API can read, not write | Local | No: filled again as articles are viewed |
+| `/run/wiki-mirror-media/notify.sock` | The fetcher's datagram socket, made while its unit runs | Memory | No |
 | `/var/lib/wiki-mirror/qdrant/` | Qdrant storage (37 GB for the keyword index) | Local | No: rebuildable |
 | `/var/lib/wiki-mirror/state/` | `build.json`, `build.lock`, `index_lexical_<born>.json` (index state and checkpoint), `index_semantic_<born>.json` (the embedding run's state and checkpoint), `catchup_<born>_<A>_<T>.list` (a catch-up's
-change list), `semantic_progress.json` (how far a running embedding run, catch-up or repair has got; advisory, removed when the run completes), `enterprise_budget.json`, `update.json`, `maintenance.json` (the maintenance job's last record) | Local | Should be: losing an index state file takes search down until it is restored (DESIGN.md §12.8) |
+change list), `semantic_progress.json` (how far a running embedding run, catch-up or repair has got; advisory, removed when the run completes), `pages.json` (the pages pass's state), `enterprise_budget.json`, `update.json`, `maintenance.json` (the maintenance job's last record) | Local | Should be: losing an index state file takes search down until it is restored (DESIGN.md §12.8) |
 | `/var/lib/wiki-mirror/tmp/` | The parse spool | Local | No |
 | `/etc/wiki-mirror/` | `mirror.yaml`, `mirror.env` (the primary key), `enterprise.env` (Enterprise sign-in), `clients.json` (key hashes), `qdrant.yaml` | Local | Config only; never in git |
 | `/opt/wiki-mirror/` | The git checkout and its venv, root-owned | Local | No |
@@ -305,14 +345,22 @@ same `WikiSearch` as REST and MCP, and the settings page shows a selection of th
 * **The guard's two doors.** A bearer header works everywhere. On `/reader` paths the key may also come in the
   `wm_reader` cookie; sign-in, sign-out and `/reader/static/` need none; a `GET` or `HEAD` without a key is redirected
   to sign-in; and any other method whose `Origin` is not this service is refused (403) before a key is looked at.
-* **Every page is made by `templating.render`**, which adds the security headers. Articles are shaped from the stored
-  plain text (`reader/article.py`) into plain values that the templates escape. `store.random_title` serves "Random
+* **Every page is made by `templating.render`**, which adds the security headers. `store.random_title` serves "Random
   article" by primary-key lookups.
-* **Nothing is stored on the box.** There is no session store (the cookie holds the client key) and preferences are in
-  the browser's `wm_prefs` cookie.
+* **Two views of an article** ([D21](DECISIONS.md#d21)). The page view sends the stored HTML from the pages file, and
+  only when that page is of the revision the article store holds and was written by a cleaner still served. Otherwise,
+  and with `?view=text`, the text view is shaped from the stored plain text (`reader/article.py`) into values that the
+  templates escape, with a line saying why when there is no page to show.
+* **The image route** ([D22](DECISIONS.md#d22)) serves the cache's copy of an image or redirects the browser to
+  Wikimedia; the serving process never fetches one. It tells the fetcher about an image load, never about a navigation,
+  because another site can cause a navigation (`reader/pages.py`, `_is_image_fetch`).
+* **The policy is chosen per page.** Only the page view, and only with the browser's images setting on "on", admits
+  `upload.wikimedia.org` and `thumb.wikimedia.org` as image sources. Every other page keeps `img-src 'self'`.
+* **Nothing is stored on the box by the API process.** There is no session store (the cookie holds the client key) and
+  preferences are in the browser's `wm_prefs` cookie.
 
-Real article pages from stored HTML (links, tables, references) and images are planned, not built
-([ROADMAP.md](ROADMAP.md#the-reader)). The wire contract is in [API.md](API.md#the-reader).
+The wire contract is in [API.md](API.md#the-reader); the images and the fetcher have not yet run on the
+maintainer's box ([ROADMAP.md](ROADMAP.md#the-reader)).
 
 ## The update path
 
@@ -322,6 +370,11 @@ reinstalls the package under the pins in `constraints.txt`, syncs the systemd un
 not a build), waits for health, and rolls back if the new commit does not come up. Every run writes
 `state/update.json`, shown on health as `update`. The operator's view of this is in
 [OPERATIONS.md](OPERATIONS.md#the-nightly-update).
+
+The update installs the pages and image-fetcher units but enables neither and creates no user or firewall rule. It
+restarts a running image fetcher (`try-restart`) after a healthy update and after a rollback; a restart that fails is
+noted in the record and fails nothing. It never restarts the pages pass. Once `state/pages.json` exists, each monthly catch-up starts the pages pass, so the monthly order is
+build, catch-up, pages.
 
 Consequence for developers: **whatever is on `main` reaches the box within a day.** See [CLAUDE.md](../CLAUDE.md).
 
@@ -340,6 +393,18 @@ Details and the reasoning are in [DESIGN.md §6](DESIGN.md#6-security).
   `root` gets 80/443 and git-over-SSH to GitHub for installs and updates, `_apt` gets 80/443 over IPv4 for
   package fetches, and DNS goes to the LAN resolver only. Refused egress is rejected (fails at once, counted in
   `service_refused` / `out_refused`) rather than dropped, so a block is a fast error, not a hang.
+* **The image fetcher is a third identity with egress** ([D22](DECISIONS.md#d22)). `wikimirror-media` may open tcp
+  443 to Wikimedia's public IPv4 networks without the Cloud Services half-prefix (`185.15.56.0/23`), beside the DNS,
+  NTP and LAN ping every user has. On loopback it may reach only DNS (port 53), so neither Qdrant (which has no
+  authentication) nor the API port; those refusals are counted in `service_refused`. It holds no key and
+  reads no credentials file. Through the group `wikimirror` it can read the settings file, the key hashes and the
+  article data. The API tells it what to fetch over a local socket, which is not network egress, and reads its cache
+  without following links.
+* **The pages pass has no network.** It parses HTML anyone can edit as `wikimirror-sync`, the identity that may reach
+  the internet, so its unit has a private network namespace and hides the credential files
+  ([D21](DECISIONS.md#d21)).
+* **One value reaches a template as markup:** an article's stored page, which `pagehtml.py` wrote from an allow-list.
+  Everything else is autoescaped.
 * **Input** is SSH and :8300 from the site's LAN (`LAN_CIDR` in `site.env`), nothing else. Qdrant listens on
   loopback only, and the config validator refuses any other URL.
 * **The ruleset is a template; the site's addresses are not in the repository.** `deploy/nftables/wiki-mirror.nft`
@@ -358,7 +423,7 @@ Details and the reasoning are in [DESIGN.md §6](DESIGN.md#6-security).
   refused, at sign-in and in a cookie. Only sign-in, sign-out and the static files are public. Cross-origin form posts
   are refused, and `next` after sign-in stays inside `/reader/`. Every page carries a `Content-Security-Policy` that
   allows no script (`default-src 'none'`), `nosniff`, `Referrer-Policy: same-origin` and `no-store`. Wikipedia text
-  reaches a page only through autoescaped templates. Accepted: over plain HTTP the cookie crosses the LAN in clear;
+  reaches a page only through autoescaped templates, or as the cleaned page above. Accepted: over plain HTTP the cookie crosses the LAN in clear;
   it is a full client key; and browsers do not separate cookies by port.
 * **The Enterprise sign-in** (`enterprise.env`) is readable by `wikimirror-sync` only. The API process never holds it.
   The access token is never sent to the presigned S3 URL (S3 answers 400), and the presigned URL is never logged:

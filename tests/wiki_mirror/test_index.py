@@ -11,6 +11,7 @@ records `applied_snapshot`, the snapshot it reflects (docs/DESIGN.md section 12.
 cover the names, when `applied_snapshot` is set and read, the payload's `text_hash`, the segment
 cap, and which stores and state files a swap keeps, including the store the semantic index is
 paired with (D13) and the swap that deletes none because Qdrant cannot say where that alias points.
+A snapshot's pages files for the web reader go or stay with its store.
 
 See docs/DESIGN.md sections 5 and 12.
 """
@@ -318,6 +319,49 @@ def test_applied_snapshot_of_a_name_this_module_did_not_create_is_none(
 ) -> None:
     _run(tmp_path, memory_client(), FakeSource(_articles()), FakeStateStore())
     assert index.applied_snapshot(tmp_path / "data", collection) is None
+
+
+def test_indexed_snapshots_lists_what_every_finished_index_state_reflects(
+    tmp_path: Path,
+) -> None:
+    client = memory_client()
+    for date in ("2026-09-01", "2026-10-01"):
+        _index_snapshot(tmp_path, client, date)
+    assert index.indexed_snapshots(tmp_path / "data") == {"20260901", "20261001"}
+
+
+def test_indexed_snapshots_follows_an_update_in_place_rather_than_the_file_name(
+    tmp_path: Path,
+) -> None:
+    _index_snapshot(tmp_path, memory_client(), "2026-10-01")
+    path = _state_file(tmp_path)
+    moved = json.loads(path.read_text(encoding="utf-8"))
+    moved["applied_snapshot"] = "20261101"
+    path.write_text(json.dumps(moved), encoding="utf-8")
+    assert index.indexed_snapshots(tmp_path / "data") == {"20261101"}
+
+
+@pytest.mark.parametrize(
+    ("name", "contents"),
+    [
+        ("index_lexical_20261001.json", "{not json"),
+        ("index_lexical_20261001.json", '{"complete": false, "applied_snapshot": ""}'),
+        ("index_lexical_abc.json", '{"applied_snapshot": "20261001"}'),
+        ("index_semantic_20261001.json", '{"applied_snapshot": "20261001"}'),
+    ],
+    ids=["unreadable", "unfinished", "not-our-name", "semantic"],
+)
+def test_indexed_snapshots_counts_nothing_but_a_finished_keyword_state(
+    tmp_path: Path, name: str, contents: str
+) -> None:
+    path = tmp_path / "data" / "state" / name
+    path.parent.mkdir(parents=True)
+    path.write_text(contents, encoding="utf-8")
+    assert index.indexed_snapshots(tmp_path / "data") == frozenset()
+
+
+def test_indexed_snapshots_before_any_build_is_empty(tmp_path: Path) -> None:
+    assert index.indexed_snapshots(tmp_path / "data") == frozenset()
 
 
 def test_run_index_build_state_moves_from_indexing_to_serving(tmp_path: Path) -> None:
@@ -765,6 +809,50 @@ def test_run_index_swap_deletes_the_stores_and_states_that_fell_out_of_the_pair(
     assert states == ["index_lexical_20260901.json", "index_lexical_20261001.json"]
 
 
+#: A snapshot's finished pages file, the unfinished one, and what SQLite keeps beside the latter.
+_PAGES = "enwiki_namespace_0_{tag}.pages"
+_BUILDING = _PAGES + ".building"
+_SIDECARS = tuple(_BUILDING + suffix for suffix in ("-journal", "-wal", "-shm"))
+
+
+def _pages_files(tmp_path: Path) -> list[str]:
+    """The pages files (and their SQLite sidecars) in `articles/`, by name."""
+    return sorted(p.name for p in (tmp_path / "data" / "articles").iterdir() if ".pages" in p.name)
+
+
+def test_run_index_swap_deletes_superseded_pages_files_with_their_stores(tmp_path: Path) -> None:
+    client = memory_client()
+    for date in ("2026-08-01", "2026-09-01"):
+        _real_store(tmp_path, date)
+        _index_snapshot(tmp_path, client, date)
+    _real_store(tmp_path, "2026-10-01")
+    for name in (_PAGES, _BUILDING, *_SIDECARS):
+        _touch_store(tmp_path, "20260801", name)  # falls out of the pair
+    for tag in ("20260901", "20261001", "20261101"):  # kept, served, newer than this swap
+        _touch_store(tmp_path, tag, _PAGES)
+        _touch_store(tmp_path, tag, _BUILDING)
+    _index_snapshot(tmp_path, client, "2026-10-01")
+    assert _pages_files(tmp_path) == [
+        name.format(tag=tag)
+        for tag in ("20260901", "20261001", "20261101")
+        for name in (_PAGES, _BUILDING)
+    ]
+
+
+def test_run_index_swap_keeps_the_pages_file_of_the_store_the_semantic_index_applied(
+    tmp_path: Path,
+) -> None:
+    client = memory_client()
+    _real_store(tmp_path, "2026-08-01")
+    _index_snapshot(tmp_path, client, "2026-08-01")
+    _pair_semantic(tmp_path, client, "20260801", "20260801")
+    _touch_store(tmp_path, "20260801", _PAGES)
+    for date in ("2026-09-01", "2026-10-01"):
+        _real_store(tmp_path, date)
+        _index_snapshot(tmp_path, client, date)
+    assert _pages_files(tmp_path) == [_PAGES.format(tag="20260801")]
+
+
 def test_run_index_swap_never_touches_a_newer_store_or_files_it_does_not_own(
     tmp_path: Path,
 ) -> None:
@@ -773,6 +861,8 @@ def test_run_index_swap_never_touches_a_newer_store_or_files_it_does_not_own(
         _touch_store(tmp_path, "20261101"),  # a build in progress, newer than this swap
         _touch_store(tmp_path, "20260801", "other_namespace_0_{tag}.db"),  # another identifier
         _touch_store(tmp_path, "20260801", "enwiki_namespace_0_{tag}.db.creating"),
+        _touch_store(tmp_path, "20260801", "other_namespace_0_{tag}.pages"),
+        _touch_store(tmp_path, "20260801", "enwiki_namespace_0_{tag}.pages.tmp"),
         _touch_store(tmp_path, "x", "notes.txt"),
     ]
     state = tmp_path / "data" / "state"
@@ -991,10 +1081,14 @@ def test_run_index_swap_semantic_alias_unknown_deletes_no_store_and_warns(
 
     monkeypatch.setattr(client, "update_collection_aliases", update)
     monkeypatch.setattr(client, "get_aliases", aliases)
+    pages = [_touch_store(tmp_path, "20260801", name) for name in (_PAGES, _BUILDING)]
     fake = FakeStateStore()
     with caplog.at_level("WARNING", logger="wiki_mirror.index"):
         _run(tmp_path, client, FakeSource(_articles(), make_snapshot("2026-10-01")), fake)
     assert fake.state.phase == "serving"
+    assert all(path.exists() for path in pages)
+    for path in pages:
+        path.unlink()  # leaves the stores alone in `articles/` for the comparison below
     assert _stores(tmp_path) == _store_names("20260801", "20260901", "20261001")
     assert _state_file(tmp_path, "20260801").exists()
     assert "no article store is deleted" in caplog.text
@@ -1028,14 +1122,15 @@ def test_run_index_swap_semantic_store_newer_than_the_pair_is_not_deleted(tmp_pa
     assert newer.exists()
 
 
+@pytest.mark.parametrize("name", [_STORE, _PAGES, _BUILDING])
 def test_run_index_a_file_that_cannot_be_deleted_is_logged_and_the_build_still_succeeds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, name: str
 ) -> None:
     client = memory_client()
     _index_snapshot(tmp_path, client, "2026-08-01")
     _index_snapshot(tmp_path, client, "2026-09-01")
     _real_store(tmp_path, "2026-09-01")  # the serving collection's, so the cleanup finds it
-    stuck = _touch_store(tmp_path, "20260801")
+    stuck = _touch_store(tmp_path, "20260801", name)
     real_unlink = Path.unlink
 
     def unlink(self: Path, *args: Any, **kwargs: Any) -> None:

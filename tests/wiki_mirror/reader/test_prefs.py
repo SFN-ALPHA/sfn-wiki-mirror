@@ -12,6 +12,7 @@ from itertools import product
 import pytest
 
 from wiki_mirror.reader.prefs import (
+    IMAGE_CHOICES,
     READER_MODES,
     RESULT_COUNTS,
     TEXT_SIZES,
@@ -33,9 +34,18 @@ def test_read_prefs_without_the_cookie_gives_the_defaults(header: str) -> None:
 
 
 def test_read_prefs_every_valid_value_round_trips() -> None:
-    for values in product(THEMES, TEXT_SIZES, READER_MODES, RESULT_COUNTS):
+    for values in product(THEMES, TEXT_SIZES, READER_MODES, RESULT_COUNTS, IMAGE_CHOICES):
         prefs = Prefs(*values)
         assert read_prefs(f"wm_prefs={encode(prefs)}") == prefs
+
+
+def test_prefs_images_are_on_for_a_new_browser() -> None:
+    assert Prefs().images == "on"
+
+
+@pytest.mark.parametrize("value", ["", "ON", "none", "remote"])
+def test_prefs_from_form_unknown_images_value_is_on(value: str) -> None:
+    assert prefs_from_form({"images": value}).images == "on"
 
 
 @pytest.mark.parametrize("mode", ["auto", "lexical", "semantic", "hybrid"])

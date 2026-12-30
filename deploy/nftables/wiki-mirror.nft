@@ -20,7 +20,7 @@
 #
 # This is the only box that downloads from Wikimedia, so unlike a client box's locked-down
 # baseline it must reach the internet - but only as the
-# two identities that need to, and never as the API (which may open one connection, to the
+# identities that need to, and never as the API (which may open one connection, to the
 # embedding server, and only when there is one). Default-deny both directions:
 #
 #   INPUT   SSH and the API port (8300) from the LAN, loopback, replies, ICMP. Everything on
@@ -32,6 +32,10 @@
 #                              private and shared blocks, which hold the LAN, are excluded)
 #                              and, when site.env names one, the embedding server (the
 #                              semantic index's embedding run).
+#             wikimirror-media tcp 443 to Wikimedia's public IPv4 networks, Cloud Services'
+#                              left out (set wikimedia_media): the image fetcher, which saves
+#                              the images of the articles people read. On loopback it reaches
+#                              port 53 (a local resolver) and nothing else.
 #             root             tcp 80/443 anywhere (PyPI, python.org, GitHub releases),
 #                              git-over-SSH to GitHub's published ranges (set github_git),
 #                              and the DHCP lease renewal to the LAN (this box is
@@ -73,6 +77,21 @@
 # the question in the API. It still cannot open a connection to any other host or port, nor look a
 # name up; each such attempt is counted in service_refused and logged.
 #
+# A compromised image fetcher (wikimirror-media handles bytes from Wikimedia's servers and local
+# datagrams from the API) can open connections to the addresses in set wikimedia_media on tcp 443
+# and to no other host: not the LAN beyond the DNS/NTP and ping that every user is allowed, and not
+# the embedding server. On loopback it reaches port 53 and nothing else, so neither Qdrant nor the
+# API port. 185.15.56.0/23, the lower half of Wikimedia's 185.15.56.0/22, is left out of the set:
+# it holds Wikimedia Cloud Services, where anyone with an account can run a server (the set's
+# comment cites the sources). The rest is Wikimedia's public IPv4 space as a whole, not only its
+# media servers, so whatever Wikimedia serves on 443 from it is within reach, services that accept
+# uploads or edits included. The fetcher holds no key. Its user is in group wikimirror, but its
+# unit hides the state directory (with the build lock), the article stores and the key hashes from
+# it (wiki-mirror-media.service); it reads the settings file, which holds no secret.
+#
+# Loopback stays open to every other user, so this ruleset keeps none of those away from Qdrant,
+# which has no authentication.
+#
 # root and `_apt` keep tcp 80/443 to anywhere, private addresses included, on purpose: they never
 # parse attacker-editable content, and a site may legitimately reach an apt or PyPI mirror, or a
 # proxy, on its own LAN.
@@ -90,7 +109,10 @@
 # ruleset, then applies it; if the check fails it puts the previous file back, so the next boot
 # never loads a ruleset that failed. `install.sh --show-firewall` prints the rendered ruleset and
 # changes nothing). Never `cp` + `nft -f` by hand: this file is a template, and it names system users,
-# and nft refuses the whole file over one unknown name (install.sh creates them first).
+# and nft refuses the whole file over one unknown name (install.sh creates them first,
+# wikimirror-media among them). The nightly update never loads it: a box that has not re-run
+# install.sh since a user was added here keeps the ruleset it last rendered, and is told the two
+# differ.
 # **Verify** with `nft list counters` (what was refused) and `wiki-mirror status`.
 #
 # The file declares then deletes its own table before redefining it, so loading it twice -
@@ -157,6 +179,25 @@ table inet wiki_mirror {
         }
     }
 
+    # Where the image fetcher may connect, from the "Public IPs" table of
+    # https://wikitech.wikimedia.org/wiki/IP_and_AS_allocations (page last edited 2026-12-17, read
+    # 2026-12-29): six of its seven IPv4 prefixes whole, and of the seventh, 185.15.56.0/22, only
+    # the upper half, 185.15.58.0/23. The lower half is left out because it holds Wikimedia Cloud
+    # Services, where anyone with an account can run a server:
+    # https://wikitech.wikimedia.org/wiki/Help:Cloud_VPS_IP_space (last edited 2026-08-20) lists
+    # its public IPv4 space as 185.15.56.0/25, 185.15.57.0/29 and 185.15.57.16/29. What is kept is
+    # Wikimedia's own public space, the product's fixed upstream. A prefix they retire or add
+    # shows up on the box as images no longer being saved, the fetcher's failures count rising and
+    # out_refused counting its attempts, while the reader (at its default images setting) still
+    # shows those pictures from Wikimedia in the browser: a tripwire, not an outage.
+    set wikimedia_media {
+        type ipv4_addr
+        flags interval
+        comment "Wikimedia's public IPv4, without 185.15.56.0/23 (Cloud Services); wikitech 2026-12-17 and 2026-08-20 - image fetcher only"
+        elements = { 185.15.58.0/23, 91.198.174.0/24, 195.200.68.0/24, 193.46.90.0/24,
+                     198.35.26.0/23, 208.80.152.0/22, 103.102.166.0/24 }
+    }
+
     # What was refused, readable with `nft list counters` (and by `wiki-mirror status`). Named, so
     # they survive being referenced from several rules and can be reset individually.
     counter in_refused {
@@ -169,7 +210,7 @@ table inet wiki_mirror {
         comment "Outbound connections no rule admitted - a new egress need or a compromise"
     }
     counter service_refused {
-        comment "wikimirror (API) opened a connection other than to the embedding server, or qdrant opened any - always an event"
+        comment "wikimirror (API) other than to the embedding server, qdrant anywhere, or wikimirror-media on loopback - always an event"
     }
 
     chain input {
@@ -204,6 +245,19 @@ table inet wiki_mirror {
 
         # Replies to the SSH session and to clients' API calls ride on these.
         ct state established,related accept
+
+        # The image fetcher on loopback: port 53, for a local stub resolver, and nothing else. It
+        # needs no other service of this box (the API tells it what was viewed over a Unix socket,
+        # which nft does not see), and what listens here includes Qdrant, which has no
+        # authentication. "Everything but 53", not a list of ports: a list goes stale. `oifname
+        # "lo"` is all traffic to this box itself, in both families of this inet table: 127.0.0.0/8,
+        # ::1 and the box's own LAN address alike. Above the loopback accept, or it is never
+        # reached. Logged, counted and refused as for the service users below.
+        meta skuid "wikimirror-media" oifname "lo" th dport != 53 limit rate 10/minute burst 5 packets log prefix "wiki-mirror-service-refused: " level warn
+        meta skuid "wikimirror-media" oifname "lo" th dport != 53 meta l4proto tcp counter name "service_refused" reject with tcp reset
+        meta skuid "wikimirror-media" oifname "lo" th dport != 53 counter name "service_refused" reject with icmpx type admin-prohibited
+
+        # Loopback for everyone else: Qdrant, the API, a local embedding server.
         oifname "lo" accept
 
         # >>> embedding-server
@@ -255,6 +309,11 @@ table inet wiki_mirror {
         # IPv4 only: Enterprise and S3 are reached over IPv4, and an unrouted ULA must not make
         # the client try IPv6 first and stall.
         meta nfproto ipv4 meta skuid "wikimirror-sync" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } tcp dport 443 accept
+
+        # The image fetcher (wiki-mirror-media.service): Wikimedia's networks on tcp 443 and
+        # nothing else (set wikimedia_media). Below the DNS rule, which it needs to find those
+        # servers. IPv4 only, as for the build user and for the same reason.
+        meta nfproto ipv4 meta skuid "wikimirror-media" ip daddr @wikimedia_media tcp dport 443 accept
 
         # Root: pip installs, source tarballs, git. HTTP as well as HTTPS for python.org and
         # GitHub's redirects.

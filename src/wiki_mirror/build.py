@@ -715,6 +715,8 @@ def _run_jobs(
     jobs: list[tuple[str, Path, Path]],
     workers: int,
     ingest: Callable[[str], None],
+    *,
+    worker: Callable[[str, str], int] | None = None,
 ) -> list[tuple[str, BaseException]]:
     """Run chunk-to-spool jobs, calling `ingest(chunk_id)` in this process as each completes.
 
@@ -725,15 +727,20 @@ def _run_jobs(
         jobs: `(chunk_id, chunk archive, spool file)` triples.
         workers: Parse processes; 1 (or a single job) runs in this process with no pool.
         ingest: Called with a chunk id once its spool file is complete.
+        worker: What a job runs, `(chunk archive, spool file) -> count`; it must be picklable
+            when a pool is used. None parses articles (`_spool_chunk`); `pagebuild` passes its
+            own.
 
     Returns:
         The failures as `(chunk_id, exception)`; empty when everything parsed.
     """
+    # Looked up at call time, not bound as a default, so a test's stand-in is what runs.
+    run = _spool_chunk if worker is None else worker
     failures: list[tuple[str, BaseException]] = []
     if workers <= 1 or len(jobs) <= 1:
         for chunk_id, source, spool_file in jobs:
             try:
-                _spool_chunk(str(source), str(spool_file))
+                run(str(source), str(spool_file))
                 ingest(chunk_id)
             except Exception as exc:
                 # Reported per chunk, then the stage stops: any failure here (corrupt archive,
@@ -755,7 +762,7 @@ def _run_jobs(
                     return
                 chunk_id, source, spool_file = job
                 try:
-                    pending[pool.submit(_spool_chunk, str(source), str(spool_file))] = chunk_id
+                    pending[pool.submit(run, str(source), str(spool_file))] = chunk_id
                 except BrokenProcessPool as exc:
                     failures.append((chunk_id, exc))
 

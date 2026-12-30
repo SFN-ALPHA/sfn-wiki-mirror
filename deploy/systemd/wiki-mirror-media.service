@@ -1,0 +1,105 @@
+# The web reader's image fetcher: keeps local copies of the images of the articles read.
+#
+# `python -m wiki_mirror media` (mediacache.run_media) listens on a local datagram socket for what
+# the API says was viewed, fetches those images from Wikimedia at Wikimedia's pace into
+# /var/lib/wiki-mirror/media, keeps that cache under its size cap and re-checks old copies. The
+# API serves the files and never fetches anything itself (CLAUDE.md, constraint 6).
+#
+# **This unit's user, `wikimirror-media`, may connect to Wikimedia's networks on tcp 443 and to
+# no other host** beyond the DNS, NTP and ping to the LAN that every user has
+# (deploy/nftables/wiki-mirror.nft). install.sh makes the user and the cache directory and applies
+# that rule. It holds no key and reads no credentials: there is no EnvironmentFile=.
+#
+# **Of the mirror's files it sees only mirror.yaml and its cache.** InaccessiblePaths= hides
+# state/, articles/ and qdrant/ (`-`: a path that is not there is no error). state/build.lock is
+# readable by group wikimirror and Linux grants an exclusive flock on a read-only descriptor, so
+# this user, the most exposed one, could otherwise hold the build lock: every build would fail and
+# every nightly update be deferred.
+#
+# **/etc/wiki-mirror is a private view** (TemporaryFileSystem= and BindReadOnlyPaths=): an empty
+# read-only tmpfs with mirror.yaml alone bound into it. So this unit cannot read the key hashes in
+# clients.json or any other file there, and cannot hold the lock `wiki-mirror key` takes on the
+# directory itself (keys.py): the directory it can open is its own. A mask on clients.json alone
+# would not do, because `key add` renames a new file over it, which takes the mask off. The one
+# consequence: mirror.yaml is the file as it was when the unit started, so after an edit that
+# saves by renaming, the fetcher keeps the old settings until it is restarted, which the
+# documented step does already (set media_contact, then `systemctl restart wiki-mirror-media`).
+# This needs nothing new of the container: PrivateDevices=true already mounts a tmpfs in a unit's
+# namespace.
+#
+# **Off until `media_contact` is set** in mirror.yaml (the contact address Wikimedia asks for in
+# the User-Agent): it then exits 0 at once and stays inactive, having opened no socket and no
+# connection. After setting it, start the unit.
+#
+# The installer enables and starts this unit, which is safe with no contact set. The nightly
+# update also copies it to a box that has not run the newer installer, where the user and the
+# directory do not exist: ConditionPathIsDirectory makes a start there do nothing (skipped, not
+# failed).
+#
+# RuntimeDirectory: systemd makes /run/wiki-mirror-media, where the socket is. 0750 with
+# Group=wikimirror: the API's user, in that group, reaches the socket, and nobody else outside
+# this unit does. RuntimeDirectoryPreserve=yes keeps the directory across stops and restarts
+# (a reboot empties /run): the pages unit hides it from its parser, and a directory made again
+# would not be hidden from a pass already running. A socket file that a killed run left behind is
+# removed at the next start. Not covered: a pages pass that starts before this unit has run once
+# since boot finds no directory to hide, and one made later is visible to it. What a flaw in its
+# parser gains then is what any datagram can do (have chosen Wikimedia image names requested, ask
+# for a re-check of all, skew the counts), each validated and bounded by the fetcher.
+#
+# A failure is restarted after 30 s; exit 2 (a configuration error) is not.
+#
+# `-I` (isolated mode) for the same reason as the API unit.
+#
+# Install: install.sh does it. See docs/ROADMAP.md "Phase 3: images".
+
+[Unit]
+Description=Wikipedia mirror reader images (fetch and cache the images of articles read)
+Documentation=file:///opt/wiki-mirror/docs/OPERATIONS.md
+After=network-online.target
+Wants=network-online.target
+ConditionPathIsDirectory=/var/lib/wiki-mirror/media
+
+[Service]
+Type=simple
+User=wikimirror-media
+Group=wikimirror
+ExecStart=/opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror media
+RuntimeDirectory=wiki-mirror-media
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+# Group-readable cache and statistics (the API user is in group wikimirror), nothing for anyone
+# else.
+UMask=0027
+
+Restart=on-failure
+RestartSec=30
+# Exit 2 is "my configuration is wrong"; half a minute later it still is.
+RestartPreventExitStatus=2
+
+Nice=10
+MemoryMax=512M
+
+# Hardening. One writable place: the image cache. It talks to Wikimedia's media servers and
+# listens on its own local socket. What it cannot see of the mirror's files: the header.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/wiki-mirror/media
+InaccessiblePaths=-/var/lib/wiki-mirror/state -/var/lib/wiki-mirror/articles -/var/lib/wiki-mirror/qdrant
+TemporaryFileSystem=/etc/wiki-mirror:ro
+BindReadOnlyPaths=-/etc/wiki-mirror/mirror.yaml
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

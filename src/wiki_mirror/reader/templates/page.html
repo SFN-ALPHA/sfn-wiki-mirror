@@ -1,0 +1,27 @@
+{#
+The page view of one article: the frame of article.html around the article's cleaned HTML, with
+its links, images and tables.
+
+How it fits: rendered by `reader.pages` for GET /reader/wiki/<Title> when the snapshot's pages
+file holds the article's revision, with what article.html takes (`body` apart) and `html`.
+Design pointer: docs/ROADMAP.md "Phase 2: real pages" and "Phase 3: images".
+
+Constraints: `html` is the one value any template receives as markup (`markupsafe.Markup`, made
+in `reader.pages` and nowhere else); autoescaping stays on for everything else. It goes inside
+`div.wm-page`, which every stylesheet rule for article content is scoped to and which keeps that
+content inside its own box. The one form posts the title back to the reader, where the guard
+refuses it from another site.
+-#}
+{% extends "article.html" %}
+
+{% block article_body %}
+<div class="wm-page">{{ html }}</div>
+{% endblock %}
+
+{% block footer_extra %}
+<p>Images are from Wikimedia Commons and English Wikipedia. Each links to its file page, which names its author and licence.</p>
+<form method="post" action="/reader/tools/refresh-images">
+  <input type="hidden" name="title" value="{{ article.title }}">
+  <button type="submit">Refresh this article's images</button>
+</form>
+{% endblock %}

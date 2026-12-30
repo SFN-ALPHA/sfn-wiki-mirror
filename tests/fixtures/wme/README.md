@@ -26,9 +26,28 @@ reads the rendered HTML). Nothing else was edited or truncated; every record is 
 | 1947-48 Klass B season | three `wikitable`s, a navbox |
 | 1765 in Great Britain | headings, nested lists, a captioned figure, a reference list with CS1 citations, a "See also" section |
 
-**What is NOT here: mathematics.** None of the 40 sampled records contains a formula, so the
-parser's math handling is tested with a small HTML snippet written inside `test_parse.py` in the
-shape MediaWiki's Math extension documents (`span.mwe-math-element` holding a `math` element with
-an `alttext` and a fallback `img`). It is the one test input that is not a real record; replace
-it with a cut from a real article (Mass-energy equivalence, say) when a chunk containing one is
-downloaded.
+**What is NOT in this file: mathematics.** None of the 40 sampled records contains a formula, so
+the parser's math handling is tested with a small HTML snippet written inside `test_parse.py` in
+the shape MediaWiki's Math extension documents (`span.mwe-math-element` holding a `math` element
+with an `alttext` and a fallback `img`). `records_2026_12.ndjson`, below, does hold formulae; the
+parser's snippet stays as it is.
+
+## `records_2026_12.ndjson`
+
+Two more real records, from a later snapshot, because December's markup differs from October's:
+thumbnails are on `thumb.wikimedia.org`, and image addresses carry a tracking query
+(`?utm_source=...`). The cleaner and image address tests read them (`tests/wiki_mirror/`).
+
+**Source.** Wikimedia Enterprise snapshot `enwiki_namespace_0`, dated 2026-12-01, chunk 200
+(`enwiki_namespace_0_chunk_200`), read 2026-12-29.
+
+**Licence.** As above: CC BY-SA 4.0, attributed to Wikipedia contributors. Each record carries its
+own `license` and `url` fields.
+
+**How they were cut.** Two whole records; the only change was removing `article_body.wikitext`
+from each. Nothing else was edited or truncated.
+
+| Record | Why it is here |
+|---|---|
+| Sparse matrix | seven formulae (hidden MathML, each with a fallback image), thumbnails on `thumb.wikimedia.org` with the query, three navboxes, `mw:FallbackId` heading anchors |
+| Electrical, Electronic, Telecommunications and Plumbing Union | an unscaled original on `upload.wikimedia.org` under `/wikipedia/en/`, thumbnails, an infobox, an `ambox`, a `wikitable` |

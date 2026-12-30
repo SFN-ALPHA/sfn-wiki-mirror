@@ -9,10 +9,14 @@ after each successful build with `--catch-up-only`, or by hand with `wiki-mirror
 `catchup.choose_mode` decides: a catch-up of the existing collection in place, which is what
 every month after the first needs; a full embedding of every passage, for the first run or on
 `--full`; or nothing; `--catch-up-only` does the first and otherwise exits 0 having started
-nothing, so an automatic start can never begin a days-long full run), `maintain`
-heals Qdrant (resumes paused collections, keeps the semantic collection's settings) and records
-what it saw, run every 15 minutes by `wiki-mirror-maintain.timer`, `status` shows where a build
-stands, and `key` manages the API keys of the other agents (reached as
+nothing, so an automatic start can never begin a days-long full run), `pages` stores each
+article's cleaned HTML for the web reader from the chunks on the NAS of the newest indexed
+snapshot (`pagebuild.run_pages`, run by `wiki-mirror-pages.service`: the first pass by hand with
+`wiki-mirror pages-now`, then after each monthly catch-up), `media` runs the reader's image
+fetcher (`mediacache.run_media`, its own service and user), `maintain` heals Qdrant (resumes
+paused collections, keeps the semantic collection's settings) and records what it saw, run every
+15 minutes by `wiki-mirror-maintain.timer`, `status` shows where a build and the pages pass
+stand, and `key` manages the API keys of the other agents (reached as
 `wiki-mirror key add|list|revoke`).
 
 Non-obvious constraints:
@@ -33,8 +37,10 @@ Non-obvious constraints:
   `embed --catch-up-only` is the exception to "`embed` without `embedding_url` is exit
   2": a box without an embedding server has no semantic index to catch up, which is a success
   that starts nothing (exit 0), and a refusal still exits 2. Any other embed
-  failure exits 1 and systemd restarts it from its checkpoint. `maintain` exits 0 whenever it
-  wrote its record,
+  failure exits 1 and systemd restarts it from its checkpoint. A `pages` failure exits 1 and is
+  not restarted (its unit has no `Restart=`); having no indexed snapshot is such a failure.
+  `media` exits with `run_media`'s own status (0 when off or stopped cleanly). `maintain` exits
+  0 whenever it wrote its record,
   whatever problems the record holds (they are for health to show), and 1 only when the record
   could not be written or the run raised.
 * **`maintain` never waits for the build lock and leaves the build state alone, with one
@@ -44,15 +50,18 @@ Non-obvious constraints:
   `downloading`, `parsing` or `indexing` while nobody holds the lock is a build that was killed
   (a signal skips the failure handler below), and `maintain` takes the lock for one read and one
   write to mark it `failed` (`maintain`, "A build that was killed is marked `failed`").
-* **One build at a time, and a failure always shows.** `download`, `parse`, `index`, `build` and
-  `embed` hold `build.build_lock` while they run; a second one exits 1 with "a build is already
-  running" and touches nothing. Any exception a stage raises ends with `phase="failed"` and a
-  short, secret-free error in the build state (`_record_failure`), so `/v1/wiki/health` and
-  `status` say so even when the failure came before the stage's own bookkeeping began. The
-  failure is recorded while the lock is still held, so `maintain` cannot mark the same build
-  interrupted first and replace the stage's reason with its own generic one. `embed` is
-  the exception: it never touches the build state, because a failing embedding run says nothing
-  about the index being served.
+* **One build at a time, and a failure always shows.** `download`, `parse`, `index`, `build`,
+  `embed` and `pages` hold `build.build_lock` while they run; a second one exits 1 with "a build
+  is already running" and touches nothing. Any exception a stage raises ends with
+  `phase="failed"` and a short, secret-free error in the build state (`_record_failure`), so
+  `/v1/wiki/health` and `status` say so even when the failure came before the stage's own
+  bookkeeping began. The failure is recorded while the lock is still held, so `maintain` cannot
+  mark the same build interrupted first and replace the stage's reason with its own generic one.
+  `embed` and `pages` are the exceptions: they never touch the build state, because a failing
+  embedding run or pages pass says nothing about the index being served (`pages` records its own
+  state in `state/pages.json`).
+* **`media` never takes the build lock**: it runs for ever, and a build must not wait for it.
+  It writes only under `data_dir/media`.
 * **`serve` refuses to start without `WIKI_MIRROR_API_KEY`**, with a malformed clients file
   (exit 2), and without a reachable Qdrant (it exits 1 so systemd retries once Qdrant is up,
   rather than serving "not ready" forever). It does *not* need a snapshot: it serves whatever
@@ -109,7 +118,7 @@ from wiki_mirror.config import (
 )
 from wiki_mirror.embed import EmbeddingClient, EmbedRefused, open_source_store, run_embed
 from wiki_mirror.enterprise import EnterpriseClient
-from wiki_mirror.index import aliased_collection, applied_snapshot, run_index
+from wiki_mirror.index import aliased_collection, applied_snapshot, indexed_snapshots, run_index
 from wiki_mirror.keys import (
     ClientKeyError,
     ClientKeys,
@@ -119,6 +128,8 @@ from wiki_mirror.keys import (
     revoke_client,
 )
 from wiki_mirror.maintain import QDRANT_TIMEOUT_SECONDS, run_maintenance
+from wiki_mirror.mediacache import run_media
+from wiki_mirror.pagebuild import read_pages_state, run_pages
 from wiki_mirror.records import SnapshotMeta
 from wiki_mirror.serving import ServedSnapshot, open_store_for_snapshot
 from wiki_mirror.store import ArticleStore, StoreError
@@ -150,8 +161,13 @@ _COMMANDS = {
         "bring the semantic collection up to the served snapshot (W2): a catch-up in place, "
         "or a full embedding for the first run or on --full; resumable"
     ),
+    "pages": (
+        "store each article's cleaned HTML for the web reader, from the chunks on the NAS; "
+        "resumable"
+    ),
     "maintain": "heal Qdrant (resume paused collections, keep settings) and record its state",
     "serve": "run the HTTP API",
+    "media": "run the image fetcher for the web reader (its own service)",
     "status": "show where the build stands and what is being served",
 }
 
@@ -250,6 +266,9 @@ def main(
     if args.command == "maintain":
         # Before the build lock, like `status` and `serve`: see the module docstring.
         return _maintain(config, err)
+    if args.command == "media":
+        # Before the build lock too: it runs for ever, in a unit and as a user of its own.
+        return run_media(config)
     if args.command == "key":
         return _key(config, args, out, err, euid)
     # `--catch-up-only` is the automatic start after a build: on a box without an embedding
@@ -272,6 +291,7 @@ def main(
             catch_up_only=args.catch_up_only,
             repair=args.repair,
         ),
+        "pages": _pages,
     }
     before: BuildState | None = None
     try:
@@ -312,7 +332,9 @@ def _stage_failed(
     before: BuildState | None,
     err: TextIO,
 ) -> int:
-    """Log a failed command, record it in the build state (not for `embed`) and say it on `err`.
+    """Log a failed command, record it in the build state and say it on `err`.
+
+    Not recorded for `embed` and `pages`: neither says anything about the index being served.
 
     The command line is the boundary: whatever a stage raises becomes an exit code and a logged
     traceback, so systemd records a failed unit instead of a Python crash. Must be called from
@@ -330,9 +352,10 @@ def _stage_failed(
         The exit code, 1.
     """
     logger.exception("%s failed", command)
-    if command != "embed":
-        # Not the embed stage: it does not touch the build state, and a failing embedding run
-        # must not turn `/v1/wiki/health` to `degraded` while the served index is fine.
+    if command not in ("embed", "pages"):
+        # Not the embed or pages stage: they do not touch the build state, and a failing
+        # embedding run or pages pass must not turn `/v1/wiki/health` to `degraded` while the
+        # served index is fine. The pages stage records its own state (`state/pages.json`).
         _record_failure(config, command, exc, before)
     err.write(f"wiki-mirror: {command} failed: {type(exc).__name__}: {exc}\n")
     return 1
@@ -416,6 +439,51 @@ def _index(config: MirrorConfig, store_file: Path | None = None) -> int:
     finally:
         client.close()
         store.close()
+
+
+def _pages(config: MirrorConfig) -> Path:
+    """Fill the web reader's pages file for the newest indexed snapshot.
+
+    Only the snapshot is taken from its article store, which is closed again before the hours the
+    pass takes: the pass reads the chunk archives on the NAS, not the store (`pagebuild`). The
+    build lock `main` holds keeps a build from replacing the store or the chunks meanwhile.
+
+    Args:
+        config: Service settings.
+
+    Returns:
+        The path of the finished pages file; one already complete is returned at once.
+
+    Raises:
+        BuildError: No snapshot has both a finished keyword index and a complete article store,
+            or the pass failed (see `pagebuild.run_pages`).
+    """
+    snapshot = _newest_indexed_snapshot(config)
+    if snapshot is None:
+        msg = "no indexed snapshot to build pages for; run a build first"
+        raise BuildError(msg)
+    return run_pages(config, snapshot)
+
+
+def _newest_indexed_snapshot(config: MirrorConfig) -> SnapshotMeta | None:
+    """The newest snapshot with a finished keyword index and a complete article store, or None.
+
+    The newest store alone would not do: after a build that parsed and then failed to index, its
+    month is not the one served, and the pass would spend hours on pages nobody sees. The pass
+    has no network, so which months are indexed comes from the index states on disk
+    (`index.indexed_snapshots`), not from Qdrant's alias.
+    """
+    for tag in sorted(indexed_snapshots(config.data_dir), reverse=True):
+        try:
+            store = open_store_for_snapshot(config, tag)
+        except StoreError as exc:
+            logger.warning("pages: passing over snapshot %s: %s", tag, exc)
+            continue
+        try:
+            return store.snapshot
+        finally:
+            store.close()
+    return None
 
 
 def _embed(
@@ -699,11 +767,13 @@ def _maintain(config: MirrorConfig, err: TextIO) -> int:
 
 
 def _status(config: MirrorConfig, out: TextIO) -> int:
-    """Print the build state, the last code update and what is being served, if anything."""
+    """Print the build and pages states, the last code update and what is served, if anything."""
     try:
         report: dict[str, Any] = {"build": dataclasses.asdict(read_build_state(config.data_dir))}
     except (OSError, ValueError) as exc:
         report = {"build": {"phase": "unknown", "error": f"unreadable: {type(exc).__name__}"}}
+    # The web reader's pages pass (`state/pages.json`); it never raises for what is there.
+    report["pages"] = dataclasses.asdict(read_pages_state(config.data_dir))
     # The last code update (update.sh), or None; `wiki-mirror status` prints it as a line.
     report["update"] = read_update_record(config.data_dir)
     client = QdrantClient(url=config.qdrant_url)

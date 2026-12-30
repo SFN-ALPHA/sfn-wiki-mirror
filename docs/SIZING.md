@@ -86,6 +86,11 @@ merge has finished (10 segments); the final on-disk figure is not yet recorded.
   ([D13](DECISIONS.md#d13)), and a catch-up checks for about 25 GB of Qdrant vacuum room before it writes.
   On ZFS, give the article stores a dataset of their own with `recordsize=16K` and `primarycache=all`
   ([OPERATIONS.md](OPERATIONS.md#memory-and-disk-guidance)).
+- The web reader's article pages are **not** in the figures above. A pages file is about **60 GB** per snapshot (an
+  estimate from one chunk; no pass has run over a whole snapshot) and lives and dies with its article store. Two
+  snapshots are normally kept, so about 120 GB from the second month, with a third while the semantic index needs an
+  older store. The image cache takes up to
+  `media_cache_gb` (20 GB by default). Both are optional ([OPERATIONS.md](OPERATIONS.md#article-pages)).
 - RAM for Qdrant, pinned: **7.4-7.5 GB** at rest, measured after the on-disk rebuild finished on 2026-10-23 (7.52 GB
   of anonymous memory in the cgroup; the estimate had been 7.0 GB), and 0.14 GB for the API. The goal, a mirror whose
   pinned memory stays under 10 GB, is met. Before the change the pinned memory was 19.2 GB with the rebuild 62% done,

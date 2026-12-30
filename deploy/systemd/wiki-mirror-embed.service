@@ -35,6 +35,25 @@
 # next `embed-now`; the build unit clears a stale file when a build starts (its header). `--dry-run`
 # is never given here: `wiki-mirror embed-now --dry-run` runs it in the foreground.
 #
+# **Then the reader's pages pass, once the operator has run one.** The monthly cycle is build,
+# then this catch-up, then wiki-mirror-pages.service: the catch-up goes first so that semantic
+# search is back as early as without the pages, which follow (about 3 hours). The first pass is
+# the operator's (`wiki-mirror pages-now`): until it has written
+# /var/lib/wiki-mirror/state/pages.json this unit starts nothing, so a box that only takes the
+# nightly update never spends the hours and the disk unasked. From then on each successful or
+# refused catch-up starts one. The second ExecStopPost does that when this run ends in success
+# (the "nothing to do" exit 0 of a box with no semantic index included) or in a refusal (exit 2,
+# which is not retried, so the pages need not wait for the person who decides). It does not start
+# it after a failure that Restart=on-failure retries: the pages pass would then hold the build
+# lock and every retry would spend itself on the lock; the retry that succeeds starts it. Nor
+# after a `systemctl stop` of this run. If the retries are used up the pages pass does not start
+# that month, the reader keeps its text view and says so, and `wiki-mirror pages-now` starts it
+# by hand. `--no-block` because this unit must not wait hours in its stop phase. `+`: as root,
+# because this unit's user may not start units. `-`: a start that itself fails (a masked pages
+# unit) is logged and ignored, rather than marking this unit failed and having it retried. A pass
+# whose pages file is already complete exits 0 at once, so the extra start after a manual
+# `embed-now` is harmless.
+#
 # **Qdrant's memory cap is not touched here.** After a catch-up Qdrant's anonymous memory stays
 # near 16-17 GB until its optimizer has indexed and vacuumed the rewritten segments, and under a
 # 24G cap every search, keyword search included, timed out (2026-11-29). Qdrant now runs at 28G
@@ -112,6 +131,10 @@ ExecStart=/opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror embed $EMBED_ARGS
 # runs with the same argument again), and so does a refusal (exit 2): the next `embed-now`
 # rewrites it, and the next build's start clears it (its header).
 ExecStopPost=+/bin/sh -c 'if [ "$$SERVICE_RESULT" = success ]; then rm -f /run/wiki-mirror/embed.args; fi'
+# The reader's pages pass comes after the catch-up (the header): on success, and on a refusal
+# (exit 2), never after a failure that will be retried, and only once a first pass has left its
+# state file. `$$` as above.
+ExecStopPost=-+/bin/sh -c 'case "$$SERVICE_RESULT:$$EXIT_STATUS" in success:*|exit-code:2) if [ -e /var/lib/wiki-mirror/state/pages.json ]; then /usr/bin/systemctl start --no-block wiki-mirror-pages.service; fi ;; esac'
 # Group-readable output (the API user is in group wikimirror), nothing for anyone else.
 UMask=0027
 

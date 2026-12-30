@@ -26,7 +26,9 @@ The guard's one exception, the reader's cookie (docs/ROADMAP.md "The reader"): t
 on every path outside `/reader`, under a root path that could remap one and when it holds the
 primary key, a browser without a key sent to sign in (401 for a write), a revoked key's cookie, a
 shadowing cookie, a write posted from another origin (403), no cookie value in any log line, and
-which paths need no key.
+which paths need no key. Also the reader's wiring to the pages file and the image fetcher's
+socket: a signed-out image request and a cross-site post to the image tools tell the fetcher
+nothing.
 
 See docs/DESIGN.md section 6.
 """
@@ -36,6 +38,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import socket
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
@@ -94,6 +97,14 @@ from wiki_mirror.keys import (
     ClientKeys,
     add_client,
     revoke_client,
+)
+from wiki_mirror.pagehtml import CLEANER_VERSION, clean_page
+from wiki_mirror.pagestore import (
+    PageRow,
+    PageStoreWriter,
+    building_path,
+    compress_html,
+    pages_path,
 )
 from wiki_mirror.progress import ProgressPublisher, progress_file
 from wiki_mirror.records import MAX_PAGE_ID, Article
@@ -3466,3 +3477,107 @@ def test_api_reader_sign_out_ends_the_session(reader_app: _ReaderApp) -> None:
     reader_app.client.post("/reader/sign-out", follow_redirects=False)
     response = reader_app.client.get("/reader/", follow_redirects=False)
     assert response.status_code == 303
+
+
+# -- article pages and images through the whole app --------------------------------------------
+
+_IMAGE = "upload/commons/a/a9/Mercury.jpg"
+
+
+@dataclass
+class _WatchedApp:
+    """A reader app whose image fetcher socket the test holds, over a snapshot with one page."""
+
+    app: _ReaderApp
+    inbox: socket.socket
+
+    def sent(self) -> list[str]:
+        """The datagrams the fetcher has received since the last call."""
+        messages = []
+        while True:
+            try:
+                messages.append(self.inbox.recv(2000).decode("ascii"))
+            except BlockingIOError:
+                return messages
+
+
+@pytest.fixture
+def watched_app(
+    app_factory: AppFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[_WatchedApp]:
+    # A relative name: an `AF_UNIX` path is limited to about 107 bytes.
+    monkeypatch.chdir(tmp_path)
+    keys_path = tmp_path / "clients.json"
+    key = add_client(keys_path, "browser")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as inbox:
+        inbox.bind("n.sock")
+        inbox.setblocking(False)
+        client, config = app_factory(clients_file=keys_path, media_socket=Path("n.sock"))
+        snapshot = make_snapshot()
+        final = pages_path(config.data_dir, snapshot)
+        writer = PageStoreWriter.create(
+            building_path(final), snapshot, cleaner_version=CLEANER_VERSION
+        )
+        page = clean_page(
+            f'<p><img src="//upload.wikimedia.org/wikipedia/{_IMAGE.removeprefix("upload/")}">'
+            "</p>"
+        )
+        article = _articles()[1]
+        row = PageRow(article.page_id, article.revision_id, compress_html(page.html), "[]")
+        writer.add_many([row])
+        for chunk_id in snapshot.chunk_ids:
+            writer.mark_chunk_done(chunk_id)
+        writer.finalize(final)
+        yield _WatchedApp(_ReaderApp(client, key), inbox)
+
+
+def test_api_reader_page_view_and_its_image_reach_the_fetcher_through_the_app(
+    watched_app: _WatchedApp,
+) -> None:
+    _sign_in(watched_app.app)
+    client = watched_app.app.client
+    page = client.get("/reader/wiki/Mercury")
+    assert f'<div class="wm-page"><p><img src="/reader/media/{_IMAGE}"' in page.text
+    assert "https://upload.wikimedia.org" in page.headers["content-security-policy"]
+    image = client.get(
+        f"/reader/media/{_IMAGE}", headers={"Accept": "image/*"}, follow_redirects=False
+    )
+    assert (image.status_code, image.headers["referrer-policy"]) == (302, "origin")
+    assert watched_app.sent() == ["A", f"W {_IMAGE}"]
+
+
+@pytest.mark.parametrize("path", [f"/reader/media/{_IMAGE}", "/reader/wiki/Mercury"])
+def test_api_reader_signed_out_image_or_article_request_tells_the_fetcher_nothing(
+    watched_app: _WatchedApp, path: str
+) -> None:
+    response = watched_app.app.client.get(
+        path, headers={"Accept": "image/*"}, follow_redirects=False
+    )
+    assert response.status_code == 303
+    assert response.headers["location"].startswith("/reader/sign-in")
+    assert watched_app.sent() == []
+
+
+@pytest.mark.parametrize("path", ["/reader/tools/recheck-images", "/reader/tools/refresh-images"])
+def test_api_reader_image_tools_refuse_another_site_and_tell_the_fetcher_nothing(
+    watched_app: _WatchedApp, path: str
+) -> None:
+    _sign_in(watched_app.app)
+    client = watched_app.app.client
+    form = {"title": "Mercury"}
+    refused = client.post(
+        path, data=form, headers={"Origin": "http://evil.example"}, follow_redirects=False
+    )
+    assert (refused.status_code, refused.json()["error"]) == (403, "forbidden")
+    assert watched_app.sent() == []
+    done = client.post(
+        path, data=form, headers={"Origin": "http://testserver"}, follow_redirects=False
+    )
+    assert done.status_code == 303
+    assert watched_app.sent() == (["C"] if path.endswith("recheck-images") else [f"R {_IMAGE}"])
+
+
+def test_api_reader_sign_in_page_keeps_the_strict_policy(watched_app: _WatchedApp) -> None:
+    response = watched_app.app.client.get("/reader/sign-in")
+    assert "img-src 'self';" in response.headers["content-security-policy"]
+    assert "wikimedia.org" not in response.headers["content-security-policy"]

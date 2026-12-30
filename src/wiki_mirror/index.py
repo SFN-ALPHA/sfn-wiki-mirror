@@ -80,10 +80,12 @@ Non-obvious constraints:
   collection keeps the store of its `applied_snapshot`. So does the semantic index: the store of
   the `applied_snapshot` of the collection behind the alias `wikipedia_semantic` is kept too
   (only the alias target, so an abandoned semantic collection pins nothing), because the
-  semantic catch-up needs it to find renamed pages (docs/DECISIONS.md D13). When Qdrant cannot
-  say where that alias points, no store or index state is deleted, and a warning says so. A
-  collection deleted early leaves its store and index state for this same pruning. Newer files
-  are never touched: they are the resumable work of a build in progress.
+  semantic catch-up needs it to find renamed pages (docs/DECISIONS.md D13). A snapshot's pages
+  file for the web reader (`pagestore`), finished or not, is kept or deleted with its store.
+  When Qdrant cannot say where that alias points, no store, pages file or index state is
+  deleted, and a warning says so. A collection deleted early leaves its store and index state
+  for this same pruning. Newer files are never touched: they are the resumable work of a build
+  in progress.
 * **A new store or collection needs free disk** (`min_free_disk_gb`), checked before it is
   created.
 * **The build state is written through `build.write_build_state`**; tests inject their own
@@ -119,6 +121,7 @@ from wiki_mirror.build import (
     write_build_state,
 )
 from wiki_mirror.config import MirrorConfig
+from wiki_mirror.pagestore import discard_building
 from wiki_mirror.passages import CHUNK_CONFIG, CHUNKER_VERSION
 from wiki_mirror.passages import chunker_fingerprint as _chunker_fingerprint
 from wiki_mirror.records import (
@@ -146,6 +149,7 @@ __all__ = [
     "index_state_file",
     "indexable_chunks",
     "indexed_chunker",
+    "indexed_snapshots",
     "passage_payload",
     "recorded_passages",
     "run_index",
@@ -383,6 +387,26 @@ def applied_snapshot(data_dir: Path, collection: str) -> str | None:
     state = _state_object(data_dir, collection)
     value = None if state is None else state.get("applied_snapshot")
     return value if isinstance(value, str) and _SNAPSHOT_TAG.fullmatch(value) else None
+
+
+def indexed_snapshots(data_dir: Path) -> frozenset[str]:
+    """The snapshots that a finished keyword index reflects, by every index state on disk.
+
+    For a caller that cannot ask Qdrant where the alias points (the pages pass has no network):
+    each index state is read with `applied_snapshot`, so a build that has not finished indexing
+    counts for nothing, and a collection updated in place counts for what it reflects now.
+
+    Args:
+        data_dir: The service's local data directory.
+
+    Returns:
+        The eight-digit snapshot tags; empty when there is no usable index state.
+    """
+    names = (
+        f"wikipedia_lexical_{path.stem.removeprefix('index_lexical_')}"
+        for path in (data_dir / "state").glob("index_lexical_*.json")
+    )
+    return frozenset(tag for name in names if (tag := applied_snapshot(data_dir, name)))
 
 
 def recorded_passages(data_dir: Path, collection: str) -> int | None:
@@ -1046,7 +1070,7 @@ def _semantic_store_tags(config: MirrorConfig, client: QdrantClient) -> frozense
 def _prune_local(
     config: MirrorConfig, new_tag: str, kept: frozenset[str], client: QdrantClient
 ) -> None:
-    """Delete the article stores and index states of snapshots that have dropped out of the pair.
+    """Delete the stores, pages files and index states of snapshots that dropped out of the pair.
 
     Runs after the alias swap, so a failure to delete costs disk, never correctness: it is
     logged and the next build tries again.
@@ -1056,6 +1080,10 @@ def _prune_local(
     its born tag but from W3 on can be newer). A kept collection whose `applied_snapshot` cannot
     be read keeps the store of its born tag instead: pruning is the one place where guessing wrong
     deletes something, so the doubt is resolved towards keeping.
+
+    A snapshot's pages file (`pagestore.pages_path`, and its unfinished `.building` form) shares
+    the life of its article store: the same tags keep it and the same rules delete it
+    (docs/ROADMAP.md, "Phase 2: real pages").
 
     The semantic index needs a store too: the one named by the `applied_snapshot` of the
     collection behind the alias `wikipedia_semantic` (`_semantic_store_tags`, D13). When Qdrant
@@ -1085,7 +1113,9 @@ def _prune_local(
         for collection in kept
         if (tag := _born(collection)) is not None
     } | semantic_tags
-    stores = re.compile(rf"^{re.escape(config.snapshot_identifier)}_(\d{{8}})\.db$")
+    stores = re.compile(
+        rf"^{re.escape(config.snapshot_identifier)}_(\d{{8}})\.(?:db|pages|pages\.building)$"
+    )
     states = re.compile(r"^index_lexical_(\d{8})\.json$")
     for directory, pattern, keep_tags in (
         (config.data_dir / "articles", stores, store_tags),
@@ -1100,7 +1130,11 @@ def _prune_local(
             if found is None or found[1] >= new_tag or found[1] in keep_tags:
                 continue
             try:
-                entry.unlink()
+                if entry.name.endswith(".building"):
+                    # With its journal and WAL, which must never outlive it (`pagestore`).
+                    discard_building(entry)
+                else:
+                    entry.unlink()
             except OSError:
                 logger.warning("index: could not delete the superseded file %s", entry.name)
             else:

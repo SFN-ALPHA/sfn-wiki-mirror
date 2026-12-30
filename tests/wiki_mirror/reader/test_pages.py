@@ -1,5 +1,8 @@
 """Qualifies `reader.pages`: every reader page, the header, the redirects and the stylesheet.
 
+The page view, the images, their tools and the settings page's two sections about them are in
+`test_page_view.py`.
+
 The router runs in a small app of its own, with a middleware standing in for the API's guard,
 over a real finalized store and an in-memory index (with a fake embedding server where the lab
 needs all three modes), or a stub search for the index errors. The clock and the random pick
@@ -19,8 +22,10 @@ import logging
 import re
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -36,6 +41,7 @@ from tests.fixtures.wiki_mirror_fakes import (
     make_article,
     served_over,
 )
+from wiki_mirror.mediacache import MediaNotifier
 from wiki_mirror.reader.pages import article_url, build_pages_router
 from wiki_mirror.reader.prefs import Prefs, encode
 from wiki_mirror.reader.templating import SECURITY_HEADERS
@@ -47,6 +53,8 @@ pytestmark = pytest.mark.contract
 
 _HOSTILE = '<script>alert(1)</script> "><img src=x>'
 _ODD_TITLES = ("Why? 100% sure #1", 'The "Best" of & more', "AC/DC")
+#: A data directory with no pages file, cached image or statistics in it.
+_NO_DATA = Path("/nonexistent/wiki-mirror-test")
 
 #: Builds a client over a real store holding the given articles.
 ReaderFactory = Callable[[list[Article]], TestClient]
@@ -97,7 +105,13 @@ def _app(
         request.state.client = "tester"
         return await call_next(request)  # type: ignore[misc]
 
-    router = build_pages_router(served, health_source, **options)  # type: ignore[arg-type]
+    router = build_pages_router(
+        served,  # type: ignore[arg-type]
+        health_source,
+        data_dir=_NO_DATA,
+        notifier=Mock(spec_set=MediaNotifier),
+        **options,
+    )
     app.include_router(router)
     return TestClient(app, base_url=base_url, follow_redirects=False)
 
@@ -503,13 +517,15 @@ def _checked(text: str) -> list[tuple[str, str]]:
 
 
 def test_settings_page_shows_the_current_preferences(reader: TestClient) -> None:
-    response = reader.get("/reader/settings", headers=_cookie(Prefs("dark", "small", "hybrid", 10)))
+    prefs = Prefs("dark", "small", "hybrid", 10, "local")
+    response = reader.get("/reader/settings", headers=_cookie(prefs))
     assert response.status_code == 200
     assert _checked(response.text) == [
         ("theme", "dark"),
         ("text_size", "small"),
         ("mode", "hybrid"),
         ("results", "10"),
+        ("images", "local"),
     ]
     assert 'action="/reader/sign-out"' in response.text
 

@@ -17,7 +17,12 @@ from pathlib import Path
 
 import pytest
 
-from wiki_mirror.parse import PARSER_VERSION, iter_chunk_articles, parse_record
+from wiki_mirror.parse import (
+    PARSER_VERSION,
+    iter_chunk_articles,
+    iter_chunk_records,
+    parse_record,
+)
 from wiki_mirror.records import text_hash
 
 Records = dict[str, dict[str, object]]
@@ -455,3 +460,40 @@ def test_iter_chunk_articles_not_an_archive_raises(tmp_path: Path) -> None:
     junk.write_bytes(b"this is not gzip")
     with pytest.raises(tarfile.ReadError):
         list(iter_chunk_articles(junk))
+
+
+# -- iter_chunk_records ------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_iter_chunk_records_yields_the_decoded_records_in_file_order(
+    tmp_path: Path, wme_records: Records
+) -> None:
+    talk = dict(wme_records["Adaptive beamformer"], namespace={"identifier": "1"})
+    wanted = [*wme_records.values(), talk]  # no namespace filtering: that is the caller's
+    chunk = _write_chunk(tmp_path / "c.tar.gz", [json.dumps(record).encode() for record in wanted])
+    assert list(iter_chunk_records(chunk)) == wanted
+
+
+@pytest.mark.unit
+def test_iter_chunk_records_malformed_lines_are_skipped_and_counted_in_one_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    lines = [b'{"a": 1}', b'{"name": "broken', b"", b"[1]", b'{"a": 2}']
+    chunk = _write_chunk(tmp_path / "c.tar.gz", lines)
+    with caplog.at_level(logging.WARNING, logger="wiki_mirror.parse"):
+        records = list(iter_chunk_records(chunk))
+    assert records == [{"a": 1}, {"a": 2}]
+    assert [record.getMessage() for record in caplog.records] == [
+        "skipped 2 malformed NDJSON lines"
+    ]
+    assert "broken" not in caplog.text
+
+
+@pytest.mark.unit
+def test_iter_chunk_records_truncated_archive_raises(tmp_path: Path, wme_records: Records) -> None:
+    lines = [json.dumps(record).encode() for record in wme_records.values()]
+    chunk = _write_chunk(tmp_path / "c.tar.gz", lines)
+    chunk.write_bytes(chunk.read_bytes()[:-200])
+    with pytest.raises((EOFError, tarfile.ReadError)):
+        list(iter_chunk_records(chunk))

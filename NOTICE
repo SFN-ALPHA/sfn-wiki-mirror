@@ -4,9 +4,9 @@ Code and documentation
   Copyright (c) 2026 SFN-ALPHA, released under the MIT License (see LICENSE).
 
 Wikipedia content in the test fixtures
-  Two files under tests/fixtures/ are not covered by the MIT License. They contain
-  text from English Wikipedia, which is licensed under the Creative Commons
-  Attribution-ShareAlike 4.0 International licence (CC BY-SA 4.0,
+  Three files under tests/fixtures/ are not covered by the MIT License. They
+  contain text from English Wikipedia, which is licensed under the Creative
+  Commons Attribution-ShareAlike 4.0 International licence (CC BY-SA 4.0,
   https://creativecommons.org/licenses/by-sa/4.0/), and is attributed to
   Wikipedia contributors:
 
@@ -17,20 +17,31 @@ Wikipedia content in the test fixtures
       url fields, and the url leads to the article's page history, which lists
       its authors.
 
-    tests/fixtures/vendored_golden.json
-      Test data derived from text in those articles. It is a derivative work
-      and is shared under the same CC BY-SA 4.0 licence.
+    tests/fixtures/wme/records_2026_12.ndjson
+      Two more whole article records ("Sparse matrix" and "Electrical,
+      Electronic, Telecommunications and Plumbing Union"), taken the same way
+      from the snapshot dated 2026-12-01. The records hold the articles' text
+      and the addresses of their images, not the images themselves.
 
-  If you redistribute this repository, keep these two files under CC BY-SA 4.0
-  with this notice, or leave them out (the service itself does not need them;
-  only the test suite reads them).
+    tests/fixtures/vendored_golden.json
+      Test data derived from text in the eight articles. It is a derivative
+      work and is shared under the same CC BY-SA 4.0 licence.
+
+  If you redistribute this repository, keep these three files under CC BY-SA
+  4.0 with this notice, or leave them out (the service itself does not need
+  them; only the test suite reads them).
 
 Wikipedia content in the screenshots
   The three images under docs/images/ show the web reader displaying text from
-  three of those fixture articles ("Adaptive beamformer", "2018-19 England
-  Korfball League" and "1947-48 Klass B season"). That text is under the same
-  CC BY-SA 4.0 licence, attributed to Wikipedia contributors; each article's
-  page history is at the url in its fixture record.
+  three of those fixture articles ("Sparse matrix", "2018-19 England Korfball
+  League" and "1947-48 Klass B season"). That text is under the same CC BY-SA
+  4.0 licence, attributed to Wikipedia contributors; each article's page
+  history is at the url in its fixture record.
+
+  Two of them (reader-article.png and reader-phone.png) also show one image
+  from Wikimedia Commons, "Finite element sparse matrix.png" by Oleg
+  Alexandrov, which its author released into the public domain
+  (https://commons.wikimedia.org/wiki/File:Finite_element_sparse_matrix.png).
 
 The Wikipedia mirror this software builds holds Wikipedia text under the same
 CC BY-SA 4.0 licence. Quote it with attribution: the snapshot date and the

@@ -61,6 +61,12 @@ download, about 14 hours for the first build. You also need a free Wikimedia Ent
    key up without a restart.
 8. For a person with a browser: `wiki-mirror key add reader`, then open `http://<mirror-host>:8300/reader/` and
    paste that key at sign-in (the primary key is refused there). docs/OPERATIONS.md, "The reader".
+9. Optional, for that reader: to have the box keep its own copies of the images of the articles read (until then
+   the browser loads them from Wikimedia), set `media_contact` in `/etc/wiki-mirror/mirror.yaml` to an email address
+   or URL that Wikimedia can use to reach you (it is sent in the image fetcher's User-Agent, as their policy asks),
+   then `systemctl restart wiki-mirror-media`. A box installed before the image fetcher also has to run
+   `/opt/wiki-mirror/deploy/install.sh` again: that is what adds the fetcher's user, its directory and its firewall
+   rule. The nightly update does not.
 
 ## Files
 
@@ -90,12 +96,14 @@ download, about 14 hours for the first build. You also need a free Wikimedia Ent
 |---|---|---|
 | `wikimirror` | the API | :8300 in from the LAN; out, only the optional embedding server (`site.env`), to embed a semantic question, and nothing else |
 | `wikimirror-sync` | download, parse, index, embed, maintain | tcp 443 to the internet (private and shared ranges excluded), the optional embedding server (`site.env`); holds `enterprise.env` |
+| `wikimirror-media` | the image fetcher (once `media_contact` is set) | tcp 443 to Wikimedia's public IPv4 networks (Cloud Services' left out), and nothing else; on loopback only DNS, so not Qdrant; holds no key |
 | `qdrant` | Qdrant | none out; loopback only |
 | `root` | install, update | tcp 80/443 anywhere, git-over-SSH to GitHub, DHCP renewals to the LAN |
 | `_apt` | apt's download worker (it drops privileges to this user) | tcp 80/443 anywhere, ipv4 |
 
 The checkout `/opt/wiki-mirror` is root-owned; no service account can change the code it
-runs. `wikimirror` and `wikimirror-sync` share the group `wikimirror`, so the API reads what the build writes.
+runs. `wikimirror`, `wikimirror-sync` and `wikimirror-media` share the group `wikimirror`, so the API reads what
+the build and the image fetcher write.
 
 Keys: the primary key (client name `primary`) is `WIKI_MIRROR_API_KEY` in `mirror.env` (root, 0600,
 read by systemd). Every other client's is a SHA-256 hash in `clients.json` (root:wikimirror 0640, so the API can check keys and
