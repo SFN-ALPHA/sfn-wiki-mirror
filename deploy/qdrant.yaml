@@ -1,4 +1,4 @@
-# Qdrant 1.12.6 settings for the mirror's LXC (24 vCPU, 32 GB RAM, 8 GB at the least; local SSD).
+# Qdrant 1.12.6 settings for the mirror's LXC (6 cores, 32 GB RAM, 8 GB at the least; local SSD).
 # The source behind the comments below was read at tag v1.12.4; 1.12.5 and 1.12.6 are
 # data-consistency fixes and change none of the settings or the CPU-budget rules quoted here.
 #
@@ -49,7 +49,7 @@ storage:
     # cores at low priority (docs/BENCHMARKS.md).
     max_search_threads: 8
     # Total CPU the segment optimizers (HNSW builds, merges, vacuums, inverted-index builds)
-    # may use, summed over every collection: 8 of 24 cores. In Qdrant 1.12.4 this one number is
+    # may use, summed over every collection: 8 threads. In Qdrant 1.12.4 this one number is
     # both the threads of a single HNSW build and the cap on how many jobs run at once:
     #   * A job asks for `max_indexing_threads` CPUs, or when that is 0 (the default, and what
     #     the code leaves it at) for min(8, cores) = 8 here (`num_rayon_threads` in
@@ -78,15 +78,17 @@ storage:
     #     collections switched on together built one after the other, never more than 8
     #     threads; with budget 12 the second started at once, on 4.
     #   * Before 2026-12-04 the budget was 3: still one job at a time, but on 3 threads. The
-    #     default (0 = cores minus one = 23) would run three jobs at once, which is the kill
-    #     again. Do not raise this to 12 or more without also setting `max_indexing_threads` of
+    #     default (0 = cores minus one; 23 on the 24 cores this was written for) would run three
+    #     jobs at once, which is the kill again. Do not raise this to 12 or more without also setting `max_indexing_threads` of
     #     every collection, lexical too, to the budget (so one job always takes all of it);
     #     tests/deploy/test_qdrant_yaml.py holds the rule.
     #   * 8 is also inside Qdrant's own guidance for a build, "best to keep between 8 and 16 to
     #     prevent likelihood of building broken/inefficient HNSW graphs" (config/config.yaml,
     #     `max_indexing_threads`). Its HNSW threads run at nice 10 (`linux_low_thread_priority`,
     #     hnsw.rs), so searches, the API and the catch-up's builder threads win the cores they
-    #     need; 16 cores stay free.
+    #     need. This budget was measured and chosen while the reference box had no CPU limit;
+    #     it has been held to 6 cores since 2026-12-17, and an 8-thread build sharing 6 cores
+    #     has not been measured (docs/PERFORMANCE.md, "The reference box").
     optimizer_cpu_budget: 8
 
   optimizers:

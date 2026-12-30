@@ -338,7 +338,7 @@ Around that cycle, three smaller loops keep the box honest:
 
 | When | What | Why |
 |---|---|---|
-| Every 15 minutes | **Maintenance job**: resumes a paused Qdrant collection, restores the semantic index's settings to the code's, records Qdrant's memory, restarts and exact point counts | A paused collection or a silently drifting index shows up on health instead of going unnoticed |
+| Every 15 minutes | **Maintenance job**: resumes a paused Qdrant collection, restores the semantic index's settings to the code's, records Qdrant's memory, restarts and exact point counts, and deletes last month's keyword index 48 hours after a new one started serving ([D23](docs/DECISIONS.md#d23)) | A paused collection or a silently drifting index shows up on health instead of going unnoticed, and an index nobody queries stops taking the memory that semantic search needs |
 | Nightly, 02:20 (opt-in) | **Self-update** from `main`: fast-forward only, reinstall, restart the API (and a running image fetcher), and roll back if the API is not healthy within 60 seconds | Fixes arrive without a person, and a bad commit undoes itself |
 | Before every update | **Format guard**: if the new commit changes the on-disk format (`deploy/FORMAT`) and built data exists, the update is held for a person | Code is never run against an index it no longer matches |
 
@@ -391,7 +391,9 @@ sequenceDiagram
 ```
 
 A semantic or hybrid search that cannot be served fails with `503 semantic_unavailable` and a plain reason. It is
-never quietly answered with keyword results.
+never quietly answered with keyword results. At most 16 index queries run at once; a search that waits 2 seconds
+for a slot is refused with `503 search_busy`, so an overloaded box says so quickly and does not queue
+([docs/API.md](docs/API.md#limits-and-logging)).
 
 ### Showing an article
 
@@ -732,7 +734,7 @@ Enterprise account, because all of them are faked. Two rules matter more than th
 | Path | Holds |
 |---|---|
 | `src/wiki_mirror/` | The service: Enterprise client, parser, article store, indexer, embedding and catch-up, search, API, MCP server, web reader, CLI |
-| `tools/` | The golden-set generator and the passage-length evaluation |
+| `tools/` | The golden-set generator, the passage-length evaluation and the load benchmark (`wiki_bench.py`) |
 | `deploy/` | Installer, updater, the `wiki-mirror` command, systemd units, firewall and config templates |
 | `tests/` | Mirrors the tree above; faked dependencies in `tests/fixtures/` |
 | `docs/` | The documentation above, and the README's images in `docs/images/` |

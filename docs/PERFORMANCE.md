@@ -84,7 +84,7 @@ download is the longest stage on your link. Raise it only with the NAS's write s
 lexbor (a C parser) and streams plain text to a zstd spool; the parent process is the single SQLite writer. At most
 `parse_workers + 1` chunks are in flight, so the spool stays bounded ([ARCHITECTURE.md](ARCHITECTURE.md#components)).
 
-**Measured.** About 1 h 46 min on 2026-12-02 with `parse_workers` at 5 on a 24-core box. That is 4.1 chunks a minute
+**Measured.** About 1 h 46 min on 2026-12-02 with `parse_workers` at 5, on the reference box while it had no CPU limit. That is 4.1 chunks a minute
 overall, or about 73 s per chunk per worker (arithmetic: 5 workers x 106 min / 435 chunks), about 29 MB/s of
 uncompressed NDJSON per worker. The standard library's HTML parser was projected at most of a day on six cores
 (SIZING.md), which is why the parser is lexbor.
@@ -126,7 +126,7 @@ The first row's time is arithmetic from the rate (41.6M / 1,500 to 41.6M / 1,150
 **What matters.**
 
 * **Encoder CPU.** Five processes encode in parallel; the Dec rate is about the six-core rate plus a little, which
-  fits a stage still paced by five workers. Which of the encoders and Qdrant limits it on the 24-core box has not been
+  fits a stage still paced by five workers. Which of the encoders and Qdrant limits it on the reference box has not been
   measured.
 * **Qdrant's single-threaded work.** In Qdrant 1.12.4 the point copy of a merge runs on one thread, and the sparse
   inverted-index builds of the keyword collection are not given the optimizer's thread permit, so those phases hold the
@@ -514,7 +514,7 @@ Check `wiki-mirror status` first in every case; it names the stage and the reaso
 
 1. Find the stage: `wiki-mirror logs build` shows download, parse or index progress. Compare with the table at the top.
 2. Download: the WAN link and the NAS write speed; `download_concurrency` last.
-3. Parse: raise `parse_workers` from 5 if the box has idle cores. It is the largest unused resource on a 24-core box
+3. Parse: raise `parse_workers` from 5 if the box has idle cores. The reference box, held to 6, has none
    ([Parse](#parse)). Watch the build unit's memory against its 5G cap.
 4. Index: the same `parse_workers` sets the encoders. If the encoder processes are not at full CPU, look at Qdrant (its
    merges are one at a time and single-threaded in part) and at the disk; if Qdrant is the limit, more cores will not help.

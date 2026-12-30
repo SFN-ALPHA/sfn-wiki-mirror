@@ -404,7 +404,7 @@ top.
 merge_optimizer.rs`, `check_condition`, at tag v1.12.4): when a collection has more segments than
 `default_segment_number`, the optimizer merges its smallest segments, at least 3 at a time, as long as their
 cumulative vector size stays under `max_segment_size`. `default_segment_number` 0 means automatic: the CPU count
-clamped to 2..8, which was 6 on the reference box's six cores at the time (8 since it has 24). With a 10 GB cap about 9 one-GB segments go into each
+clamped to 2..8, which was 6 on the reference box's six cores at the time (8 since it has 24; *corrected 2026-12-30: it never had 24, it had no CPU limit from 2026-11-27 and has been held to 6 since 2026-12-17*). With a 10 GB cap about 9 one-GB segments go into each
 merge, and merging stops once the three smallest left exceed the cap, at about 10 or 11 segments in all. Each query
 then walks about 8 times fewer graphs and does about 8 times fewer rescoring reads, if the page faults scale with the
 segment count as measured above. **That is an expectation, to be measured after the merge, not asserted.**

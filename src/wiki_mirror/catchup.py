@@ -374,11 +374,12 @@ _SCROLL_PAGES: Final = 64
 #: box (2026-12-03, before the keep updates cut the write stage), building took 45 s of every
 #: minute, 28 s of it waiting on Qdrant's scrolls (about 40 a minute at 713 ms) and the rest on
 #: the store reads, `reconcile` and the moves' retrieve. Qdrant serves reads in parallel and the
-#: box has 24 cores, about 85% idle. `reconcile` is pure Python and threads share one interpreter
-#: lock: a local probe (2026-12-03, 1,500 articles of 34 KB, warm cache) took 1.04 ms a page on
-#: one thread and 1.20 ms on four, so threads overlap the waits and add no CPU. With about 17 s of
-#: every 45 that is computing, 45 / 17 = 3 threads keep the interpreter busy; the fourth covers a
-#: scroll that is slower than average. More would add memory, not speed.
+#: box, which had no CPU limit that week, was about 85% idle. `reconcile` is pure Python and
+#: threads share one interpreter lock: a local probe (2026-12-03, 1,500 articles of 34 KB, warm
+#: cache) took 1.04 ms a page on one thread and 1.20 ms on four, so threads overlap the waits and
+#: add no CPU. With about 17 s of every 45 that is computing, 45 / 17 = 3 threads keep the
+#: interpreter busy; the fourth covers a scroll that is slower than average. More would add
+#: memory, not speed.
 _BUILDERS: Final = 4
 
 #: Blocks cut and not yet taken by a window, per builder thread: a thread that has finished a

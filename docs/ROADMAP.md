@@ -7,7 +7,7 @@ documents link here and do not restate it. The phase names (W0 to W3) come from
 
 ## Where it is now
 
-As of 2026-12-09; the reader's lines as of 2026-12-30.
+As of 2026-12-09; the reader's and the speed lines as of 2026-12-30.
 
 * **Served:** the snapshot of 2026-12-01, built unattended and served since 2026-12-02: about 7.27M articles
   (7,270,257) and 41,848,744 passages. The semantic collection holds 41,848,746 points.
@@ -24,6 +24,12 @@ As of 2026-12-09; the reader's lines as of 2026-12-30.
   Phases 1 and 2 are deployed: the first pages pass ran on 2026-12-30 (7,272,064 pages, 4 h 41 min, 51.0 GB) and
   the box serves the page view. Phase 3 is deployed too: the fetcher has run since 2026-12-30 and keeps copies
   of the images viewed ([what is left](#what-is-left-on-the-box)).
+* **Speed:** measured under load on 2026-12-30 ([BENCHMARKS.md](BENCHMARKS.md)): 60 to 90 ms for a keyword
+  search and about 30 a second, 0.2 to 0.3 s for a semantic or hybrid one, about 500 article reads a second. Two
+  changes came out of it: Qdrant searches on 8 threads, and the maintenance job deletes the previous month's
+  keyword index 48 hours after a swap ([D23](DECISIONS.md#d23)), first exercised after the 2027-01-02 build. The
+  maintainer closed further tuning the same day: the use is one agent at a time, which this serves with room to
+  spare.
 * **Next:** article annotations for agents (the table and sections below).
 
 | Phase | What | Status |

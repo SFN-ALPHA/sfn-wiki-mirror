@@ -9,7 +9,7 @@ from.
 **How it fits:** the mirror host is the only machine that downloads from Wikimedia; clients on the
 LAN reach its API and MCP server on :8300 with a bearer key, and its web reader on the same port by signing in
 with a key. The reference deployment is an LXC
-(hostname `wikipedia-mirror`, Debian 12, 24 vCPU, 32 GB RAM; 6 cores are enough) on a Proxmox host. The addresses in the
+(hostname `wikipedia-mirror`, Debian 12, 6 cores, 32 GB RAM) on a Proxmox host. The addresses in the
 examples below (LAN `192.168.1.0/24`, router and resolver `192.168.1.1`, this box `192.168.1.50`) are
 examples; substitute your own. The values that the firewall needs are set in one place, the site file
 below. The installer owns the box's firewall (default-drop), so give it a dedicated container or VM, not a shared
@@ -22,7 +22,7 @@ and the failure modes.
 ## Order of operations
 
 Sizing, in one place ([docs/SIZING.md](../docs/SIZING.md) has the arithmetic): a Debian 12 or 13 x86_64 box with
-6 vCPU or more (the parse stage uses 5 workers, a default set for 6 cores; the maintainer's box has 24), 8 GB RAM minimum and 32 GB advised, **250 GB of fast local disk**, and
+6 vCPU or more (the parse stage uses 5 workers, a default set for 6 cores, which is what the maintainer's box has), 8 GB RAM minimum and 32 GB advised, **250 GB of fast local disk**, and
 about 300 GB of bulk storage for the downloaded snapshots. Time: about 30 minutes to install, about 151 GB to
 download, about 14 hours for the first build. You also need a free Wikimedia Enterprise account
 (<https://enterprise.wikimedia.com/>; docs/OPERATIONS.md, Install step 3).
