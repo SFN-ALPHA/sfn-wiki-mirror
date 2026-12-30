@@ -565,7 +565,8 @@ def test_the_maintain_unit_is_ordered_after_qdrant_but_does_not_require_it() -> 
 def test_the_maintain_unit_is_retried_by_its_timer_not_by_systemd() -> None:
     service = _unit(MAINTAIN_UNIT)["Service"]
     assert "Restart" not in service
-    assert service["TimeoutStartSec"] == ["5min"]
+    # Room for two exact counts and a delete at their 120 s limit, under the timer's 15 minutes.
+    assert service["TimeoutStartSec"] == ["10min"]
     assert service["MemoryMax"] == ["256M"]
     assert service["Nice"] == ["10"]
     assert service["IOSchedulingClass"] == ["idle"]

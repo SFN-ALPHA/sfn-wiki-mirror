@@ -68,8 +68,11 @@ SCHEMA: Final = 3
 #: What the job can do to a collection. `resumed`: the collection was `grey` (optimizations pending
 #: but not started, as after a Qdrant restart) and was sent an empty optimizers update, which
 #: starts them; `applied_settings`: its storage or optimizer settings differed from the code's and
-#: were updated (a storage change makes Qdrant rebuild the collection's graphs in the background).
-ACTIONS: Final = frozenset({"resumed", "applied_settings"})
+#: were updated (a storage change makes Qdrant rebuild the collection's graphs in the background);
+#: `deleted_rollback_copy`: it was a keyword collection older than the serving one, past the time
+#: it is kept as the way back, and was deleted (docs/DECISIONS.md D23). A new action moves no
+#: `SCHEMA`: a reader that does not know it already reads the whole record as absent.
+ACTIONS: Final = frozenset({"resumed", "applied_settings", "deleted_rollback_copy"})
 
 #: A collection's status as Qdrant 1.12 reports it, plus `unknown` for a value it did not know.
 COLLECTION_STATUSES: Final = frozenset({"green", "yellow", "grey", "red", "unknown"})

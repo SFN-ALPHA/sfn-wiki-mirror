@@ -7,14 +7,44 @@ All notable changes are listed here, newest first. The format follows
 
 ### Changed
 
+- **The keyword rollback copy is deleted 48 hours after a new index starts serving**, by the maintenance job, instead
+  of staying loaded until the next monthly build. Loaded, it took the semantic index's cache: on the reference box on
+  2026-12-30 a semantic search took a median 2.76 s with it and 272 ms without
+  ([D23](docs/DECISIONS.md#d23)). Qdrant was restarted after the deletion that day, so whether it frees a deleted
+  collection's memory without a restart is not measured yet. The copy is kept while the serving index is in doubt.
+  After the 48 hours there is no instant way back from a bad keyword index.
+- **The maintenance unit's time limit is 10 minutes**, up from 5.
+
+### Fixed
+
+- **A snapshot indexed again after its collection was deleted could go live empty.** A build that died before its first
+  checkpoint was resumed from the old, `complete` index state and swapped the new collection in with no points. The
+  state is now removed before the collection is created.
 - **Search refuses overload instead of collapsing under it.** At most 16 index queries of searches run at once; a
   search that gets no slot within 2 seconds is `503 search_busy` (a tool error over MCP, a busy page in the reader),
   and Qdrant is told to give up on a query after 5 seconds, so it stops working on answers nobody waits for. In a load
   test on the reference box on 2026-12-30, with two Qdrant search threads, 16 keyword searches in flight all
   succeeded, while 32 failed 56% and 128 failed them all, with queries queued for 17 to 31 seconds inside Qdrant
   ([docs/API.md](docs/API.md#limits-and-logging)).
+- **Qdrant searches on 8 threads, not 2** (`deploy/qdrant.yaml`). With 2, keyword search on the 6-core reference box
+  levelled off at 6.7 a second with four cores idle; with 8 it reached 27 to 31 a second
+  ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)). An installed box keeps the `qdrant.yaml` it has: edit
+  `max_search_threads` there and restart Qdrant, or run the installer with `--adopt-config`.
+
+### Added
+
+- **`tools/wiki_bench.py`, a load benchmark** over the HTTP API: searches one at a time and at rising numbers in
+  flight, article reads and three multi-call tasks, always with queries the index has not seen. Its results hold no
+  query text, title, page id, key or address.
 
 ### Documented
+
+- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md): how fast the mirror answers**, measured on the reference box on
+  2026-12-30, with the comparison against the limits Wikipedia publishes for its own API: about 30 keyword searches,
+  23 semantic searches or 500 whole articles a second, against 200 requests a minute. The "27 ms per keyword search"
+  the docs used to quote was a repeated query's time; a new one takes 60 to 90 ms.
+- **The reference box has 6 cores, not 24.** The container has had a hard limit of 6 since 2026-12-17 and reports 36
+  threads from inside; the docs' "24 vCPU" was never its limit.
 
 - **The first pages pass ran on the reference box on 2026-12-30**, and its measurements replace the estimates of
   0.4.0 throughout the docs: 4 h 41 min with five workers (estimated at 3 hours), 7,272,064 pages, and a pages file

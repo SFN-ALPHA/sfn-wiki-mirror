@@ -74,7 +74,14 @@ from tests.fixtures.qdrant_fakes import (
     recorded_transport,
     semantic_info,
 )
-from tests.fixtures.wiki_mirror_fakes import make_config
+from tests.fixtures.wiki_mirror_fakes import (
+    FakeSource,
+    make_article,
+    make_config,
+    make_snapshot,
+    memory_client,
+    write_store,
+)
 from wiki_mirror import build, embed, index, maintain
 from wiki_mirror.build import build_lock
 from wiki_mirror.config import MirrorConfig
@@ -2694,4 +2701,401 @@ def test_counts_over_the_real_client_ask_for_an_exact_count_of_each_served_colle
         (f"/collections/{SEMANTIC}/points/count", True),
     ]
     assert _by_collection(record) == {LEXICAL: _count(LEXICAL), SEMANTIC: _count(SEMANTIC)}
+
+
+# -- the rollback copy (docs/DECISIONS.md D23) -----------------------------------------------------
+
+#: The keyword collection the last swap replaced, still loaded beside `LEXICAL`.
+_ROLLBACK = "wikipedia_lexical_20260901"
+
+
+def _with_rollback() -> FakeQdrant:
+    """The mirror with the previous keyword collection beside the serving one."""
+    return FakeQdrant(
+        {SEMANTIC: semantic_info(), _ROLLBACK: lexical_info(), LEXICAL: lexical_info()}
+    )
+
+
+def _served(config: MirrorConfig, clock: FrozenClock, *, hours: float) -> None:
+    """The keyword index of 2026-10-01 as a build that finished `hours` ago leaves the box."""
+    write_store(config, [make_article(1, "Alpha")], make_snapshot("2026-10-01"))
+    path = index.index_state_file(config.data_dir, "20261001")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    state = {"complete": True, "passages": _POINTS, "applied_snapshot": "20261001"}
+    path.write_text(json.dumps(state), encoding="utf-8")
+    build.write_build_state(
+        config.data_dir,
+        build.BuildState(snapshot_date="2026-10-01", phase="serving"),
+        utc_now=lambda: clock.now() - timedelta(hours=hours),
+    )
+
+
+@pytest.mark.contract
+def test_run_maintenance_rollback_copy_48_hours_after_the_swap_is_deleted_and_recorded(
+    config: MirrorConfig,
+    cgroup_root: Path,
+    frozen_clock: FrozenClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _served(config, frozen_clock, hours=48)
+    qdrant = _with_rollback()
+    with caplog.at_level("INFO"):
+        record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.deleted == [_ROLLBACK]
+    # A healthy serving collection: counted in this run, and holding what its state promises.
+    assert [(item.collection, item.exact == item.expected) for item in record.counts] == [
+        (LEXICAL, True)
+    ]
+    (action,) = record.actions
+    assert (action.action, action.collection, action.at) == (
+        "deleted_rollback_copy",
+        _ROLLBACK,
+        _NOW,
+    )
+    assert record.last_action == action
+    assert _ROLLBACK not in [report.name for report in record.collections]
+    assert read_maintenance_record(config.data_dir) == record
+    assert [
+        entry.collection
+        for entry in caplog.records
+        if getattr(entry, "event", "") == "rollback_copy_deleted"
+    ] == [_ROLLBACK]
+
+
+@pytest.mark.contract
+def test_run_maintenance_rollback_copy_at_47_hours_59_minutes_is_kept(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _served(config, frozen_clock, hours=47 + 59 / 60)
+    qdrant = _with_rollback()
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.deleted == []
+    assert record.actions == ()
+
+
+@pytest.mark.contract
+def test_run_maintenance_rollback_copy_is_kept_while_the_build_lock_is_held(
+    config: MirrorConfig,
+    cgroup_root: Path,
+    frozen_clock: FrozenClock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _served(config, frozen_clock, hours=47)
+    qdrant = _with_rollback()
+    _run(config, qdrant, cgroup_root, frozen_clock)  # counts the serving collection
+    frozen_clock.advance(3600)
+    with build_lock(config.data_dir), caplog.at_level("INFO"):
+        record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.deleted == []
+    assert record.actions == ()
+    assert "rollback_delete_deferred" in [getattr(item, "event", "") for item in caplog.records]
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"phase": "idle"},
+        {"phase": "failed"},
+        {"snapshot_date": "2026-11-01"},
+        {"snapshot_date": ""},
+        {"updated_at": "two days ago"},
+        {"updated_at": 0},
+        {"updated_at": "2027-01-01T00:00:00Z"},
+    ],
+    ids=[
+        "phase_idle",
+        "phase_failed",
+        "another_snapshot",
+        "no_snapshot",
+        "stamp_unparsable",
+        "stamp_not_text",
+        "stamp_in_the_future",
+    ],
+)
+def test_run_maintenance_rollback_copy_is_kept_when_the_build_state_does_not_prove_the_hours(
+    config: MirrorConfig,
+    cgroup_root: Path,
+    frozen_clock: FrozenClock,
+    changes: dict[str, Any],
+) -> None:
+    _served(config, frozen_clock, hours=72)
+    path = config.data_dir / "state" / "build.json"
+    state = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**state, **changes}), encoding="utf-8")
+    qdrant = _with_rollback()
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.deleted == []
+    assert record.actions == ()
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("content", [None, "{"], ids=["missing", "unreadable"])
+def test_run_maintenance_rollback_copy_is_kept_without_a_readable_build_state(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock, content: str | None
+) -> None:
+    _served(config, frozen_clock, hours=72)
+    path = config.data_dir / "state" / "build.json"
+    if content is None:
+        path.unlink()
+    else:
+        path.write_text(content, encoding="utf-8")
+    qdrant = _with_rollback()
+    _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.deleted == []
+
+
+@pytest.mark.contract
+def test_run_maintenance_rollback_copy_delete_qdrant_refuses_is_a_problem_and_retried(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _served(config, frozen_clock, hours=72)
+    qdrant = _with_rollback()
+    qdrant.errors["delete_collection"] = _refused()
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert record.actions == ()
+    (problem,) = [text for text in record.problems if "previous keyword collection" in text]
+    assert "ResponseHandlingException" in problem
+    assert "connection refused" not in problem
+    assert read_maintenance_record(config.data_dir) == record
+    del qdrant.errors["delete_collection"]
+    again = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.deleted == [_ROLLBACK]
+    assert [action.action for action in again.actions] == ["deleted_rollback_copy"]
+
+
+@pytest.mark.contract
+def test_run_maintenance_rollback_copy_already_deleted_records_no_second_action(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _served(config, frozen_clock, hours=72)
+    qdrant = _with_rollback()
+    first = _run(config, qdrant, cgroup_root, frozen_clock)
+    second = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.deleted == [_ROLLBACK]
+    assert second.actions == ()
+    assert second.last_action == first.last_action
+
+
+@pytest.mark.contract
+def test_run_maintenance_rollback_copy_of_two_real_builds_goes_48_hours_after_the_second(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    client = memory_client()
+    for date in ("2026-09-01", "2026-10-01"):
+        snapshot = make_snapshot(date)
+        articles = [make_article(1, "Alpha")]
+        write_store(config, articles, snapshot)
+        # As the download leaves it; the index stage does not set the snapshot itself.
+        build.write_build_state(config.data_dir, build.BuildState(snapshot_date=date))
+        index.run_index(
+            config,
+            FakeSource(articles, snapshot),
+            client,
+            workers=1,
+            state_writer=lambda data_dir, state: build.write_build_state(
+                data_dir, state, utc_now=frozen_clock.now
+            ),
+        )
+    frozen_clock.advance(47 * 3600)
+    assert _run(config, client, cgroup_root, frozen_clock).actions == ()
+    frozen_clock.advance(3600)
+    record = _run(config, client, cgroup_root, frozen_clock)
+    assert [action.collection for action in record.actions] == [_ROLLBACK]
+    assert [entry.name for entry in client.get_collections().collections] == [LEXICAL]
+
+
+#: A second keyword collection older than the serving one, born before `_ROLLBACK`.
+_OLDEST = "wikipedia_lexical_20260801"
+
+
+def _with_two_rollbacks(**kwargs: Any) -> FakeQdrant:
+    """The mirror with two keyword collections older than the serving one."""
+    infos = dict.fromkeys((_OLDEST, _ROLLBACK, LEXICAL), lexical_info())
+    return FakeQdrant({SEMANTIC: semantic_info(), **infos}, **kwargs)
+
+
+def _kept_because(record: MaintenanceRecord) -> list[str]:
+    """The problems that say why the older collection is being kept."""
+    return [text for text in record.problems if "older keyword collection" in text]
+
+
+@pytest.mark.contract
+def test_run_maintenance_rollback_copy_build_lock_is_held_while_it_is_deleted(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _served(config, frozen_clock, hours=72)
+    qdrant = _with_rollback()
+    held: list[bool] = []
+
+    def probe(_name: str) -> None:
+        try:
+            with build_lock(config.data_dir):
+                held.append(False)
+        except build.BuildLockedError:
+            held.append(True)
+
+    qdrant.during_delete = probe
+    _run(config, qdrant, cgroup_root, frozen_clock)
+    assert held == [True]
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("doubt", ["red", "unknown", "points"])
+def test_run_maintenance_rollback_copy_is_kept_beside_a_damaged_serving_collection(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock, doubt: str
+) -> None:
+    _served(config, frozen_clock, hours=72)
+    qdrant = _with_rollback()
+    why = f"its status is {doubt}"
+    if doubt == "points":
+        qdrant.counts[LEXICAL] = 1234
+        why = f"it holds 1234 points but its state says {_POINTS}"
+    else:
+        # `purple` stands for a status word the job does not know.
+        status = models.CollectionStatus.RED if doubt == "red" else "purple"
+        qdrant.collections[LEXICAL] = lexical_info().model_copy(update={"status": status})
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.deleted == []
+    assert _kept_because(record) == [f"keeping the older keyword collection: {LEXICAL}: {why}"]
+
+
+@pytest.mark.contract
+def test_run_maintenance_rollback_copy_is_kept_when_the_serving_one_is_not_described(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _served(config, frozen_clock, hours=72)
+    qdrant = _with_rollback()
+    qdrant.errors[f"get_collection:{LEXICAL}"] = _refused()
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.deleted == []
+    assert _kept_because(record) == []
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("counted_before", [False, True], ids=["no_count", "count_due"])
+def test_run_maintenance_rollback_copy_is_kept_without_a_fresh_count_of_the_serving_one(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock, counted_before: bool
+) -> None:
+    _served(config, frozen_clock, hours=47)
+    qdrant = _with_rollback()
+    if counted_before:
+        _run(config, qdrant, cgroup_root, frozen_clock)
+    frozen_clock.advance(13 * 3600)
+    qdrant.errors[f"count:{LEXICAL}"] = _refused()
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.deleted == []
+    assert any("could not count" in text for text in record.problems)
+    assert _kept_because(record) == []
+
+
+@pytest.mark.contract
+def test_run_maintenance_rollback_copy_is_kept_and_recorded_when_the_serving_one_is_unservable(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _served(config, frozen_clock, hours=72)
+    for path in (config.data_dir / "articles").glob("*.db"):
+        path.unlink()
+    qdrant = _with_rollback()
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.deleted == []
+    (kept,) = _kept_because(record)
+    assert "no complete article store of snapshot 20261001" in kept
+
+
+@pytest.mark.contract
+def test_run_maintenance_rollback_copy_alias_pointed_back_by_hand_deletes_nothing(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _served(config, frozen_clock, hours=72)
+    qdrant = _with_two_rollbacks()
+    # Gone back to September, so August is older than the target, yet the state names October.
+    qdrant.aliases["wikipedia_lexical"] = _ROLLBACK
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.deleted == []
+    assert record.actions == ()
+
+
+@pytest.mark.contract
+def test_run_maintenance_rollback_copy_lock_that_cannot_be_opened_is_a_problem(
+    config: MirrorConfig,
+    cgroup_root: Path,
+    frozen_clock: FrozenClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _served(config, frozen_clock, hours=47)
+    qdrant = _with_rollback()
+    _run(config, qdrant, cgroup_root, frozen_clock)  # counts the serving collection
+    frozen_clock.advance(3600)
+
+    def unreadable(data_dir: Path) -> None:
+        raise PermissionError(data_dir)
+
+    monkeypatch.setattr(maintain, "build_lock", unreadable)
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert qdrant.deleted == []
+    assert any("could not be opened (PermissionError)" in text for text in record.problems)
+
+
+@pytest.mark.contract
+def test_run_maintenance_rollback_copy_delete_applied_but_timed_out_is_recorded(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _served(config, frozen_clock, hours=72)
+    qdrant = _with_rollback()
+    qdrant.errors["delete_collection:applied"] = _refused()
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert [action.collection for action in record.actions] == [_ROLLBACK]
+    assert _ROLLBACK not in [report.name for report in record.collections]
+    assert any("ResponseHandlingException" in text for text in record.problems)
+
+
+@pytest.mark.contract
+def test_run_maintenance_rollback_copy_first_of_two_deletes_is_recorded_when_the_second_fails(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _served(config, frozen_clock, hours=72)
+    qdrant = _with_two_rollbacks(errors={f"delete_collection:{_ROLLBACK}": _refused()})
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert [action.collection for action in record.actions] == [_OLDEST]
+    names = [report.name for report in record.collections]
+    assert _OLDEST not in names
+    assert _ROLLBACK in names
+    assert any("ResponseHandlingException" in text for text in record.problems)
+
+
+@pytest.mark.contract
+def test_run_maintenance_rollback_copy_delete_error_with_no_listing_records_nothing(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _served(config, frozen_clock, hours=72)
+    qdrant = _with_rollback()
+    failures = {"delete_collection:applied": _refused(), "get_collections": _refused()}
+    qdrant.during_delete = lambda _name: qdrant.errors.update(failures)
+    record = _run(config, qdrant, cgroup_root, frozen_clock)
+    assert record.actions == ()
+    assert any("ResponseHandlingException" in text for text in record.problems)
+
+
+@pytest.mark.contract
+def test_run_maintenance_rollback_copy_over_the_real_client_sends_one_delete(
+    config: MirrorConfig, cgroup_root: Path, frozen_clock: FrozenClock
+) -> None:
+    _served(config, frozen_clock, hours=72)
+    lexical = recorded_bytes("collection_lexical_green.json")
+    bodies = {
+        SEMANTIC: recorded_bytes("collection_semantic_yellow.json"),
+        _ROLLBACK: lexical,
+        LEXICAL: lexical,
+    }
+    requests: list[httpx.Request] = []
+    client = QdrantClient(
+        url="http://127.0.0.1:6333", transport=recorded_transport(bodies, requests)
+    )
+    try:
+        record = _run(config, client, cgroup_root, frozen_clock)
+    finally:
+        client.close()
+    assert [r.url.path for r in requests if r.method == "DELETE"] == [f"/collections/{_ROLLBACK}"]
+    assert [action.collection for action in record.actions] == [_ROLLBACK]
 

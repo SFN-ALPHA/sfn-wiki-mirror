@@ -44,6 +44,7 @@ from wiki_mirror.index import (
     IndexBuildError,
     aliased_collection,
     collection_name,
+    delete_rollback_copies,
     run_index,
 )
 from wiki_mirror.records import Article, passage_point_id
@@ -787,7 +788,7 @@ def _real_store(tmp_path: Path, date: str) -> Path:
     """Write a real finalized article store for the snapshot of `date`, as a build leaves it.
 
     A build's cleanup opens the stores in `articles/` newest first until one records the serving
-    collection's snapshot (`_unservable_reason`), so a store that the search for it passes over
+    collection's snapshot (`unservable_reason`), so a store that the search for it passes over
     must be a real one: a placeholder is not a database, and `ArticleStore.open` leaves the
     connection it made to such a file unclosed.
     """
@@ -1466,6 +1467,139 @@ def test_run_index_collection_deleted_early_leaves_its_store_and_state_to_the_sw
     states = sorted(p.name for p in (tmp_path / "data" / "state").glob("index_lexical_*.json"))
     assert stores == [_STORE.format(tag="20260901"), _STORE.format(tag="20261001")]
     assert states == ["index_lexical_20260901.json", "index_lexical_20261001.json"]
+
+
+# -- deleting the rollback copy (D23) ---------------------------------------------------------
+
+
+def test_delete_rollback_copies_collection_older_than_the_serving_one_is_deleted_not_its_files(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = memory_client()
+    _serve(tmp_path, client, "2026-08-01")
+    _serve(tmp_path, client, "2026-09-01")
+    with caplog.at_level("INFO", logger="wiki_mirror.index"):
+        deleted = delete_rollback_copies(make_config(tmp_path), client, born="20260901")
+    assert deleted == [_ORPHAN]
+    assert _collections(client) == {_SERVING}
+    assert aliased_collection(client) == _SERVING
+    assert [
+        record.collection
+        for record in caplog.records
+        if getattr(record, "event", "") == "rollback_copy_deleted"
+    ] == [_ORPHAN]
+    # The next swap prunes these, as after the build-start cleanup.
+    assert _state_file(tmp_path, "20260801").exists()
+    assert (tmp_path / "data" / "articles" / _STORE.format(tag="20260801")).exists()
+
+
+def test_delete_rollback_copies_collection_born_after_the_serving_one_is_kept(
+    tmp_path: Path,
+) -> None:
+    client = memory_client()
+    _serving_with_an_orphan(tmp_path, client)
+    _bare_collection(client, _NEW)  # the half-built work of a failed build, to be resumed
+    assert delete_rollback_copies(make_config(tmp_path), client, born="20260901") == [_ORPHAN]
+    assert _collections(client) == {_SERVING, _NEW}
+
+
+def test_delete_rollback_copies_alias_pointing_nowhere_deletes_nothing(tmp_path: Path) -> None:
+    client = memory_client()
+    _bare_collection(client, _ORPHAN)
+    _bare_collection(client, _SERVING)
+    assert delete_rollback_copies(make_config(tmp_path), client, born="20260901") == []
+    assert _collections(client) == {_ORPHAN, _SERVING}
+
+
+def test_delete_rollback_copies_alias_target_the_api_cannot_serve_deletes_nothing_and_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = memory_client()
+    _index_snapshot(tmp_path, client, "2026-09-01")  # indexed, but no store file written
+    _bare_collection(client, _ORPHAN)
+    with caplog.at_level("WARNING", logger="wiki_mirror.index"):
+        assert delete_rollback_copies(make_config(tmp_path), client, born="20260901") == []
+    assert _collections(client) == {_ORPHAN, _SERVING}
+    assert _events(caplog) == ["rollback_delete_skipped_alias_not_servable"]
+
+
+def test_delete_rollback_copies_alias_target_not_created_by_us_deletes_nothing(
+    tmp_path: Path,
+) -> None:
+    client = memory_client()
+    _bare_collection(client, "scratch")
+    _alias_to(client, "scratch")
+    _bare_collection(client, _ORPHAN)
+    assert delete_rollback_copies(make_config(tmp_path), client, born="20260901") == []
+    assert _collections(client) == {"scratch", _ORPHAN}
+
+
+def test_delete_rollback_copies_after_a_swap_since_the_caller_looked_deletes_nothing(
+    tmp_path: Path,
+) -> None:
+    client = memory_client()
+    _serve(tmp_path, client, "2026-08-01")
+    _serve(tmp_path, client, "2026-09-01")
+    # The caller judged August, which September has since replaced: August's time starts now.
+    assert delete_rollback_copies(make_config(tmp_path), client, born="20260801") == []
+    assert _collections(client) == {_ORPHAN, _SERVING}
+
+
+def test_delete_rollback_copies_semantic_and_hand_made_collections_are_never_deleted(
+    tmp_path: Path,
+) -> None:
+    client = memory_client()
+    _serving_with_an_orphan(tmp_path, client)
+    dense = models.VectorParams(size=2, distance=models.Distance.COSINE)
+    client.create_collection("wikipedia_semantic_20260801", vectors_config=dense)
+    client.create_collection("scratch", vectors_config=dense)
+    survivors = {"wikipedia_lexical_2026080", "wikipedia_lexical_20260801_old"}
+    for name in survivors:
+        _bare_collection(client, name)
+    assert delete_rollback_copies(make_config(tmp_path), client, born="20260901") == [_ORPHAN]
+    assert _collections(client) == {
+        _SERVING,
+        "wikipedia_semantic_20260801",
+        "scratch",
+    } | survivors
+
+
+def test_delete_rollback_copies_alias_moved_after_the_first_delete_stops_before_the_second(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = memory_client()
+    _serving_with_an_orphan(tmp_path, client)
+    oldest = "wikipedia_lexical_20260701"
+    _bare_collection(client, oldest)
+    real_delete = client.delete_collection
+
+    def delete(collection_name: str, **kw: Any) -> Any:
+        done = real_delete(collection_name, **kw)
+        _alias_to(client, _ORPHAN)  # the operator goes back by hand, just now
+        return done
+
+    monkeypatch.setattr(client, "delete_collection", delete)
+    with caplog.at_level("WARNING", logger="wiki_mirror.index"):
+        deleted = delete_rollback_copies(make_config(tmp_path), client, born="20260901")
+    assert deleted == [oldest]
+    assert _collections(client) == {_ORPHAN, _SERVING}
+    assert _events(caplog) == ["rollback_delete_stopped_alias_moved"]
+
+
+def test_run_index_deleted_collection_rebuilt_and_killed_before_a_checkpoint_is_filled_in_full(
+    tmp_path: Path,
+) -> None:
+    client = memory_client()
+    _serve(tmp_path, client, "2026-10-01")
+    _serve(tmp_path, client, "2026-11-01")
+    # Leaves October's `complete` index state behind with no collection.
+    assert delete_rollback_copies(make_config(tmp_path), client, born="20261101") == [_NEW]
+    with pytest.raises(_CrashError):
+        _run(tmp_path, client, _CrashingSource(_articles(), after=1), FakeStateStore())
+    assert not _state_file(tmp_path).exists()
+    assert _run(tmp_path, client, FakeSource(_articles()), FakeStateStore()) == 4
+    assert len(_all_points(client, _NEW)) == 4
+    assert aliased_collection(client) == _NEW
 
 
 # -- upsert retries ---------------------------------------------------------------------------

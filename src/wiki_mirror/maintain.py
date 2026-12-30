@@ -4,8 +4,8 @@
 user `wikimirror-sync`. One run reads Qdrant's systemd unit and its memory, asks Qdrant about every
 mirror collection (`wikipedia_lexical_*`, `wikipedia_semantic_*`), repairs two things, and writes
 `<data_dir>/state/maintenance.json` (`maintenance_record`) for `/v1/wiki/health` and
-`wiki-mirror status`. It also counts the two served collections exactly now and then (below). The
-two repairs:
+`wiki-mirror status`. It also deletes the keyword index's rollback copy once it is due, and
+counts the two served collections exactly now and then (both below). The two repairs:
 
 * **Resume.** A collection whose status is `grey` has optimizations pending that Qdrant does not
   start. Qdrant 1.12 does not restart them after it restarts until some update operation arrives:
@@ -59,13 +59,27 @@ Non-obvious constraints:
   the room. Otherwise a change is skipped, and the record's problems say what it waits for.
 * **The code is the truth for the semantic settings.** A value changed by hand on the box is put
   back on the next run. To change the layout, change the constants in `embed`.
-* **The build lock is probed, never held, except to mark a killed build.** An embed run or a
-  monthly build that started while this job held the lock would exit 1 and wait an hour for
-  systemd's retry; the probe's window is microseconds. What the probe guards is a settings change
-  landing while a run is loading or rebuilding; the collection it changes is a complete one,
-  which neither stage rewrites. The one place the job holds the lock longer is the next item,
-  and only while a build's state is stuck in progress, which is rare and lasts one read and one
-  write.
+* **The build lock is probed, never held, except twice.** A build or an embedding run that
+  starts while this job holds the lock exits 1 and waits for systemd's retry (an hour for a
+  build; a pages pass is not retried); the probe's window is microseconds. What the probe guards
+  is a settings change landing while a run is loading or rebuilding; the collection it changes is
+  a complete one, which neither stage rewrites. The job holds the lock to delete the rollback
+  copy (next item), about half a minute once a month, and to mark a killed build (the item after
+  it), only while a build's state is stuck in progress, for one read and one write.
+* **The rollback copy goes 48 hours after a swap.** A finished build leaves the keyword
+  collection it replaced loaded as the way back, and loaded it takes the semantic index's cache
+  (a median semantic search of 2.76 s against 272 ms without it, 2026-12-30, with Qdrant
+  restarted after that deletion, so whether it frees the memory without a restart is not
+  measured yet; docs/DECISIONS.md D23). The job deletes the keyword collections born before the
+  alias's target only when all of this holds: the build state has said `serving`, for the
+  snapshot the target was born from, for `_ROLLBACK_KEEP_HOURS`; this run found the target
+  neither `red` nor `unknown`, servable, and holding the points its state promises by an exact
+  count that is not due again; and the build lock is free. The lock is then held over a fresh
+  read of the state and the delete (`index.delete_rollback_copies`, which looks at the alias
+  before each one), so no index run can be building an older snapshot's collection meanwhile.
+  Every doubt keeps them. The index stage alone writes `serving`, so the hours count from its
+  last run, not from when the alias last moved: an `index` or `build` repeated on the serving
+  snapshot starts them again.
 * **A build that was killed is marked `failed`.** A build that dies from a signal (the kernel's
   out-of-memory killer, `systemctl kill`, a power cut) never runs its own failure handler, so
   `state/build.json` keeps saying `downloading`, `parsing` or `indexing` for ever, and
@@ -103,8 +117,10 @@ Non-obvious constraints:
   operator's eyes is health's call (it computes that from the recorded numbers); the job uses the
   same numbers only to decide whether it is safe to start work.
 * **Out of scope:** starting or retrying embedding runs (operator-started, they use the
-  embedding server), the lexical collection's settings, and anything that changes segment
-  sizes other than the semantic collection's cap (D9).
+  embedding server), the lexical collection's settings, anything that changes segment sizes
+  other than the semantic collection's cap (D9), and deleting anything but the keyword index's
+  older collections: semantic ones, half-built ones and files on disk are a build's or a
+  person's.
 * **No secrets.** Qdrant has no key on the box and the job logs none; log lines carry names,
   numbers and exception type names, never a response body.
 
@@ -131,6 +147,7 @@ from wiki_mirror import embed, index
 from wiki_mirror.build import (
     BuildError,
     BuildLockedError,
+    BuildState,
     build_lock,
     ensure_free_space,
     read_build_state,
@@ -187,9 +204,11 @@ _SYSTEMCTL_TIMEOUT_SECONDS: Final = 10
 #: the server-side limit the exact count asks for (`_count_exactly`), which the client's would cut
 #: short if it were lower. The exact count of the 41M-point keyword collection took 26 s warm
 #: (`embed._COUNT_TIMEOUT_SECONDS`), and the job counts just after Qdrant starts, with its caches
-#: cold, so Qdrant's own 60 s default was too close; 120 s is that with margin, and two counts
-#: plus the other calls still fit the unit's `TimeoutStartSec=5min`. The job runs every 15
-#: minutes, and a Qdrant that does not answer in two is the finding, not something to wait out.
+#: cold, so Qdrant's own 60 s default was too close; 120 s is that with margin. A run that
+#: deletes the rollback copy may wait this long three times (two counts and the delete, which
+#: took 31 s for 31M points on the box, D23), which with the other calls fits the unit's
+#: `TimeoutStartSec=10min`, itself under the timer's 15 minutes. A Qdrant that does not answer
+#: in two minutes is the finding, not something to wait out.
 QDRANT_TIMEOUT_SECONDS: Final = 120
 
 #: The collections the job looks after: the names `index` and `embed` create.
@@ -257,6 +276,16 @@ _SYNC_USER: Final = "wikimirror-sync"
 #: (2026-12-04) triggers a count of its own, so the interval only bounds how long a damage that no
 #: restart explains (a lost write, a point deleted by hand) goes unseen.
 _COUNT_EVERY_HOURS: Final = 12
+
+#: Hours the keyword collection a swap replaced (the rollback copy) is kept after the new one
+#: started serving, before the job deletes it. The operator's decision of 2026-12-30: long enough
+#: to notice a bad index after a swap, short enough that the copy's memory cost is two days a
+#: month rather than every day until the next build. With it loaded Qdrant held 14.0 GiB of
+#: anonymous memory and 13.7 GiB of file cache under its 28 GiB cap and a semantic search took a
+#: median 2.76 s; without it, 8.0 GiB, 17.6 GiB and 272 ms (docs/DECISIONS.md D23). Qdrant was
+#: restarted after the deletion that day, so whether it frees a deleted collection's memory
+#: without a restart is not measured yet.
+_ROLLBACK_KEEP_HOURS: Final = 48
 
 #: The build phases in which a build is running and has not finished: the same three as
 #: `api._BUILDING_PHASES` (private there, so stated again here). `serving` is not one: it is the
@@ -534,7 +563,9 @@ def run_maintenance(
     failed (`_Job.mark_interrupted_build`, which does not need Qdrant); ask Qdrant about every
     mirror collection (if it does not answer, record that and stop); resume the `grey` ones
     unless the crash-loop guard holds them (module docstring); reconcile the semantic
-    collection's settings; count the served collections exactly if that is due; write the record.
+    collection's settings; count the served collections exactly if that is due; delete the
+    keyword index's rollback copy if that is due and what the run saw of the serving one allows
+    it; write the record.
     Nothing in the previous record decides what is sent: the guard reads systemd's restart count
     afresh, so a missing, damaged or foreign record changes nothing but the carried `last_action`
     and crash time, and the counts, which are taken again.
@@ -564,6 +595,8 @@ def run_maintenance(
     job.mark_interrupted_build()
     job.heal()
     job.take_counts()
+    # After the counts: a damaged serving index must be seen before its way back is deleted.
+    job.delete_rollback_copies()
     last_action = job.actions[-1] if job.actions else (previous.last_action if previous else None)
     record = MaintenanceRecord(
         ran_at=_stamp(clock),
@@ -672,6 +705,8 @@ class _Job:
         #: The mirror aliases and the collections they point at, as `heal` found them; empty when
         #: Qdrant did not answer.
         self._aliases: dict[str, str] = {}
+        #: The mirror collections `heal` listed, including any Qdrant would not describe.
+        self._names: list[str] = []
         #: The previous run's `resumed` actions by collection. One that is `grey` again now was
         #: not helped by the resume. Only that run's own actions count, not the carried
         #: `last_action`: a resume long ago says nothing about a pause today.
@@ -768,6 +803,7 @@ class _Job:
             self.problems.append(f"Qdrant did not answer: {type(exc).__name__}")
             return
         self._aliases = aliases
+        self._names = names
         alias_of = {
             collection: alias
             for alias, collection in aliases.items()
@@ -778,6 +814,131 @@ class _Job:
             info = self._describe(name)
             if info is not None:
                 self._look_after(name, alias_of.get(name), info, is_target=name == target)
+
+    def delete_rollback_copies(self) -> None:
+        """Delete the previous keyword collection once the new one has served for 48 hours.
+
+        Called after `heal` and `take_counts`, whose findings about the serving collection it
+        rests on (`_keeps_rollback_for`); `heal` leaves no aliases when Qdrant did not answer.
+        Nothing more is looked at unless an older collection exists. The build lock is then
+        held, without waiting, over a fresh read of the build state and the delete, so no build
+        or index run can start in between (module docstring).
+
+        Nothing here raises: what goes wrong is a problem in the record, and the next run tries
+        again.
+        """
+        serving = self._aliases.get(index.ALIAS)
+        if serving is None:
+            return
+        older = index.older_collections(self._names, serving)
+        # A cheap look before the lock, as for a killed build: it is taken only for a delete
+        # that is due, not on every run of the month.
+        if not older or self._settled_born(serving) is None:
+            return
+        if self._keeps_rollback_for(serving):
+            return
+        try:
+            with build_lock(self._config.data_dir):
+                born = self._settled_born(serving)
+                if born is not None:
+                    self._delete_older(older, born)
+        except BuildLockedError:
+            logger.info(
+                "maintain: not deleting the rollback copy now: another run holds the build lock",
+                extra={"component": "maintain", "event": "rollback_delete_deferred"},
+            )
+        except OSError as exc:
+            self.problems.append(
+                "could not delete the previous keyword collection: the build lock could not be "
+                f"opened ({type(exc).__name__})"
+            )
+
+    def _settled_born(self, serving: str) -> str | None:
+        """The born tag of `serving` if the build state, read now, proves its hours; else None.
+
+        The state must name the very snapshot `serving` was born from: an alias pointed back at
+        an older collection by hand names another one, and nothing is deleted then.
+        """
+        born = _settled_snapshot(
+            read_build_state(self._config.data_dir), self._clock().astimezone(UTC)
+        )
+        return born if born is not None and serving.endswith(f"_{born}") else None
+
+    def _keeps_rollback_for(self, serving: str) -> bool:
+        """Whether what is known of `serving` is not good enough to delete its way back.
+
+        The older collection goes only when this run described `serving` as neither `red` nor
+        `unknown`, the API can serve it, and an exact count of it that is not due again equals
+        what its state promised. No count is taken for this. A serving collection that is damaged
+        or cannot be served is a problem in the record; one Qdrant would not describe, or whose
+        count could not be taken, already is one, and a count merely missing is taken by a later
+        run, so nothing is added for those.
+        """
+        report = next((item for item in self.reports if item.name == serving), None)
+        if report is None:
+            return True
+        count = next((item for item in self.counts if item.collection == serving), None)
+        why: str | None = None
+        if report.status in ("red", "unknown"):
+            why = f"its status is {report.status}"
+        elif count is not None and count.exact != count.expected:
+            why = f"it holds {count.exact} points but its state says {count.expected}"
+        else:
+            try:
+                unservable = index.unservable_reason(self._config, serving)
+            except Exception as exc:
+                # Broad for the reason in `heal`: a store that cannot be looked at keeps the copy.
+                unservable = f"its store could not be looked at: {type(exc).__name__}"
+            if unservable is not None:
+                why = f"the API may not be able to serve it: {unservable}"
+        if why is not None:
+            self.problems.append(f"keeping the older keyword collection: {serving}: {why}")
+            return True
+        return count is None or self._count_is_due(count)
+
+    def _delete_older(self, older: list[str], born: str) -> None:
+        """Delete the collections older than the serving one and record those that are gone.
+
+        Called with the build lock held. A deleted collection leaves the run's reports, is
+        recorded as `deleted_rollback_copy`, and keeps its files on disk for the next swap to
+        prune. Qdrant may carry out a delete whose call then fails (a timeout), and the first of
+        two deletes may work when the second raises, so after an error the collections are listed
+        again and whichever of `older` is gone is recorded.
+
+        Args:
+            older: The collections older than the serving one, as `heal` listed them.
+            born: The born tag of the serving collection.
+        """
+        failure: str | None = None
+        try:
+            deleted = index.delete_rollback_copies(self._config, self._client, born=born)
+        except Exception as exc:
+            # Broad for the reason in `heal`; only the type name, never the message.
+            failure = type(exc).__name__
+            deleted = self._gone(older)
+        self.reports = [report for report in self.reports if report.name not in deleted]
+        for name in deleted:
+            self._record(
+                name,
+                "deleted_rollback_copy",
+                f"the keyword index of snapshot {born} has served for {_ROLLBACK_KEEP_HOURS} "
+                "hours; deleted this older collection",
+            )
+        if failure is not None:
+            self.problems.append(
+                f"an error while deleting the previous keyword collection ({failure}); what is "
+                "still there is tried again next run"
+            )
+
+    def _gone(self, names: list[str]) -> list[str]:
+        """Which of `names` Qdrant no longer lists; none of them when it cannot be asked."""
+        try:
+            present = {item.name for item in self._client.get_collections().collections}
+        except Exception:
+            # Silence is safe: the failure that led here is already going into the record, and a
+            # deletion that cannot be seen is left unrecorded, never assumed.
+            return []
+        return [name for name in names if name not in present]
 
     def take_counts(self) -> None:
         """Count the two served collections exactly where that is due, and carry the other counts.
@@ -1175,6 +1336,26 @@ class _Job:
             detail,
             extra={"component": "maintain", "event": action},
         )
+
+
+def _settled_snapshot(state: BuildState, now: datetime) -> str | None:
+    """The tag of the snapshot that has served for `_ROLLBACK_KEEP_HOURS`, or None if unproven.
+
+    The index stage writes `serving` last, after the alias has moved, and a finished build leaves
+    it there, so `updated_at` is no earlier than the swap. Anything else keeps the rollback copy.
+
+    Args:
+        state: The build state. Its two text fields are read through `str`, because
+            `build.read_build_state` checks no types and a damaged value must not raise.
+        now: The current time, timezone-aware.
+    """
+    if state.phase != "serving":
+        return None
+    since = _parse_stamp(str(state.updated_at))
+    # A stamp in the future gives a negative age, which is below the limit too.
+    if since is None or now - since < timedelta(hours=_ROLLBACK_KEEP_HOURS):
+        return None
+    return str(state.snapshot_date).replace("-", "")
 
 
 def _collection_report(

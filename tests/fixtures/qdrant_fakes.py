@@ -160,6 +160,10 @@ class FakeQdrant:
         self.updates: list[dict[str, Any]] = []
         #: Names `get_collection` was asked for.
         self.described: list[str] = []
+        #: Names `delete_collection` removed, in order.
+        self.deleted: list[str] = []
+        #: Called with the collection's name at the start of every `delete_collection`.
+        self.during_delete: Callable[[str], None] | None = None
         #: What `count` answers, by collection; one not named is counted by its description's
         #: `points_count`, which is what an exact count of an undamaged collection gives.
         self.counts: dict[str, int] = {}
@@ -202,6 +206,22 @@ class FakeQdrant:
         self.described.append(collection_name)
         self._fail_if_told(f"get_collection:{collection_name}")
         return self.collections[collection_name]
+
+    def delete_collection(self, collection_name: str, **_kwargs: Any) -> bool:
+        """Drop one collection, remembering its name; False when there was none, as Qdrant says.
+
+        The error keys `delete_collection` and `delete_collection:<name>` refuse the call;
+        `delete_collection:applied` raises after the collection is gone, as a call that times out
+        on a delete Qdrant still carries out.
+        """
+        if self.during_delete is not None:
+            self.during_delete(collection_name)
+        self._fail_if_told("delete_collection")
+        self._fail_if_told(f"delete_collection:{collection_name}")
+        self.deleted.append(collection_name)
+        existed = self.collections.pop(collection_name, None) is not None
+        self._fail_if_told("delete_collection:applied")
+        return existed
 
     def info(self) -> models.VersionInfo:
         """The server's title and `version`, as its root answers."""
@@ -264,8 +284,10 @@ def recorded_transport(
     `GET /collections/<name>` (the bytes given for it, untouched) and answers any `PATCH
     /collections/<name>` with `{"result": true}`, as Qdrant does, and `POST
     /collections/<name>/points/count` with `{"result": {"count": N}}` (the OpenAPI shape of a count;
-    never recorded from the box), N being the `points_count` of the recorded body. Every request is
-    appended to `requests` first.
+    never recorded from the box), N being the `points_count` of the recorded body. Any `DELETE
+    /collections/<name>` is answered `{"result": true, "status": "ok", "time": ...}`, Qdrant's
+    documented reply, which the box gave to a delete on 2026-12-30. Every request is appended to
+    `requests` first.
 
     Args:
         bodies: Collection name to the exact bytes `GET /collections/<name>` answers: a recorded
@@ -277,7 +299,7 @@ def recorded_transport(
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         path = request.url.path
-        if request.method == "PATCH":
+        if request.method in ("PATCH", "DELETE"):
             return httpx.Response(200, json={"result": True, "status": "ok", "time": 0.001})
         if request.method == "POST" and path.endswith("/points/count"):
             counted = path.removeprefix("/collections/").removesuffix("/points/count")

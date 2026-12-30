@@ -66,18 +66,24 @@ Non-obvious constraints:
   create path `_begin` calls `_delete_unserved_collections`: every `wikipedia_lexical_<born>`
   that is neither the alias's target nor the collection being built (the debris of failed
   builds, and the rollback copy the last swap kept) is deleted first, which caps a build's peak
-  at two keyword indexes plus the semantic one. The price is that the rollback copy exists only
-  between builds; during one, the way back is the serving collection itself, which a build never
-  touches (docs/DECISIONS.md D11). It deletes only when the alias target is one the API can
-  serve, by the test `serving` applies: a usable index state, and a complete article store of
-  its applied snapshot. When the API cannot follow the alias it keeps serving the previous
-  collection by its concrete name, and the alias target says nothing about which that is; so
-  with the alias missing, or its target not servable, nothing is deleted (a warning says why),
-  and the build goes on as before. A resume of a half-built collection deletes nothing either.
+  at two keyword indexes plus the semantic one. The price is that no rollback copy exists while
+  a new collection is being built; the way back then is the serving collection itself, which a
+  build never touches (docs/DECISIONS.md D11). It deletes only when the alias target is one the
+  API can serve, by the test `serving` applies: a usable index state, and a complete article
+  store of its applied snapshot. When the API cannot follow the alias it keeps serving the
+  previous collection by its concrete name, and the alias target says nothing about which that
+  is; so with the alias missing, or its target not servable, nothing is deleted (a warning says
+  why), and the build goes on as before. A resume of a half-built collection deletes nothing
+  either.
+* **The rollback copy does not wait for the next build.** Loaded, it takes the memory the
+  semantic index needs, so the maintenance job deletes it 48 hours after the new collection
+  started serving (`delete_rollback_copies`, called by `maintain`; docs/DECISIONS.md D23). The
+  guards are the ones above, and it deletes only collections born before the serving one: a
+  later-born one is the half-built work of a failed build, which the retry resumes.
 * **Local files follow the collections.** After a swap, the article stores and index states of
   snapshots older than the new one are deleted unless their collection is kept (the new one and
-  the one it replaced, the way back until the next build starts; see `_swap_alias`): a kept
-  collection keeps the store of its `applied_snapshot`. So does the semantic index: the store of
+  the one it replaced, the way back; see `_swap_alias`): a kept collection keeps the store of its
+  `applied_snapshot`. So does the semantic index: the store of
   the `applied_snapshot` of the collection behind the alias `wikipedia_semantic` is kept too
   (only the alias target, so an abandoned semantic collection pins nothing), because the
   semantic catch-up needs it to find renamed pages (docs/DECISIONS.md D13). A snapshot's pages
@@ -146,13 +152,16 @@ __all__ = [
     "applied_snapshot",
     "chunker_fingerprint",
     "collection_name",
+    "delete_rollback_copies",
     "index_state_file",
     "indexable_chunks",
     "indexed_chunker",
     "indexed_snapshots",
+    "older_collections",
     "passage_payload",
     "recorded_passages",
     "run_index",
+    "unservable_reason",
 ]
 
 logger = logging.getLogger("wiki_mirror.index")
@@ -589,8 +598,26 @@ def _begin(
         client.delete_collection(name)
     _delete_unserved_collections(config, client, name)
     ensure_free_space(config.data_dir, config.min_free_disk_gb, f"the collection {name}")
+    # Any state still under this name describes a collection that is gone (deleted by hand, by
+    # the cleanup above in an earlier run, or as the rollback copy, D23) or was just deleted. Left
+    # in place, a run that died before its first checkpoint would be resumed from it into the
+    # new, empty collection: a `complete` one would swap that in with no points at all, a partial
+    # one would skip every article up to its checkpoint.
+    state_path.unlink(missing_ok=True)
     _create_collection(client, name)
     return _IndexState(snapshot.tag, -1, 0, 0, 0, complete=False, chunker=chunker_fingerprint())
+
+
+def _own_collections(client: QdrantClient) -> list[str]:
+    """The keyword collections this module created, the only ones it may delete.
+
+    Sorted, so the oldest born comes first (eight-digit tags sort as text).
+    """
+    return sorted(
+        entry.name
+        for entry in client.get_collections().collections
+        if _born(entry.name) is not None
+    )
 
 
 def _delete_unserved_collections(config: MirrorConfig, client: QdrantClient, name: str) -> None:
@@ -610,7 +637,7 @@ def _delete_unserved_collections(config: MirrorConfig, client: QdrantClient, nam
 
     * the alias points nowhere (event `cleanup_skipped_no_alias`), so nothing marks the live index;
     * the alias target is not one the API can serve (event `cleanup_skipped_alias_not_servable`;
-      see `_unservable_reason`). `serving` then keeps answering from the previous collection by
+      see `unservable_reason`). `serving` then keeps answering from the previous collection by
       its concrete name, which the alias no longer tells, so deleting "everything but the alias
       target" could delete the collection that is answering every search. A target this module
       did not create (a hand-made collection under the alias) is not servable by this test either.
@@ -627,11 +654,7 @@ def _delete_unserved_collections(config: MirrorConfig, client: QdrantClient, nam
     Raises:
         Exception: Whatever Qdrant raises while the collections are listed or deleted.
     """
-    others = sorted(
-        entry.name
-        for entry in client.get_collections().collections
-        if _born(entry.name) is not None and entry.name != name
-    )
+    others = [collection for collection in _own_collections(client) if collection != name]
     if not others:
         return
     serving = aliased_collection(client)
@@ -648,7 +671,7 @@ def _delete_unserved_collections(config: MirrorConfig, client: QdrantClient, nam
     unserved = [collection for collection in others if collection != serving]
     if not unserved:
         return
-    problem = _unservable_reason(config, serving)
+    problem = unservable_reason(config, serving)
     if problem is not None:
         logger.warning(
             "index %s: the alias %s points at %s, which the API cannot serve (%s), so it may be "
@@ -671,7 +694,110 @@ def _delete_unserved_collections(config: MirrorConfig, client: QdrantClient, nam
         client.delete_collection(collection)
 
 
-def _unservable_reason(config: MirrorConfig, collection: str) -> str | None:
+def older_collections(names: Iterable[str], serving: str) -> list[str]:
+    """The keyword collections among `names` that were born before `serving`, oldest first.
+
+    Args:
+        names: Collection names, of any kind; only those this module creates are considered.
+        serving: The collection the alias names. A name this module did not create has no birth
+            to compare with, so nothing is older than it.
+    """
+    born = _born(serving)
+    if born is None:
+        return []
+    return sorted(name for name in names if (tag := _born(name)) is not None and tag < born)
+
+
+def delete_rollback_copies(config: MirrorConfig, client: QdrantClient, *, born: str) -> list[str]:
+    """Delete the keyword collections of ours that are older than the serving one.
+
+    That is the rollback copy the last swap kept, which the maintenance job removes once the new
+    index has served long enough (`maintain`, docs/DECISIONS.md D23): loaded, it costs Qdrant
+    the memory the semantic index needs. The caller decides when; this decides what, and keeps
+    the collection in every case of doubt.
+
+    The guards are those of the build-start cleanup (`_delete_unserved_collections`): only names
+    this module creates, never the alias's target, and nothing at all when the alias points
+    nowhere, at a collection this module did not create, or at one the API cannot serve. Two
+    things differ:
+
+    * **Only collections born strictly before the serving one are deleted.** A later-born one is
+      the half-built work of a build that failed, which its hourly retry resumes from its
+      checkpoints, with the build lock free in between; deleting it would silently break the
+      resume. The build-start cleanup runs inside a build and deletes those too.
+    * **The alias must still point at the collection born from `born`**, the snapshot the caller
+      judged. If a swap landed since, the collection just replaced is older than the new one but
+      its time as the rollback copy has only begun. It is asked again before each delete, since
+      the alias can be moved by hand at any moment, onto one of these very collections.
+
+    The caller holds the build lock, so no build or index run can be creating or resuming one of
+    the older collections meanwhile.
+
+    The index states, article stores and pages files of what is deleted stay for the next swap to
+    prune (`_prune_local`), as after the build-start cleanup.
+
+    Args:
+        config: Service settings (`data_dir`, `snapshot_identifier`), to tell whether the alias
+            target can be served.
+        client: A Qdrant client for the loopback server.
+        born: The born tag (`SnapshotMeta.tag`) of the collection the caller takes to be serving.
+
+    Returns:
+        The names deleted, in the order deleted (oldest first); empty when there was nothing to
+        delete or a guard refused.
+
+    Raises:
+        Exception: Whatever Qdrant raises while the collections are listed or deleted, or what
+            opening the served store raises beyond `StoreError`. The caller decides what that
+            means. What was deleted before the error stays deleted, and was logged.
+    """
+    serving = aliased_collection(client)
+    if serving is None or _born(serving) != born:
+        # Silence is safe: nothing is deleted. An alias that is missing is health's to report,
+        # and one that names another collection was moved by a swap or by the operator's hand.
+        return []
+    older = older_collections(_own_collections(client), serving)
+    if not older:
+        return []
+    problem = unservable_reason(config, serving)
+    if problem is not None:
+        logger.warning(
+            "index: the alias %s points at %s, which the API cannot serve (%s), so it may be "
+            "answering from an older collection; deleting none of the %d",
+            ALIAS,
+            serving,
+            problem,
+            len(older),
+            extra={"component": "index", "event": "rollback_delete_skipped_alias_not_servable"},
+        )
+        return []
+    deleted: list[str] = []
+    for collection in older:
+        current = aliased_collection(client)
+        if current is None or _born(current) != born:
+            logger.warning(
+                "index: the alias %s moved off %s during the deletion; deleting nothing more",
+                ALIAS,
+                serving,
+                extra={"component": "index", "event": "rollback_delete_stopped_alias_moved"},
+            )
+            break
+        client.delete_collection(collection)
+        deleted.append(collection)
+        logger.info(
+            "index: deleted %s, which is older than the serving %s",
+            collection,
+            serving,
+            extra={
+                "component": "index",
+                "event": "rollback_copy_deleted",
+                "collection": collection,
+            },
+        )
+    return deleted
+
+
+def unservable_reason(config: MirrorConfig, collection: str) -> str | None:
     """Why `serving` could not serve `collection` as the alias's target, or None if it could.
 
     The test `serving.ServedSnapshot` applies when it follows the alias: the collection has a

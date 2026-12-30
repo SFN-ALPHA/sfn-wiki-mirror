@@ -46,7 +46,7 @@ Memory, with the box at 32 GB:
 | API | `MemoryMax=1500M` | About 0.2 GB at rest. |
 | Build | `MemoryMax=5G` | `Nice=10`, idle I/O priority: a build never makes search slow. |
 | Embed | `MemoryMax=2G` | Same priorities; holds only a few windows of vectors. |
-| Maintenance job | `MemoryMax=256M` | A Python process with the Qdrant client holds about 100 MB, and runs for seconds. |
+| Maintenance job | `MemoryMax=256M` | A Python process with the Qdrant client holds about 100 MB, and runs for seconds, or a minute or two when it counts or deletes. |
 | Pages pass | `MemoryMax=4G` | Same priorities as the build. Holds the build lock, so never beside a build. |
 | Image fetcher | `MemoryMax=512M` | One connection, one image at a time. |
 
@@ -647,7 +647,8 @@ store when its last request ends. If the new store cannot be opened, the API kee
 * **A finished store is never reopened for writing.** If Enterprise now lists different chunks for a date whose
   store is complete, the build fails rather than mix two versions.
 * **Cleanup after a swap.** Article stores and index states older than the serving snapshot and the one kept as
-  the way back are deleted, and so are superseded Qdrant collections. The article store the semantic index is
+  the way back are deleted, and so are superseded Qdrant collections. The collection just replaced is the way back
+  for 48 hours, then the maintenance job deletes it ([D23](DECISIONS.md#d23)). The article store the semantic index is
   paired with is kept as well, so there can be three stores on disk while the semantic index lags
   ([D13](DECISIONS.md#d13)); if Qdrant cannot say where the semantic alias points, the build deletes no local file
   and logs a warning (`prune_skipped_semantic_alias_unknown`). Newer files, the resumable work of an unfinished
@@ -1354,7 +1355,8 @@ it logs a warning, `the semantic index could not be judged (<ExceptionType>)`, o
 because of the incident of 2026-10-23, when Qdrant was killed for memory, systemd restarted it six seconds later, and
 the semantic collection then sat paused with nobody told ([D8](DECISIONS.md#d8)). The service has `MemoryMax=256M`,
 no `Restart=` (the timer is the retry), and is ordered after Qdrant but does not require it, so a run still happens
-and records the fact when Qdrant is down. It is safe on every box and takes seconds.
+and records the fact when Qdrant is down. It is safe on every box. A run takes seconds, or a minute or two when it
+counts or deletes; the unit's limit is 10 minutes (`TimeoutStartSec`).
 
 ### What each run does
 
@@ -1385,17 +1387,59 @@ and records the fact when Qdrant is down. It is safe on every box and takes seco
    the build lock is free and no catch-up or repair is pending, and throws a count away if the lock was taken or the
    promise changed while it was being made; a count it cannot take is a problem sentence and is tried again next run.
    An exact count of 41.8 million points takes seconds, so a due count adds under a minute to a run.
-7. Writes the record, `state/maintenance.json`, which `/v1/wiki/health` and `wiki-mirror status` show
+7. **Deletes the keyword rollback copy** 48 hours after a new keyword index started serving
+   ([D23](DECISIONS.md#d23)). A swap keeps the collection it replaced as the way back, and loaded it takes memory the
+   semantic index needs. The job deletes the `wikipedia_lexical_*` collections born before the one the alias names,
+   only when all of this holds: `state/build.json` has said `serving` for that collection's snapshot for 48 hours;
+   this run found that collection neither `red` nor `unknown`, the API can serve it, and a count of it that is not due
+   again equals what its state promises; and the build lock is free. It holds the lock while it deletes, about half a
+   minute once a month (a build that starts then exits 1 and is retried an hour later). Anything else keeps them,
+   including a later-born collection (the half-built work of a failed build) and an alias pointed back at an older one
+   by hand ([going back](#going-back-to-the-previous-keyword-index)). The catch-up after a build and the pages pass
+   hold the lock, so the deletion can come later. The action is recorded as `deleted_rollback_copy` and logged as
+   `rollback_copy_deleted`; the article store and index state of that snapshot stay until the next swap.
+8. Writes the record, `state/maintenance.json`, which `/v1/wiki/health` and `wiki-mirror status` show
    ([API.md](API.md#get-v1wikihealth)).
 
 It never starts or retries an embedding run, a build or an update (marking a killed build `failed` changes only
 its state file), and it leaves the keyword collection's settings
-and every segment size except the semantic collection's cap alone. Nothing pushes a notification; health and
+and every segment size except the semantic collection's cap alone. The only collection it ever deletes is the
+keyword rollback copy of step 7. Nothing pushes a notification; health and
 `wiki-mirror status` are where a problem shows, and a monitor that polls health sees it ([Alerts](#alerts)).
 
 On a box whose semantic collection already has the settings the code names, the first run finds them equal and does
 nothing. A box built under the earlier 1 GB cap does not: its first run after the update to [D9](DECISIONS.md#d9)
 finds the segment cap different and starts the merge ([below](#the-merge-of-the-semantic-segments)).
+
+### Going back to the previous keyword index
+
+For 48 hours after a swap the replaced collection is still loaded (step 7 of [a run](#what-each-run-does)). To serve
+it again, list the collections, then move the alias to the older one in one atomic call, the same one a build's swap
+sends:
+
+```bash
+curl -s http://127.0.0.1:6333/collections
+runuser -u wikimirror-sync -- curl -X POST http://127.0.0.1:6333/collections/aliases -H 'Content-Type: application/json' -d '{"actions":[{"delete_alias":{"alias_name":"wikipedia_lexical"}},{"create_alias":{"collection_name":"wikipedia_lexical_<born>","alias_name":"wikipedia_lexical"}}]}'
+```
+
+The API follows the alias within 30 seconds. Semantic and hybrid search answer `semantic_unavailable` while the
+semantic index reflects a newer snapshot than the one served. The maintenance job deletes nothing while the alias names
+the older collection, and the next build of a later snapshot deletes the newer one, which is then not serving. A build
+run while Enterprise still offers the newer snapshot moves the alias forward to it again instead, since that collection
+is finished.
+
+Pointing the alias forward again does not restart the 48 hours: they count from the index stage's last `serving`
+write, so after more than 48 hours the older collection is deleted within 15 minutes. To start them again, run the
+index stage on the newest snapshot, which also moves the alias forward:
+`runuser -u wikimirror-sync -- /opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror index`. It indexes the newest
+article store, so run it only while that store is the one the newer collection was built from: a newer, unindexed store
+would start a build of many hours.
+
+**After the 48 hours** the way back from a bad keyword index is a new build: the next monthly one, or
+`wiki-mirror build-now`. `build-now` builds a new collection when Enterprise has a newer snapshot. For the snapshot
+already serving it keeps the finished collection as it is; to build that one again, first delete the collection
+(`curl -X DELETE http://127.0.0.1:6333/collections/wikipedia_lexical_<born>`; keyword search is down until the build
+ends).
 
 ### The crash-loop guard
 
@@ -1446,7 +1490,7 @@ when all of these hold, and otherwise leaves it and says why in the record, tryi
 
 * the collection's embedding run is complete (the embed stage keeps HNSW off while it loads, on purpose);
 * the collection is not `red` (a settings change would hide why it failed);
-* no build or embedding run holds the build lock. The job only probes the lock and never holds it: a build starting
+* no build or embedding run holds the build lock. For a settings change the job only probes it, never holds it: a build starting
   while the job held it would exit 1 and wait an hour for its retry;
 * for a change that rebuilds (the graph's `m`, `ef_construct` or `on_disk`, the quantization, or the segment size
   cap): the restart count can be read and is at most 1 (the first two reasons for a hold, above), Qdrant holds no more
@@ -1505,6 +1549,9 @@ A run with problems still exits 0 and writes its record. Each problem is one lin
 | `<name> is held: Qdrant has restarted itself after a failure <N> times since it was last started by hand (the last at <time>); resuming it may be what kills Qdrant again, so it is not resumed by itself` | The count is 2 or more. Find why Qdrant died (`wiki-mirror logs qdrant`; the memory cap and the disk are the usual causes), fix it, then resume by hand with the command at the end of the `held` text (`wiki-mirror status` shows it), or start Qdrant by hand, which resets the count. |
 | `<name> is held: Qdrant holds <N>% of its memory cap; resuming would risk another out-of-memory kill` | Clears by itself when memory falls to 90% or less. If it persists, the cap is too small for the collection's layout. |
 | `<name> is held: <disk sentence>` | Free disk is under `min_free_disk_gb`, or `the free disk space could not be checked (<ErrorType>)`. Free space; it clears by itself. (A resume asks for the floor only; the room a rebuild needs above it is in the `settings not changed yet` row below.) |
+| `an error while deleting the previous keyword collection (<error type>); what is still there is tried again next run` | Step 7 of [a run](#what-each-run-does): Qdrant did not take a delete, or did not answer in time. Whatever had already gone is recorded as an action. Nothing to do for one run; if it repeats, check `wiki-mirror logs qdrant`. While the collection is loaded, semantic search is slower ([D23](DECISIONS.md#d23)). |
+| `could not delete the previous keyword collection: the build lock could not be opened (<error type>)` | The lock file in the data directory cannot be opened by `wikimirror-sync`; check its owner and the directory's. |
+| `keeping the older keyword collection: <name>: <why>` | The serving collection `<name>` is `red` or of unknown status, holds another number of points than its state says, or the API may not be able to serve it, so its way back is kept. Fix the serving index first ([a point count that differs](#a-point-count-that-differs-from-its-state), `wiki-mirror logs qdrant`), or [go back](#going-back-to-the-previous-keyword-index) while you do. |
 | `<name> is still paused after a resume at <time>` | The collection was `grey`, the job resumed it, and it is `grey` again. The resume did not take: check `wiki-mirror logs qdrant` and `curl -s localhost:6333/collections/<name>` for `optimizer_status`. If Qdrant itself needs a restart, `systemctl restart wiki-mirror-qdrant`; the next run resumes the collection again. |
 | `<name>: optimizer failed: <text>` (or `status is red, and Qdrant gave no optimizer error`) | Qdrant's optimizer stopped with an error. The job does not touch a red collection's settings. Read the text and `wiki-mirror logs qdrant` (a full disk and an out-of-memory kill are the usual causes); fix the cause, then a restart of Qdrant, and the job resumes it. |
 | `<name>: settings not changed yet: <why>; they differ from the code's: <changes>` | A settings change is waiting (previous section); `<why>` says for what: the embedding run is not finished, the collection is red, the build lock is held, free disk is under the floor (or, for a rebuild, under the floor plus the 25 GB of room: `it needs 25 GB of room for itself above the floor of 20 GB (min_free_disk_gb), 45 GB in all`), `Qdrant holds <N>% of its memory cap and a rebuild would risk an out-of-memory kill`, the restart count cannot be read (`<unreadable>, so a crash loop cannot be ruled out`), `Qdrant has restarted itself after a failure <N> times since it was last started by hand, and a rebuild may be what kills it; it is tried again after a person has looked and started Qdrant by hand`, or `it waits for green (it is <status>): any collection update stops the optimizations in flight, which would throw away the segment being rebuilt`. Nothing to do unless it persists with a run that has finished: then the reason is the one to fix. |
@@ -1593,9 +1640,10 @@ when the snapshot passed 40 days. The half-built collection stayed loaded in Qdr
 * The maintenance job marks a killed build `failed` ([What each run does](#what-each-run-does)), and `status` reads
   the build's own state as well as systemd's.
 * A build deletes the keyword collections that are not serving before it creates its own (the debris of a failed
-  run, and the previous rollback copy), so Qdrant holds at most two keyword indexes ([D11](DECISIONS.md#d11)). It
-  deletes nothing when the alias is missing or the collection it names cannot be served; the build log says so
-  (`cleanup_skipped_...`).
+  run, and the previous rollback copy if it is still there), so Qdrant holds at most two keyword indexes
+  ([D11](DECISIONS.md#d11)). It deletes nothing when the alias is missing or the collection it names cannot be
+  served; the build log says so (`cleanup_skipped_...`). Between builds the maintenance job deletes the rollback
+  copy 48 hours after the swap ([D23](DECISIONS.md#d23)).
 
 Today the monthly job is a full build beside the live collection, then an alias swap (the rare-path design).
 W3 (monthly in-place updates, [ROADMAP.md](ROADMAP.md)) will replace it with an update that reuses unchanged work

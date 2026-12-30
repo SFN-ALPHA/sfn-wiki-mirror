@@ -9,6 +9,8 @@
 #     the job sends the empty update that starts them;
 #   * keeps the semantic collection's storage and optimizer settings equal to what the code
 #     declares (a storage change makes Qdrant rebuild the graphs in the background);
+#   * deletes the keyword index's rollback copy 48 hours after a new index started serving
+#     (docs/DECISIONS.md D23), the one deletion it makes;
 #   * writes <data_dir>/state/maintenance.json, which /v1/wiki/health and `wiki-mirror status`
 #     read. Health says `degraded` when the record is more than an hour old: four missed runs.
 # It never starts, retries or touches an embedding run, a build or an update (the one write it
@@ -20,17 +22,19 @@
 # as the embed unit does) and the local state directory; it holds no credentials and needs no
 # network beyond loopback.
 #
-# **Safe to run unattended, on every box.** It only reads, resumes and applies the code's own
-# settings; every action is idempotent, so a run that is killed half way costs the next run a
-# repeat, nothing more.
+# **Safe to run unattended, on every box.** It reads, resumes, applies the code's own settings
+# and deletes only that rollback copy, keeping it in every case of doubt; every action is
+# idempotent, so a run that is killed half way costs the next run a repeat, nothing more.
 #
 # **It never waits for the build lock.** A build or an embedding run holds it for hours or days,
 # and that is exactly when Qdrant is busiest and most likely to fall over; the job must still run
-# then. It tries the lock without waiting, and holds it only to repair one thing: a build state
-# that still says `downloading`, `parsing` or `indexing` while nobody holds the lock is a build
-# that was killed by a signal (the OOM killer; 2026-11-02), which never wrote `failed`; the job
-# rewrites that one file to `failed` so health and `wiki-mirror status` say so. Otherwise it
-# touches no build or index state, only Qdrant's own settings and its own record.
+# then. It tries the lock without waiting, and holds it in two places only. A build state that
+# still says `downloading`, `parsing` or `indexing` while nobody holds the lock is a build that
+# was killed by a signal (the OOM killer; 2026-11-02), which never wrote `failed`; the job
+# rewrites that one file to `failed` so health and `wiki-mirror status` say so. And it holds the
+# lock while it deletes the rollback copy, about half a minute once a month: a build or embedding
+# run starting then exits 1 and is retried by systemd (a pages pass is not). Otherwise it
+# touches no build or index state, only Qdrant and its own record.
 #
 # **Qdrant down is a result, not a failure.** `After=` orders it behind Qdrant at boot, but there
 # is no `Requires=`: with Qdrant stopped the job must still run, write a record that says so, and
@@ -42,8 +46,10 @@
 # memory.max, which stay readable under ProtectControlGroups=true (that makes them read-only,
 # which is all it needs).
 #
-# 256 M: a Python process with the Qdrant client holds about 100 MB. TimeoutStartSec=5min is far
-# above a run (a few seconds); a hang is cut and the next quarter hour tries again.
+# 256 M: a Python process with the Qdrant client holds about 100 MB. A run takes seconds, or a
+# minute or two when it counts or deletes. TimeoutStartSec=10min leaves room for two exact counts
+# and a delete at their 120 s limit each, and stays under the timer's 15 minutes; a hang is cut
+# and the next run tries again.
 #
 # `-I` (isolated mode) for the same reason as the API unit.
 #
@@ -67,7 +73,7 @@ ExecStart=/opt/wiki-mirror/.venv/bin/python -I -m wiki_mirror maintain
 # anyone else.
 UMask=0027
 
-TimeoutStartSec=5min
+TimeoutStartSec=10min
 Nice=10
 IOSchedulingClass=idle
 MemoryMax=256M

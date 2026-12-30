@@ -32,6 +32,7 @@ only the conclusion, and say what was accepted as a cost.
 | [D20](#d20) | 2026-12-29 | The reader searches automatically by default: hybrid when it can be served, else keyword results with a line saying so; a mode asked for by name, and the API and MCP, still never fall back |
 | [D21](#d21) | 2026-12-29 | The reader shows the real article: each article's HTML, cleaned through an allow-list, is stored in a pages file per snapshot by a pass with no network, which follows the monthly catch-up once the operator has run the first one |
 | [D22](#d22) | 2026-12-29 | Images: the browser loads them from Wikimedia through a redirect, and a fetcher with its own user and one permitted destination keeps local copies of the ones that were viewed; the API still opens nothing and writes nothing |
+| [D23](#d23) | 2026-12-30 | The maintenance job deletes the keyword rollback copy 48 hours after a swap, so it no longer takes the semantic index's cache until the next build (amends D11) |
 
 <a id="d1"></a>
 ## D1 - 2026-10-16 - A local Wikipedia mirror
@@ -631,6 +632,7 @@ That fits the box as it is now, a 32 GB container on a host it shares with other
   starts, so there is none while a build runs. The way back during a build is the serving collection itself, which a
   build never touches. A build that fails, or is refused for lack of disk, has already deleted the previous rollback
   copy.
+* Amended by [D23](#d23): the rollback copy now lives 48 hours after a swap, not until the next build.
 * **The cleanup comes before the disk check**, so the space the deleted collections held can count towards
   `min_free_disk_gb`. Qdrant may free a deleted collection's files in the background, so on a nearly full disk the
   check can still refuse the first start; the retry an hour later sees the space.
@@ -1468,3 +1470,79 @@ with 304.
   (1.4 MB) with no failure, no rejected file, no throttling and no restart, and the firewall's refusal counters
   did not move. The re-check after 30 days, the deletion at the cap and the pause after a 429 or 503 have run
   only in the tests. The suite runs on a workstation's Python 3.14 and in CI on 3.13, the box's version.
+
+<a id="d23"></a>
+## D23 - 2026-12-30 - The keyword rollback copy is deleted 48 hours after a swap
+
+**Decision.** The maintenance job deletes the keyword collections older than the one serving once the new one has
+served for 48 hours (`index.delete_rollback_copies`, called by `maintain`). The maintainer set the 48 hours. This
+amends one consequence of [D11](#d11): the rollback copy no longer lives until the next build. D11's cleanup at the
+start of a build is unchanged.
+
+The job acts only when all of this holds:
+
+* `state/build.json` has said `serving`, for the snapshot the alias's collection was born from, for 48 hours;
+* this run found that collection neither `red` nor `unknown`, the API can serve it, and an exact count of it that is
+  not due again equals what its state promises (the job's existing counts; none is taken for this);
+* the build lock is free. The job then holds it over a fresh read of the state and the delete, about half a minute
+  once a month, so that no index run can be building one of the older collections meanwhile. A build that starts then
+  exits 1 and systemd retries it an hour later.
+
+It keeps D11's guards: only names this code creates, never the alias's target, and nothing when the alias is missing
+or its target is not servable. The alias is read again before each delete. It deletes only collections born before the
+serving one, because a later-born one is the half-built work of a failed build, which the retry resumes. Every doubt
+keeps the collection; damage to the serving one, and a serving one the API cannot serve, are problems in the
+maintenance record. The article store, pages file and index state of the deleted collection's snapshot stay until the
+next swap prunes them.
+
+**A fix that came with it.** A build that creates a collection now removes the index state left under its name first.
+Without that, a snapshot indexed again after its collection was deleted, and killed before the first checkpoint, was
+resumed from the old `complete` state and swapped in with no points. The deletion here leaves such a state behind
+every month.
+
+**Reasoning.** A loaded keyword collection holds its sparse index in Qdrant's pinned memory. Under a fixed cap that
+memory is taken from the page cache, and the semantic index is served from that cache. The copy was loaded for all but
+a few days of every month.
+
+**Measured** on the reference box on 2026-12-30 ([BENCHMARKS.md](BENCHMARKS.md#semantic-and-hybrid-search)):
+
+| | With the rollback copy loaded | After it was deleted by hand and Qdrant restarted |
+|---|---|---|
+| Qdrant's anonymous memory, under a 28 GiB cap | 14.0 GiB | 8.0 GiB |
+| Qdrant's file cache | 13.7 GiB | grew to 17.6 GiB |
+| Swap in use | 1 GiB | none |
+| Semantic search, one at a time, median | 2.76 s (0.35 a second, n=96) | 272 ms (n=19) |
+| Semantic search, the same question again | 2.35 s | 65 ms (n=19) |
+| Semantic search, four in flight | not measured | 22.8 a second (n=60, none failed) |
+
+The same restart raised Qdrant's search threads from 2 to 8, which confounds the keyword figures. It does not explain
+the semantic ones: Qdrant used about one core during the semantic runs. **Not measured:** whether Qdrant gives a
+deleted collection's memory back without a restart. The job does not restart it.
+
+**Alternatives considered.**
+
+* **Keep it until the next build.** Rejected: the memory cost above, about 29 days of every month.
+* **Delete it at the swap.** Rejected: no way back at all in the hours after a swap, when a bad index is most likely
+  to be noticed.
+* **A config setting for the hours.** Rejected: this is a decision, not a knob.
+
+**Consequences.**
+
+* **Accepted:** for 48 hours after a swap the way back from a bad keyword index is to point the alias at the older
+  collection ([OPERATIONS.md](OPERATIONS.md#going-back-to-the-previous-keyword-index)). After that it is a new build:
+  the next monthly one, or `wiki-mirror build-now`. `build-now` builds a new collection when Enterprise has a newer
+  snapshot; for the snapshot already serving it keeps the finished collection as it is, so building that one again
+  means deleting the collection first, with keyword search down until the build ends.
+* **The 48 hours are not counted from when the alias last moved.** They run from the index stage's last `serving`
+  write. Point the alias back by hand at hour 47, stay there ten days, point it forward again, and the next run deletes
+  the older collection within 15 minutes. What starts the hours again is the index stage run on the serving snapshot.
+* **The deletion can come later than 48 hours.** It waits for the build lock, which the semantic catch-up after a
+  build and the pages pass hold, and for a count of the serving collection that is not due again. The other way
+  round, a catch-up or a pages pass started in the half minute the job holds the lock exits 1 and, unlike a build, is
+  not retried by a timer: start it again.
+* **Accepted, as in D11:** whether the alias's target is servable is judged by the build user. An API that cannot
+  follow the alias for a reason of its own still answers from the older collection and would lose it. Health reads
+  `degraded` then, and that needs an answer within the 48 hours.
+* **A new action in the maintenance record**, `deleted_rollback_copy`. The record's schema number does not move: a
+  reader that does not know the action reads the whole record as absent, which is what another number would do.
+* **Built and tested off the box.** The job has not deleted a collection there.

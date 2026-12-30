@@ -441,7 +441,8 @@ semantic collection's HNSW, quantization, optimizer-thread and segment-size-cap 
   HNSW off during the load on purpose), the collection is not `red`, the build lock is free and free disk is at
   least `min_free_disk_gb` plus the room the merges need while they write (25 GB for the 10 GB cap and two merges
   at once, D9). For this the lock is probed, not held; the job holds it only to mark a killed build `failed`, and
-  only while the build state is stuck in progress (ARCHITECTURE.md, the maintenance job). A different segment cap is a rebuild too, because the merges
+  only while the build state is stuck in progress (ARCHITECTURE.md, the maintenance job), and to delete the keyword
+  rollback copy (D23). A different segment cap is a rebuild too, because the merges
   rewrite every segment.
 * **Nothing stops the record.** Qdrant not answering, `systemctl` failing or an unreadable cgroup file become empty
   fields and a problem sentence. The job exits 1 only when it cannot write the record.
@@ -449,8 +450,12 @@ semantic collection's HNSW, quantization, optimizer-thread and segment-size-cap 
   `NRestarts` went up; a start by hand resets that count and is not a crash. systemd's `Result` and the cgroup's
   `oom_kill` counter are not used: the first reads `success` after an automatic restart, the second restarts at 0
   with the unit.
+* **The keyword rollback copy goes 48 hours after a swap** ([D23](DECISIONS.md#d23)), because loaded it takes the
+  semantic index's cache. The build state's `serving` stamp is the record of when. It goes only beside a serving
+  collection that is described, not `red`, servable and counted as its state promises; the lock is held over the
+  delete; every doubt keeps it, and a collection born after the serving one is never touched.
 * **Out of scope:** starting or retrying embedding runs, the keyword collection's settings, segment sizes other than
-  the semantic collection's cap, and pre-warming. Nothing pushes an alert; health turns `degraded` (a stale record, a restart after a failure within 24
+  the semantic collection's cap, deleting any collection but the keyword rollback copy, and pre-warming. Nothing pushes an alert; health turns `degraded` (a stale record, a restart after a failure within 24
   hours, Qdrant above 90% of its cap; and, from the update record and the build state, a held, failed or
   rolled-back code update, updates deferred for more than 4 days, a build silent for 12 hours,
   [D12](DECISIONS.md#d12); and a complete semantic index more than 2 days behind the snapshot served,

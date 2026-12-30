@@ -14,10 +14,10 @@ article's cleaned HTML for the web reader from the chunks on the NAS of the newe
 snapshot (`pagebuild.run_pages`, run by `wiki-mirror-pages.service`: the first pass by hand with
 `wiki-mirror pages-now`, then after each monthly catch-up), `media` runs the reader's image
 fetcher (`mediacache.run_media`, its own service and user), `maintain` heals Qdrant (resumes
-paused collections, keeps the semantic collection's settings) and records what it saw, run every
-15 minutes by `wiki-mirror-maintain.timer`, `status` shows where a build and the pages pass
-stand, and `key` manages the API keys of the other agents (reached as
-`wiki-mirror key add|list|revoke`).
+paused collections, keeps the semantic collection's settings), deletes the keyword rollback copy
+once it is due and records what it saw, run every 15 minutes by `wiki-mirror-maintain.timer`,
+`status` shows where a build and the pages pass stand, and `key` manages the API keys of the
+other agents (reached as `wiki-mirror key add|list|revoke`).
 
 Non-obvious constraints:
 
@@ -46,7 +46,8 @@ Non-obvious constraints:
 * **`maintain` never waits for the build lock and leaves the build state alone, with one
   exception.** It must run while a build or an embedding run does (that is when Qdrant most needs
   it), and a failed maintenance run says nothing about the index being served. It only probes
-  the lock before it changes a collection's settings. The exception: a build state still saying
+  the lock before it changes a collection's settings, and holds it while it deletes the keyword
+  rollback copy (about half a minute once a month, D23). The exception: a build state still saying
   `downloading`, `parsing` or `indexing` while nobody holds the lock is a build that was killed
   (a signal skips the failure handler below), and `maintain` takes the lock for one read and one
   write to mark it `failed` (`maintain`, "A build that was killed is marked `failed`").
@@ -165,7 +166,7 @@ _COMMANDS = {
         "store each article's cleaned HTML for the web reader, from the chunks on the NAS; "
         "resumable"
     ),
-    "maintain": "heal Qdrant (resume paused collections, keep settings) and record its state",
+    "maintain": "heal Qdrant, delete the old keyword index when due, and record its state",
     "serve": "run the HTTP API",
     "media": "run the image fetcher for the web reader (its own service)",
     "status": "show where the build stands and what is being served",
