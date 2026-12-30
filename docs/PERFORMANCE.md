@@ -39,7 +39,7 @@ All measured figures in this file come from the maintainer's deployment unless a
 
 | Part | What it is |
 |---|---|
-| Container | A Proxmox LXC, Debian 12, 24 vCPU of a host that other containers share, 32 GB RAM (8 GB until 2026-10-17, 16 GB until 2026-11-27; the box had 6 vCPU until 2026-11-27) |
+| Container | A Proxmox LXC, Debian 12, on a host that other containers share, 32 GB RAM (8 GB until 2026-10-17, 16 GB until 2026-11-27). **CPU: 6 cores, enforced since 2026-12-17** (`cores: 6`, `cpulimit: 6`). It had 6 vCPU until 2026-11-27; from then until 2026-12-17 it ran with no CPU limit across the 36 threads of one NUMA node, which these docs recorded as "24 vCPU". So a figure measured between those dates was not held to 6 cores, and one measured since is. Inside the container `nproc` still says 36, because the limit is on CPU time and hides no CPU |
 | Local disk | A ZFS pool on two NVMe drives in a mirror, shared with other guests. The article stores and Qdrant each have a dataset of their own with `recordsize=16K` and `primarycache=all` since 2026-11-28/29 |
 | Snapshot storage | An NFS dataset on a NAS, mounted on the Proxmox host and bind-mounted at `/mnt/wikipedia` |
 | Embedding server | The maintainer's own router in front of Ollama nodes running bge-m3 on consumer GPUs: four nodes in October, five by the 2026-12-01 load test ([DESIGN.md §12.5](DESIGN.md#125-first-semantic-build-w2)). The docs record no GPU models, and none is assumed here |
@@ -48,7 +48,8 @@ All measured figures in this file come from the maintainer's deployment unless a
 
 Most of the settings the box runs with are the code's defaults. Three differ, and each is a deliberate departure:
 `embedding_concurrency` 32 and `embedding_batch` 16 (the defaults are 16 and 8, sized for a four-node cluster), and the
-Qdrant optimizer budget of 8 (it was 3 until 2026-12-04). `parse_workers` is still 5, the value chosen for six cores
+Qdrant optimizer budget of 8 (it was 3 until 2026-12-04, and it was measured before the 6-core limit; under the limit
+it has not been measured again). `parse_workers` is 5, the value chosen for six cores, which is what the box has
 ([`deploy/mirror.yaml`](../deploy/mirror.yaml)).
 
 ## Download
@@ -91,8 +92,9 @@ uncompressed NDJSON per worker. The standard library's HTML parser was projected
 **What matters.**
 
 * **Core count, through the worker count.** Parse is CPU-bound and the workers do not share work except through the
-  one writer. The box went from 6 to 24 cores on 2026-11-27 and `parse_workers` stayed at 5, so **parse is not using the
-  other 18 cores**; its time is the six-core time. This is the largest known unused resource on the reference box.
+  one writer. On the reference box `parse_workers` is 5 and the container has 6 cores, so there is no idle core to
+  give it. (This paragraph used to say parse left 18 cores unused; that was true only between 2026-11-27 and
+  2026-12-17, when the container had no CPU limit, [the reference box](#the-reference-box).)
 * **Single-core speed.** Each chunk is one worker's job, so a faster core shortens the 73 s directly.
 * **Not the disk or the NAS**, at this speed (above).
 
@@ -117,7 +119,7 @@ moves ([ARCHITECTURE.md](ARCHITECTURE.md#the-build-stage-by-stage)).
 | Run | Passages | Time | Rate | Source |
 |---|---|---|---|---|
 | First build, 6 cores | 41,590,915 | about 7.7 to 10 h (of 13.5 h in all; arithmetic) | 1,150-1,500 passages/s | 2026-10-17/18, [DESIGN.md §12.8](DESIGN.md#128-phases-and-measurements) |
-| 2026-12-02 build, 24 cores, `parse_workers` 5 | about 41.8 million | 7 h 16 min | about 1,600 passages/s (arithmetic) | the run's build log |
+| 2026-12-02 build, no CPU limit at the time, `parse_workers` 5 | about 41.8 million | 7 h 16 min | about 1,600 passages/s (arithmetic) | the run's build log |
 
 The first row's time is arithmetic from the rate (41.6M / 1,500 to 41.6M / 1,150 per second). Indexing used CPU only.
 
@@ -475,7 +477,7 @@ tested.
 
 | Component | Speeds up | Minimum | Reference | Comfortable (estimate) |
 |---|---|---|---|---|
-| CPU cores | Parse and index (with `parse_workers`), Qdrant's HNSW builds and vacuum (8 threads), the catch-up's helpers | 6, for keyword search and a first build; the parse stage runs 5 workers | 24 vCPU, with 5 parse workers and an 8-thread optimizer budget | About 16: 8 for the optimizer, the rest for raised parse workers and for search while the optimizer runs. Scaling past 8 optimizer threads was measured as poor (D17) |
+| CPU cores | Parse and index (with `parse_workers`), Qdrant's HNSW builds and vacuum (8 threads), the catch-up's helpers | 6, for keyword search and a first build; the parse stage runs 5 workers | 6 cores since 2026-12-17 (no limit for the three weeks before), with 5 parse workers and an 8-thread optimizer budget | About 16: 8 for the optimizer, the rest for raised parse workers and for search while the optimizer runs. Scaling past 8 optimizer threads was measured as poor (D17) |
 | Single-core speed | Cached search (27 ms), Qdrant's one-thread phases and serial payload writes, the catch-up's page preparation, each parse worker's chunk | Any current x86_64 | One 24-vCPU server host; no comparison with other CPUs was made | Favour clock speed over core count past the point where `parse_workers` and 8 optimizer threads fit |
 | GPU (the embedding server) | The first run and each month's catch-up; the question embedding of semantic and hybrid search | None for keyword search. For semantic there is no tested minimum; arithmetic: 100 passages/s gives a 4.8-day first run and a 4.6-hour monthly catch-up, and below 50 passages/s the monthly job passes 9 hours | Four to five nodes, 210-240 passages/s combined | About what the reference has or better: 2 days for a first run, 2 hours a month. Faster than about 240 passages/s the catch-up's write side (Qdrant operations, one core) paces it again |
 | RAM | Search speed (page cache), a build's and a catch-up's survival | 8 GB (keyword only) | 32 GB, Qdrant at 28G or 24G in a build | 64 GB with larger Qdrant caps, a deliberate change (see [Memory budget](#memory-budget)) |
@@ -562,7 +564,8 @@ Check `wiki-mirror status` first in every case; it names the stage and the reaso
 Open items, so that nobody has to wonder whether a figure exists:
 
 * `parse_workers` above 5, and the build unit's memory peak. The first run to try it is a branch build, not `main`.
-* Which of the encoders and Qdrant limits the index stage on 24 cores.
+* Which of the encoders and Qdrant limits the index stage, and how long a build takes under the 6-core limit: the
+  2026-12-02 build ran before it, and the 2027-01-02 build is the first under it.
 * The controlled before-and-after of the 85-to-10-segment merge ([D9](DECISIONS.md#d9)).
 * Whether the vacuum falls from about 19% to about 5% of the collection a month after [D16](DECISIONS.md#d16); the
   2027-01-02 run is the first that can say.

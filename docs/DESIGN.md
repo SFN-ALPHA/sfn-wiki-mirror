@@ -218,7 +218,7 @@ What is built and what is next: [ROADMAP.md](ROADMAP.md#where-it-is-now).
 ## 11. W0: what the box and the account turned out to be (2026-10-16)
 
 - **The container:** hostname `wikipedia-mirror`, an address reserved in the router's DHCP server, Debian 12, 6 vCPU,
-  8 GB RAM at the time (24 vCPU and 32 GB since 2026-11-27), 150 GB local disk. Debian 12 ships Python 3.11 only, so the installer builds 3.13 from
+  8 GB RAM at the time (32 GB since 2026-11-27; no CPU limit from then until 2026-12-17, 6 cores since), 150 GB local disk. Debian 12 ships Python 3.11 only, so the installer builds 3.13 from
   source. Qdrant 1.12.4 then; 1.12.6 since 2026-12-04 ([D18](DECISIONS.md#d18)).
 - **The snapshot:** `enwiki_namespace_0` dated 2026-10-01, 7,338,688 records, 151 GB compressed in 435 chunks of
   236-372 MB. One chunk downloaded in 6 s and unpacks to 2.1 GB of NDJSON (HTML and wikitext per article).

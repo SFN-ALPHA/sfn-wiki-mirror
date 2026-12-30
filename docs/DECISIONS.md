@@ -993,7 +993,8 @@ each.
 * **What the optimizer's CPU budget does.** From Qdrant 1.12.4's source (cited in `deploy/qdrant.yaml`): an
   optimization job asks for `min(8, cores)` threads, the budget admits a job only if it gets at least half of that, and
   the permit is held for the whole job. So `optimizer_cpu_budget: 3` (sized for the 6 vCPUs the box had before
-  2026-11-27; it has 24 cores now) and a budget of 8 both admit **one job at a time across the node**, while one HNSW
+  2026-11-27; it has 24 cores now; *corrected 2026-12-30: it had no CPU limit then, and has been held to 6 cores
+  since 2026-12-17, so a build of 8 threads now shares 6 cores and has not been measured so*) and a budget of 8 both admit **one job at a time across the node**, while one HNSW
   build got 3 threads and now gets 8. Measured locally (Qdrant 1.12.4, 800,000 1,024-dimension float16 points, one
   segment): 375 s down to 210 s (the HNSW phase about 325 s down to about 155 s, 2.1 times; a copy phase of about 50 s
   is single-threaded and fixed).
@@ -1258,7 +1259,8 @@ box over the whole snapshot of 2026-12-01, from 2026-12-29 20:44 to 2026-12-30 0
 workers and 23 h 39 min of CPU (about 11.7 ms an article), 7,272,064 pages, and a pages file of 51.0 GB (7.0 KB a
 page). So the size was estimated 18% too high and the time 36% too low: the cleaner that was built costs about
 190 s of CPU a chunk, not the rough one's 131 s. The pass is limited by CPU. Its five workers ran at 100%
-throughout, on a box that has 24 cores; the processes held about 0.5 GB, and the unit's 4G cap filled with file
+throughout, on a box held to 6 cores since 2026-12-17 (this line first said 24 cores; the limit of 6 was already
+in force); the processes held about 0.5 GB, and the unit's 4G cap filled with file
 cache only. No restart and no out-of-memory event. The file holds 1,807 more pages than the article store has
 articles; why has not been traced, and they are never shown, because a page is served only for an article the
 store holds.

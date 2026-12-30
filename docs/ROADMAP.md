@@ -151,11 +151,11 @@ The article as Wikipedia renders it, with local links. **Built 2026-12-29** ([D2
 
 **The first pass, measured.** 2026-12-29 20:44 to 2026-12-30 01:25 CST: 4 h 41 min with five workers, 23 h 39 min
 of CPU, 7,272,064 pages, a pages file of 51.0 GB (7.0 KB a page), no restart and no out-of-memory event. It is
-limited by CPU: the five workers ran at 100% on a box with 24 cores, and the processes held about 0.5 GB. The
+limited by CPU: the five workers ran at 100% on a box held to 6 cores, and the processes held about 0.5 GB. The
 reader then served the page view (checked over HTTP on the box: one article came back with 2,668 local links
 and 120 image addresses, and an image request redirected to Wikimedia). Two things it left open: the file holds
-1,807 more pages than the store has articles, which has not been traced (they are never shown); and nobody has
-yet tried more than five workers.
+1,807 more pages than the store has articles, which has not been traced (they are never shown); and more than
+five workers has not been tried, which on 6 cores would gain little.
 
 1. **The measurement** (one chunk of the served snapshot, 18,159 articles, read-only on the box): 84 KB of HTML
    an article, of which `data-mw` is 14% and template style blocks 18%; about 8.1 KB an article once roughly

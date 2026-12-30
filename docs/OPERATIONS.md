@@ -29,7 +29,7 @@ The reference deployment, with the example addresses above:
 | | |
 |---|---|
 | Container | an LXC, hostname `wikipedia-mirror`, 192.168.1.50 (a DHCP reservation), Debian 12 |
-| Size | 32 GB RAM (8 GB is enough for keyword search alone; with the semantic index, a monthly build was killed for memory at 16 GB on 2026-11-02, see [The monthly build](#the-monthly-build)), local NVMe disk. The maintainer's box has 24 vCPU on a host it shares with other containers. |
+| Size | 32 GB RAM (8 GB is enough for keyword search alone; with the semantic index, a monthly build was killed for memory at 16 GB on 2026-11-02, see [The monthly build](#the-monthly-build)), local NVMe disk. The maintainer's box has 6 cores (enforced since 2026-12-17) on a host it shares with other containers. |
 | Snapshots | NFS dataset `192.168.1.40:/mnt/tank/wikipedia-mirror` (a NAS), mounted on the Proxmox host and bind-mounted at `/mnt/wikipedia` |
 | Python | 3.13, built from source by the installer (Debian 12 ships 3.11) |
 | Users | `wikimirror` (API), `wikimirror-sync` (download, parse, index), `wikimirror-media` (the reader's image fetcher), `qdrant`, `root` |
@@ -515,8 +515,8 @@ for it above `min_free_disk_gb`. Pages appear in the reader when the whole pass 
 page shows its progress, and the log gets a line every ten chunks, so expect several minutes of silence at the start.
 
 **It is limited by CPU, not memory.** Each of the `parse_workers` processes (5 by default) keeps one core busy for the
-whole pass, about 190 s of CPU a chunk, so more workers should shorten it on a box with idle cores (not yet
-measured). The processes held about
+whole pass, about 190 s of CPU a chunk. The reference box has 6 cores, so five workers already use what it has; on
+a box with more cores, more workers should shorten the pass (not measured). The processes held about
 0.5 GB between them. The unit's memory figure sits at its 4G cap all the same, because the kernel counts the file
 cache of what the pass reads and writes; that is reclaimed and is not a sign of trouble.
 
