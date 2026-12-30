@@ -28,7 +28,9 @@ Non-obvious constraints:
   index that cannot answer and a `semantic`/`hybrid` search that cannot be served (no semantic
   index for the snapshot, or the embedding server did not answer: never keyword results instead,
   docs/DECISIONS.md D10) come back as `isError` results with a fixed sentence the model can act
-  on; nothing from an unexpected exception reaches the client (the SDK withholds it and logs it).
+  on, and so does a search refused because too many are running (`search.SearchBusyError`, the
+  REST route's `search_busy`); nothing from an unexpected exception reaches the client (the SDK
+  withholds it and logs it).
 * **Query text is never logged**, as in the REST routes: a tool call logs the caller, the tool
   and the result count.
 * **One door per process.** The session manager can be started once (`McpDoor.running`, entered
@@ -60,7 +62,12 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from wiki_mirror.config import MirrorConfig
 from wiki_mirror.records import MAX_PAGE_ID
-from wiki_mirror.search import SearchMode, SemanticUnavailableError, reply_as_dict
+from wiki_mirror.search import (
+    SearchBusyError,
+    SearchMode,
+    SemanticUnavailableError,
+    reply_as_dict,
+)
 from wiki_mirror.serving import ServedSnapshot
 
 __all__ = ["MCP_PATH", "McpDoor", "build_mcp_door"]
@@ -210,6 +217,20 @@ def build_mcp_door(config: MirrorConfig, served: ServedSnapshot) -> McpDoor:
                 },
             )
             raise ToolError(_SEMANTIC_DOWN) from None
+        except SearchBusyError as busy:
+            logger.warning(
+                "search refused as busy request=%s client=%s mode=%s",
+                request_id,
+                client,
+                mode,
+                extra={
+                    "component": "mcp",
+                    "event": "search_busy",
+                    "request_id": request_id,
+                    "mode": mode,
+                },
+            )
+            raise ToolError(busy.reason) from None
         except (UnexpectedResponse, ResponseHandlingException):
             logger.exception(
                 "the index refused the query request=%s client=%s",

@@ -19,6 +19,11 @@ Non-obvious constraints:
   paired with the store being served, or the question could not be embedded) raises
   `SemanticUnavailableError`. It never answers with keyword results under another mode's name
   (docs/DECISIONS.md D10).
+* **Overload is refused at the door, not queued in Qdrant.** At most `SEARCH_MAX_IN_FLIGHT`
+  queries of one `WikiSearch` are in Qdrant at once; one that gets no slot within
+  `SEARCH_SLOT_WAIT_SECONDS` fails the search with `SearchBusyError`. Each query that is sent
+  tells Qdrant to give up after `SEARCH_QDRANT_TIMEOUT_SECONDS`, so it does not go on working on
+  an answer nobody waits for.
 * **Hybrid fuses passages, keyed on (point id, `text_hash`)**, then folds to the best fused
   passage per article. A passage updated in one index and not yet in the other has the same
   point id and a different `text_hash` in the two lists; keying on both means the two are never
@@ -63,6 +68,7 @@ See docs/DESIGN.md sections 5, 6 and 12.
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from typing import Any, Final, Literal, get_args
@@ -78,8 +84,12 @@ from wiki_mirror.text.sanitize import chunk_text
 from wiki_mirror.text.sparse import SparseEncoder
 
 __all__ = [
+    "SEARCH_MAX_IN_FLIGHT",
     "SEARCH_MODES",
+    "SEARCH_QDRANT_TIMEOUT_SECONDS",
+    "SEARCH_SLOT_WAIT_SECONDS",
     "ReadReply",
+    "SearchBusyError",
     "SearchMode",
     "SearchReply",
     "SearchResult",
@@ -100,6 +110,34 @@ SEARCH_MODES: Final[tuple[str, ...]] = get_args(SearchMode)
 
 #: The modes that need the semantic index.
 _SEMANTIC_MODES: Final = frozenset({"semantic", "hybrid"})
+
+#: Most Qdrant searches in flight at once, whatever the mode or the door that asked. Measured
+#: 2026-12-30 on the reference box with two Qdrant search threads: 16 in flight was the highest
+#: level with no failure (1,000 of 1,000 keyword searches answered, 6.7/s); 32 failed 56%, 64
+#: failed 94% and 128 all of them, because Qdrant went on working through queries the API had
+#: already given up on. With eight search threads the same day nothing failed up to 64 in flight,
+#: and nothing was gained past 16 either: 27 to 31 searches a second at 16, 32 and 64, the median
+#: answer doubling at each step (0.5 s, 1.0 s, 2.2 s). So 16 is where more in flight only waits.
+SEARCH_MAX_IN_FLIGHT: Final = 16
+
+#: How long a search waits for one of those slots before it is refused, seconds. A burst from one
+#: agent is absorbed; under sustained overload a search is refused in 2 s instead of failing at
+#: the client's 5 s timeout with its work still running inside Qdrant (where queries queued for
+#: 17 to 31 s in the same 2026-12-30 load test).
+SEARCH_SLOT_WAIT_SECONDS: Final = 2.0
+
+#: Qdrant's own time limit for one search, seconds, so that Qdrant drops a query the API will no
+#: longer wait for instead of spending a search thread on it (the 2026-12-30 queueing above).
+#: It equals the 5 s HTTP timeout the API's client is built with (qdrant-client's default), and
+#: not one less as first intended: qdrant-client 1.12.2 also makes this number the request's HTTP
+#: timeout (`http/api_client.py`, `ApiClient.request`), so anything lower would newly fail a
+#: search that takes between it and 5 s, which a cold semantic query can. It must be an int: the
+#: client reads the query parameter back with `int()`. Not verified on the box: that Qdrant
+#: 1.12.6 frees the search thread of a query it has timed out.
+SEARCH_QDRANT_TIMEOUT_SECONDS: Final = 5
+
+#: What a refused search is told, at every door. Fixed text: nothing from the request.
+_SEARCH_BUSY: Final = "too many searches are running just now; try again shortly"
 
 #: Passages fetched per result wanted. Several passages of one long article often fill the top
 #: of a lexical ranking, so asking for exactly `limit` would return fewer than `limit` articles.
@@ -207,6 +245,20 @@ class SemanticUnavailableError(Exception):
         self.kind = kind
 
 
+class SearchBusyError(Exception):
+    """No search slot came free in time (`SEARCH_MAX_IN_FLIGHT`), so Qdrant was not asked.
+
+    Attributes:
+        reason: A plain sentence for the caller, the same for every refused search: it holds
+            nothing from the request.
+    """
+
+    def __init__(self) -> None:
+        """Record the fixed reason."""
+        super().__init__(_SEARCH_BUSY)
+        self.reason = _SEARCH_BUSY
+
+
 @dataclass(frozen=True)
 class SemanticBinding:
     """What a `WikiSearch` needs to answer `semantic` and `hybrid`: a collection and an embedder."""
@@ -253,6 +305,8 @@ class WikiSearch:
         client: QdrantClient,
         *,
         collection: str,
+        max_in_flight: int = SEARCH_MAX_IN_FLIGHT,
+        slot_wait_seconds: float = SEARCH_SLOT_WAIT_SECONDS,
     ) -> None:
         """Wire the store and the index.
 
@@ -264,7 +318,17 @@ class WikiSearch:
                 chosen by `serving` as the one whose index state names this store's snapshot.
                 Not the alias, and not derived from `store`: a collection's name records its
                 birth, while the snapshot it reflects is in its index state.
+            max_in_flight: Most queries this search has in Qdrant at once. The service uses the
+                default; tests narrow it.
+            slot_wait_seconds: How long a query waits for a free slot before the search is
+                refused. The service uses the default; tests pass 0 so none waits on a real clock.
         """
+        # Shared by every request thread. Bounded, so that a release without an acquire is a
+        # loud `ValueError` and never a quietly higher limit. It belongs to this object: while
+        # `serving` swaps snapshots, searches still finishing on the old one hold its slots, not
+        # the new one's.
+        self._slots = threading.BoundedSemaphore(max_in_flight)
+        self._slot_wait_seconds = slot_wait_seconds
         self._config = config
         self._store = store
         self._client = client
@@ -335,9 +399,13 @@ class WikiSearch:
             SemanticUnavailableError: `mode` is `semantic` or `hybrid` and there is no semantic
                 index paired with this store, or the question could not be embedded. Never
                 answered with keyword results instead.
+            SearchBusyError: A query found no free slot within the wait. In `hybrid` mode this
+                can be either of its two queries; the search fails whole.
             qdrant_client.http.exceptions.UnexpectedResponse: Qdrant is up but refused the
-                query (for instance, the store's collection was deleted under it).
-            qdrant_client.http.exceptions.ResponseHandlingException: Qdrant is unreachable.
+                query (for instance, the store's collection was deleted under it), or gave up on
+                it at `SEARCH_QDRANT_TIMEOUT_SECONDS`.
+            qdrant_client.http.exceptions.ResponseHandlingException: Qdrant is unreachable, or
+                did not reply within the client's timeout (the same number of seconds).
         """
         snapshot = self._store.snapshot.date
         binding, reason = self._semantic
@@ -504,19 +572,33 @@ class WikiSearch:
                 sparse vectors are not quantized). The dense query's are
                 `_QUANTIZATION_RESCORE` and `_QUANTIZATION_OVERSAMPLING`.
 
+        The slot covers the Qdrant call and nothing else: embedding has its own limit
+        (`query_embed`), and store reads and snippets cost Qdrant nothing. A hybrid search takes
+        a slot for each of its two queries in turn, never both at once, so it cannot deadlock
+        against itself or another.
+
         Returns:
             `(passages, unverifiable)`: the hits in rank order (a dict keeps insertion order), the
             first being the best, and the ids of the points that were dropped, in the order
             Qdrant returned them.
+
+        Raises:
+            SearchBusyError: No slot came free within the wait; nothing was sent to Qdrant.
         """
-        response = self._client.query_points(
-            collection_name=collection,
-            query=query,
-            using=using,
-            limit=points,
-            with_payload=True,
-            search_params=search_params,
-        )
+        if not self._slots.acquire(timeout=self._slot_wait_seconds):
+            raise SearchBusyError
+        try:
+            response = self._client.query_points(
+                collection_name=collection,
+                query=query,
+                using=using,
+                limit=points,
+                with_payload=True,
+                search_params=search_params,
+                timeout=SEARCH_QDRANT_TIMEOUT_SECONDS,
+            )
+        finally:
+            self._slots.release()
         passages: dict[int, _Hit] = {}
         unverifiable: list[int] = []
         for point in response.points:

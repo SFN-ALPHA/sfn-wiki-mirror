@@ -217,11 +217,13 @@ not close the session or raise a protocol error. The SDK prefixes the message wi
 | Unknown title or page id | `wiki_read` | `no article matches that title or page_id` |
 | Both or neither of `title` and `page_id` | `wiki_read` | `give exactly one of title or page_id` |
 | Argument out of range (`limit` 50, empty `query`, `offset` -1, `query` over 500 characters) | both | The SDK's validation message naming the argument and the rule, e.g. `1 validation error for wiki_searchArguments` then `limit` then `Input should be less than or equal to 20 ...` |
-| Qdrant refused or could not be reached | `wiki_search` | `the passage index could not answer just now; try again shortly` |
+| Qdrant refused, could not be reached, or did not answer within 5 seconds | `wiki_search` | `the passage index could not answer just now; try again shortly` |
+| Too many searches are running (no index query slot came free within 2 seconds; [Limits](API.md#limits-and-logging)) | `wiki_search` | `too many searches are running just now; try again shortly` |
 | `mode` `semantic` or `hybrid` cannot be served (no usable semantic index for the snapshot served, or the embedding server did not answer) | `wiki_search` | `semantic search is not available just now (the semantic index is missing or out of date, or its embedding server did not answer); retry shortly, or search again with mode='lexical' for a keyword search` (the HTTP route gives the specific reason; the tool does not) |
 | Anything unexpected | both | A generic failure; the SDK withholds the exception text from the client and the service logs it under your request id |
 
-Retry the "not ready" and "index could not answer" cases after a few seconds; every call is read-only. Errors
+Retry the "not ready", "index could not answer" and "too many searches" cases after a few seconds; every call is
+read-only. Errors
 never echo your query text beyond what the SDK's validation message includes for a bad argument.
 
 HTTP-level failures happen before MCP sees the call: `401` for a missing, wrong or revoked key, with the body
@@ -363,8 +365,9 @@ curl -s -X POST http://<mirror-host>:8300/mcp \
 
 Keys, how they are issued and revoked, what is logged and what limits exist are shared with the HTTP API:
 [Client keys](API.md#client-keys), [Limits and logging](API.md#limits-and-logging). In short: one key per client,
-stored as a SHA-256 hash, revocable within about five seconds, **no rate limiting in the code**, and query text is
-never logged (only its length and the result count, with the client's name).
+stored as a SHA-256 hash, revocable within about five seconds, **no rate limiting in the code** (only a cap on
+searches running at once, shared by every client), and query text is never logged (only its length and the result
+count, with the client's name).
 
 ## Using the results well
 

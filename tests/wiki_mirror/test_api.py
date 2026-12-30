@@ -5,7 +5,8 @@ in-memory index (search and article routes) or a stub search (error paths), so t
 the primary client (JSON shapes, status codes, `X-Request-ID`) is checked without a server.
 Failure paths named here: no key, a wrong key and a revoked key (401), a bad request id
 (replaced), unknown fields and out-of-range values (422), no snapshot yet (503 not_ready),
-Qdrant refusing (503 index_unavailable), a crash (JSON 500), a malformed clients file (refused at
+Qdrant refusing or not replying in time (503 index_unavailable), a search refused because too
+many are running (503 search_busy), a crash (JSON 500), a malformed clients file (refused at
 start, ignored at runtime), the alias moving or its store being unusable, and every health state.
 The search modes: an unknown mode (422), and `semantic` or `hybrid` with no usable semantic index,
 after the monthly build, with the embedding server failing, timing out or refusing the key (503
@@ -53,7 +54,7 @@ import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient, models
-from qdrant_client.http.exceptions import UnexpectedResponse
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from starlette.responses import PlainTextResponse
 from starlette.testclient import WebSocketDisconnect
 from starlette.types import Receive, Scope, Send
@@ -108,7 +109,7 @@ from wiki_mirror.pagestore import (
 )
 from wiki_mirror.progress import ProgressPublisher, progress_file
 from wiki_mirror.records import MAX_PAGE_ID, Article
-from wiki_mirror.search import SearchReply, SemanticUnavailableError
+from wiki_mirror.search import SearchBusyError, SearchReply, SemanticUnavailableError
 from wiki_mirror.serving import ALIAS_RECHECK_SECONDS, ServedSnapshot
 
 pytestmark = pytest.mark.contract
@@ -762,6 +763,35 @@ def test_api_search_semantic_unavailable_from_the_search_is_503_with_its_reason(
     response = _search(client, query="zeppelin", mode="semantic")
     assert response.status_code == 503
     assert response.json() == {"error": "semantic_unavailable", "detail": "the stand-in reason"}
+
+
+def test_api_search_refused_as_busy_is_503_search_busy_and_warned_without_the_query(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = _stub_app(make_config(tmp_path), SearchBusyError())
+    with caplog.at_level(logging.WARNING, logger="wiki_mirror.api"):
+        response = client.post(
+            "/v1/wiki/search",
+            json={"query": "a very private question"},
+            headers={**_AUTH, "X-Request-ID": "r-1"},
+        )
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": "search_busy",
+        "detail": "too many searches are running just now; try again shortly",
+    }
+    (record,) = [r for r in caplog.records if getattr(r, "event", "") == "search_busy"]
+    assert (record.levelname, record.component, record.request_id) == ("WARNING", "api", "r-1")  # type: ignore[attr-defined]
+    assert "private" not in caplog.text
+
+
+def test_api_search_when_qdrant_does_not_reply_in_time_is_503_index_unavailable(
+    tmp_path: Path,
+) -> None:
+    error = ResponseHandlingException(httpx.ReadTimeout("timed out"))
+    client = _stub_app(make_config(tmp_path), error)
+    response = _search(client, query="zeppelin")
+    assert (response.status_code, response.json()["error"]) == (503, "index_unavailable")
 
 
 # -- article ----------------------------------------------------------------------------------

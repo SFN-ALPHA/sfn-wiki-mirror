@@ -93,6 +93,7 @@ from wiki_mirror.reader.templating import STATIC_DIR, Policy, render
 from wiki_mirror.records import Article, SnapshotMeta, normalise_title, oldid_url
 from wiki_mirror.search import (
     SEARCH_MODES,
+    SearchBusyError,
     SearchMode,
     SearchReply,
     SearchResult,
@@ -440,6 +441,23 @@ def _log_unavailable(
     )
 
 
+def _log_busy(mode: str, request_id: str, client: str) -> None:
+    """Warn that a search was refused as busy, as the API does; no query text."""
+    logger.warning(
+        "search refused as busy request=%s client=%s mode=%s",
+        request_id,
+        client,
+        mode,
+        extra={
+            "component": "reader",
+            "event": "search_busy",
+            "request_id": request_id,
+            "client": client,
+            "mode": mode,
+        },
+    )
+
+
 def _log_fallback(unavailable: SemanticUnavailableError, request_id: str, client: str) -> None:
     """Note that an automatic search fell back to keywords; no query text.
 
@@ -527,6 +545,9 @@ def _lab_column(
     except SemanticUnavailableError as unavailable:
         error = unavailable.reason
         _log_unavailable(unavailable, mode, request_id, client)
+    except SearchBusyError as busy:
+        error = busy.reason
+        _log_busy(mode, request_id, client)
     except (UnexpectedResponse, ResponseHandlingException):
         # Caught per column, so that one mode's failure does not hide what the others found.
         error = _INDEX_FAILED.lower()
@@ -1128,6 +1149,10 @@ def build_pages_router(
             # As the API: the reason, and never keyword results under another mode's name.
             reason = unavailable.reason
             _log_unavailable(unavailable, chosen, request_id, client)
+        except SearchBusyError as busy:
+            # An automatic search does not fall back here: a second query would add to the load.
+            _log_busy(chosen, request_id, client)
+            return _error_page(request, 503, "Search is busy", f"{busy.reason.capitalize()}.")
         except (UnexpectedResponse, ResponseHandlingException):
             _log_index_error(request_id, client)
             return _error_page(

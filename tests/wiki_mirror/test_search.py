@@ -16,6 +16,10 @@ index paired, and a question that could not be embedded (a refused key, a timeou
 fusion is checked on hand-made rankings: the arithmetic, the tie order, and that one point id
 with two `text_hash` values is never merged.
 
+Overload: a search with no free Qdrant slot is `SearchBusyError` and reaches Qdrant not at all, a
+slot is returned whether its query answered or raised, and every query carries the server-side
+time limit, checked against the pinned client's own HTTP requests.
+
 See docs/DESIGN.md sections 5, 6 and 12 and docs/DECISIONS.md D10.
 """
 
@@ -29,6 +33,7 @@ from pathlib import Path
 import httpx
 import pytest
 from qdrant_client import QdrantClient, models
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
 from tests.fixtures.wiki_mirror_fakes import (
     EMBEDDING_URL,
@@ -48,6 +53,10 @@ from wiki_mirror.index import collection_name, run_index
 from wiki_mirror.query_embed import QueryEmbedder
 from wiki_mirror.records import Article, passage_point_id, text_hash
 from wiki_mirror.search import (
+    SEARCH_MAX_IN_FLIGHT,
+    SEARCH_QDRANT_TIMEOUT_SECONDS,
+    SEARCH_SLOT_WAIT_SECONDS,
+    SearchBusyError,
     SearchMode,
     SemanticBinding,
     SemanticUnavailableError,
@@ -885,3 +894,197 @@ def test_search_embedding_timeout_raises_with_the_timeout_kind(tmp_path: Path) -
     with pytest.raises(SemanticUnavailableError) as raised:
         search.search("airship", 5, "semantic")
     assert raised.value.kind == "timeout"
+
+
+# -- the search slots and Qdrant's time limit -------------------------------------------------
+
+
+def _narrow(tmp_path: Path, **limits: float) -> WikiSearch:
+    """A search over the corpus, paired for every mode, that waits for no slot.
+
+    Args:
+        tmp_path: Where the index states are written.
+        **limits: `WikiSearch`'s `max_in_flight`, to narrow it.
+    """
+    paired, _ = _paired(tmp_path, _corpus())
+    binding = paired._semantic[0]
+    assert binding is not None
+    search = WikiSearch(
+        paired._config,
+        paired._store,
+        paired._client,
+        collection=paired._collection,
+        slot_wait_seconds=0,
+        **limits,  # type: ignore[arg-type]
+    )
+    search.pair_semantic(binding)
+    return search
+
+
+def _spy_queries(
+    search: WikiSearch,
+    monkeypatch: pytest.MonkeyPatch,
+    during: Callable[[], object] = lambda: None,
+) -> list[dict[str, object]]:
+    """Record each `query_points` call's arguments, running `during` while it holds its slot."""
+    calls: list[dict[str, object]] = []
+    real = search._client.query_points
+
+    def spy(**kwargs: object) -> object:
+        calls.append(kwargs)
+        during()
+        return real(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(search._client, "query_points", spy)
+    return calls
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize(
+    ("limits", "admitted"),
+    [({}, SEARCH_MAX_IN_FLIGHT), ({"max_in_flight": 1}, 1)],
+    ids=["default", "one"],
+)
+def test_search_with_every_slot_held_raises_search_busy_without_asking_qdrant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: dict[str, float], admitted: int
+) -> None:
+    search = _narrow(tmp_path, **limits)
+    # Each query starts another search while it still holds its slot, so the slots fill up on one
+    # thread, with nothing to hang: the search after the last slot is the one refused.
+    calls = _spy_queries(search, monkeypatch, lambda: search.search("zeppelin airship", 5))
+    with pytest.raises(SearchBusyError) as raised:
+        search.search("zeppelin airship", 5)
+    assert len(calls) == admitted
+    assert str(raised.value) == raised.value.reason
+    assert "zeppelin" not in raised.value.reason
+
+
+@pytest.mark.contract
+def test_search_slot_is_free_again_after_a_query_that_answers(tmp_path: Path) -> None:
+    search = _narrow(tmp_path, max_in_flight=1)
+    first = search.search("zeppelin airship", 5)
+    assert search.search("zeppelin airship", 5) == first
+    assert first.results
+
+
+@pytest.mark.contract
+def test_search_slot_is_free_again_after_a_query_that_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    search = _narrow(tmp_path, max_in_flight=1)
+    real = search._client.query_points
+    failures: list[Exception] = [ResponseHandlingException(OSError("refused"))]
+
+    def fails_once(**kwargs: object) -> object:
+        if failures:
+            raise failures.pop()
+        return real(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(search._client, "query_points", fails_once)
+    with pytest.raises(ResponseHandlingException):
+        search.search("zeppelin airship", 5)
+    assert search.search("zeppelin airship", 5).results
+
+
+@pytest.mark.contract
+def test_search_hybrid_takes_and_returns_a_slot_for_each_collections_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    search = _narrow(tmp_path, max_in_flight=1)
+    calls = _spy_queries(search, monkeypatch)
+    for _ in range(2):
+        assert search.search("airship", 5, "hybrid").results
+    assert len(calls) == 4
+
+
+class _RecordingSlots:
+    """Stands in for the slot semaphore: always free, and records each wait asked for."""
+
+    def __init__(self) -> None:
+        self.waits: list[float] = []
+
+    def acquire(self, timeout: float) -> bool:
+        """Record the wait and give the slot."""
+        self.waits.append(timeout)
+        return True
+
+    def release(self) -> None:
+        """Nothing is held."""
+
+
+@pytest.mark.contract
+def test_search_by_default_waits_the_constant_for_a_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    search, _, _ = _indexed(tmp_path, _corpus())
+    slots = _RecordingSlots()
+    monkeypatch.setattr(search, "_slots", slots)
+    search.search("zeppelin", 5)
+    assert slots.waits == [SEARCH_SLOT_WAIT_SECONDS]
+
+
+@pytest.mark.contract
+def test_search_every_query_gives_qdrant_the_timeout_constant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    search = _narrow(tmp_path)
+    calls = _spy_queries(search, monkeypatch)
+    search.search("airship", 5, "hybrid")
+    assert [call["timeout"] for call in calls] == [SEARCH_QDRANT_TIMEOUT_SECONDS] * 2
+
+
+def _remote_search(
+    tmp_path: Path, handler: Callable[[httpx.Request], httpx.Response]
+) -> WikiSearch:
+    """A search over the pinned client's REST side, its requests answered by `handler`.
+
+    The in-memory client the other tests use ignores `timeout`, so what the real one does with it
+    is checked here, with an httpx transport in place of the socket.
+    """
+    client = QdrantClient(url="http://127.0.0.1:6333", transport=httpx.MockTransport(handler))
+    source = FakeSource(_corpus())
+    return WikiSearch(
+        make_config(tmp_path), source, client, collection=collection_name(source.snapshot)
+    )
+
+
+@pytest.mark.contract
+def test_search_timeout_reaches_qdrant_as_a_query_parameter_and_bounds_the_http_request(
+    tmp_path: Path,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def empty(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"result": {"points": []}, "status": "ok", "time": 0.0})
+
+    _remote_search(tmp_path, empty).search("zeppelin airship", 5)
+    (request,) = requests
+    assert request.url.params["timeout"] == str(SEARCH_QDRANT_TIMEOUT_SECONDS)
+    assert request.extensions["timeout"] == dict.fromkeys(
+        ("connect", "read", "write", "pool"), SEARCH_QDRANT_TIMEOUT_SECONDS
+    )
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("status", [408, 500])
+def test_search_qdrant_error_reply_to_a_timed_out_query_raises_unexpected_response(
+    tmp_path: Path, status: int
+) -> None:
+    # No reply of a timed-out query has been recorded off the box, and none is needed: the
+    # client raises this for every status but 200, 201 and 202 (`ApiClient.send`).
+    search = _remote_search(tmp_path, lambda request: httpx.Response(status))
+    with pytest.raises(UnexpectedResponse):
+        search.search("zeppelin airship", 5)
+
+
+@pytest.mark.contract
+def test_search_qdrant_no_reply_in_time_raises_response_handling_exception(
+    tmp_path: Path,
+) -> None:
+    def silent(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    with pytest.raises(ResponseHandlingException) as raised:
+        _remote_search(tmp_path, silent).search("zeppelin airship", 5)
+    assert isinstance(raised.value.source, httpx.ReadTimeout)

@@ -54,7 +54,7 @@ from wiki_mirror.api import ServiceHealth, create_app
 from wiki_mirror.config import MirrorConfig
 from wiki_mirror.keys import RECHECK_SECONDS, ClientKeys, add_client, revoke_client
 from wiki_mirror.records import MAX_PAGE_ID, Article
-from wiki_mirror.search import SearchReply, SemanticUnavailableError
+from wiki_mirror.search import SearchBusyError, SearchReply, SemanticUnavailableError
 from wiki_mirror.serving import ALIAS_RECHECK_SECONDS, ServedSnapshot
 
 pytestmark = [pytest.mark.contract, pytest.mark.asyncio]
@@ -363,6 +363,23 @@ async def test_mcp_search_when_the_index_refuses_is_a_tool_error(
         result = await client.call_tool("wiki_search", {"query": "mercury"})
     assert result.is_error is True
     assert "passage index could not answer" in _text(result)
+
+
+async def test_mcp_search_refused_as_busy_is_a_tool_error_warned_without_the_query(
+    tmp_path: Path, frozen_clock: FrozenClock, caplog: pytest.LogCaptureFixture
+) -> None:
+    served = StubServed(_StubSearch(SearchBusyError()))
+    async with (
+        _serve(served, make_config(tmp_path), frozen_clock) as door,
+        door.client() as client,
+    ):
+        with caplog.at_level(logging.WARNING, logger="wiki_mirror.mcp"):
+            result = await client.call_tool("wiki_search", {"query": "my private matter"})
+    assert result.is_error is True
+    assert _text(result).endswith("too many searches are running just now; try again shortly")
+    (record,) = [r for r in caplog.records if getattr(r, "event", "") == "search_busy"]
+    assert (record.levelname, record.component) == ("WARNING", "mcp")  # type: ignore[attr-defined]
+    assert "private" not in caplog.text
 
 
 async def test_mcp_search_unexpected_crash_never_shows_its_text_to_the_client(

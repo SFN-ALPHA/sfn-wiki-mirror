@@ -425,7 +425,8 @@ browser's preferences and its sign-in live in cookies. How to set it up is in [O
 Any other reader address is an HTML 404 page for a signed-in browser.
 
 **Errors are pages here**, with the status the API gives for the same condition: 404 unknown article; 422 a query over
-500 characters or an unknown `mode`; 503 no snapshot yet, or the index could not answer. The lab is 200 with each
+500 characters or an unknown `mode`; 503 no snapshot yet, the index could not answer, or too many searches are running
+(an automatic search does not then fall back to keywords). The lab is 200 with each
 column saying its own state (503 only when no snapshot is served). The cross-site refusal below, `401`, `405` and
 `500` stay JSON.
 
@@ -513,7 +514,8 @@ Every error is JSON, `{"error": "<code>", "detail": "<short sentence>"}`, and ne
 | 422 | `invalid_request` | A parameter or body field broke a bound, an unknown body field was sent, or both or neither of `page_id` and `title` were given. `detail` names the fields and rules, never the values, e.g. `limit: Input should be less than or equal to 20`. |
 | 500 | `internal` | An unexpected error; the log has the traceback under your request id. |
 | 503 | `not_ready` | No snapshot is served yet. The service notices a finished first build by itself within 30 seconds. |
-| 503 | `index_unavailable` | Qdrant refused the query or could not be reached. Search only. |
+| 503 | `index_unavailable` | Qdrant refused the query, could not be reached, or did not answer it within 5 seconds. Search only. |
+| 503 | `search_busy` | Too many searches are running: the search waited 2 seconds for one of the 16 index query slots and got none ([Limits](#limits-and-logging)). Search only; retry after a few seconds. |
 | 503 | `semantic_unavailable` | A `semantic` or `hybrid` search cannot be served: no usable semantic index for the snapshot served, or the question could not be embedded. `detail` is a plain reason (never a key, a response body or the query). Search only; `lexical` still works. Not answered with keyword results. |
 
 Every route is read-only, so retrying a `503` after a few seconds is safe. (A `semantic_unavailable` caused by an
@@ -555,9 +557,14 @@ client, load them from the environment or a 0600 file.
 
 ## Limits and logging
 
-**Rate limiting: none.** The code applies no per-client or global rate limit, quota or throttle. The only limits
-are the request bounds above. A client that wants to be polite should limit itself; a misbehaving client can be
-cut off with `wiki-mirror key revoke`.
+**Rate limiting: none.** The code applies no per-client or global rate limit or quota. The limits are the request
+bounds above and one cap shared by every client: at most 16 index queries of searches run at once (a `hybrid` search
+runs two, one after the other). A query waits up to 2 seconds for a slot, then the search is `503 search_busy`; the
+2 seconds start when a worker thread takes the request, so under a very large burst the refusal arrives later. Qdrant
+is told to give up on a query after 5 seconds. The numbers come from load tests on the reference box (2026-12-30):
+with two Qdrant search threads, 16 keyword searches in flight all succeeded and 32 failed 56%; with eight, nothing
+failed up to 64 in flight, and the rate was the same at 16, 32 and 64 (27 to 31 a second). A client that wants to be polite should limit itself; a
+misbehaving client can be cut off with `wiki-mirror key revoke`.
 
 **What is logged per request** (standard `logging`, to the journal; the uvicorn access log is **off** because it
 would print query strings):
@@ -566,6 +573,7 @@ would print query strings):
 |---|---|
 | Search | request id, client name, `mode`, `query_chars` (length only), result count |
 | Search that cannot be served (`semantic_unavailable`) | request id, client name, `mode`, the failure's kind (`unpaired`, `not_configured`, `busy`, `breaker_open`, `timeout`, `unreachable`, `rejected`, `status`, `bad_reply`) and its plain reason; never the query |
+| Search refused as busy (`search_busy`, from the API, the MCP tool and the reader) | request id, client name, `mode`; never the query |
 | Article read | request id, client name, page id, offset |
 | MCP tool call | tool name, client name, request id, `query_chars` or page id, result count |
 | Unauthorized | request id only |
@@ -610,7 +618,7 @@ What limits concurrency, from the code and configuration:
   functions, which FastAPI runs in its thread pool (AnyIO's default of 40 threads), so up to that many requests
   proceed at once. There is no tuning knob for this in the service's settings.
 - **Qdrant.** Every search is one loopback query to Qdrant, configured with `max_search_threads: 2` on a box
-  that also runs the API (6 cores are enough; the reference box has 24 vCPU). A first-touch search is disk-bound until the relevant segments are in the page cache; a
+  that also runs the API (the reference box has 6 cores). A first-touch search is disk-bound until the relevant segments are in the page cache; a
   cached one is CPU-bound. Qdrant's memory cap is set in its unit (28G, 24G during a build; [D8](DECISIONS.md#d8), [D17](DECISIONS.md#d17)). A `semantic` search also embeds the question (one request to the embedding server, about 25 to 70 ms warm, about 1.5 s when the model has to load first, measured on the reference box) and queries the semantic collection, which measured directly takes about 45 ms cached and about half a second the first time; `hybrid` does both, one after the other. Answers through the API are not yet recorded.
 - **Article reads** touch SQLite only (read-only) and are cheap.
 - **A build competes for the same box.** The build runs at low priority (`Nice=10`, idle I/O) so it does not

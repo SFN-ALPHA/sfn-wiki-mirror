@@ -5,6 +5,15 @@ All notable changes are listed here, newest first. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Search refuses overload instead of collapsing under it.** At most 16 index queries of searches run at once; a
+  search that gets no slot within 2 seconds is `503 search_busy` (a tool error over MCP, a busy page in the reader),
+  and Qdrant is told to give up on a query after 5 seconds, so it stops working on answers nobody waits for. In a load
+  test on the reference box on 2026-12-30, with two Qdrant search threads, 16 keyword searches in flight all
+  succeeded, while 32 failed 56% and 128 failed them all, with queries queued for 17 to 31 seconds inside Qdrant
+  ([docs/API.md](docs/API.md#limits-and-logging)).
+
 ### Documented
 
 - **The first pages pass ran on the reference box on 2026-12-30**, and its measurements replace the estimates of

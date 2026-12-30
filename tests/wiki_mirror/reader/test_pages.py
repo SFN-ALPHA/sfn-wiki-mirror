@@ -46,7 +46,12 @@ from wiki_mirror.reader.pages import article_url, build_pages_router
 from wiki_mirror.reader.prefs import Prefs, encode
 from wiki_mirror.reader.templating import SECURITY_HEADERS
 from wiki_mirror.records import Article
-from wiki_mirror.search import SearchReply, SearchResult, SemanticUnavailableError
+from wiki_mirror.search import (
+    SearchBusyError,
+    SearchReply,
+    SearchResult,
+    SemanticUnavailableError,
+)
 from wiki_mirror.serving import ServedSnapshot
 
 pytestmark = pytest.mark.contract
@@ -368,6 +373,25 @@ def test_search_qdrant_error_is_503(error: Exception) -> None:
     response = client.get("/reader/search", params={"q": "planet", "fulltext": "1"})
     assert response.status_code == 503
     assert "passage index could not answer" in response.text
+
+
+@pytest.mark.parametrize("params", [{}, {"mode": "lexical"}], ids=["automatic", "chosen"])
+def test_search_refused_as_busy_is_the_503_busy_page_and_asks_no_second_time(
+    params: dict[str, str],
+) -> None:
+    search = _AutoSearch(hybrid=SearchBusyError(), lexical=SearchBusyError())
+    response = _stub_search(search, **params)
+    assert response.status_code == 503
+    assert "Too many searches are running just now; try again shortly." in response.text
+    # An automatic search must not answer a refusal with another query.
+    assert len(search.asked) == 1
+
+
+def test_lab_search_refused_as_busy_says_so_in_every_column() -> None:
+    client = _app(StubServed(_FailingSearch(SearchBusyError())))
+    response = client.get("/reader/lab", params={"q": "planet"})
+    assert response.status_code == 200
+    assert response.text.count("too many searches are running just now") == 3
 
 
 def test_article_title_with_underscores_is_found(reader: TestClient) -> None:

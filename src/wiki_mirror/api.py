@@ -75,6 +75,10 @@ Non-obvious constraints:
   answer), never keyword results under another mode's name (docs/DECISIONS.md D10). The embedding
   is the one outbound connection this process makes: to `embedding_url` only, with the API's own
   `EMBEDDING_API_KEY`; the firewall allows nothing else.
+* **Overload is `503 search_busy`.** A search that finds every Qdrant search slot taken for the
+  whole wait (`search.SEARCH_MAX_IN_FLIGHT`, `search.SEARCH_SLOT_WAIT_SECONDS`) is refused with a
+  fixed sentence and never sent: queries queued inside Qdrant outlive the requests that wanted
+  them.
 * **Health also lists `search_modes`**, the modes a search can use right now, and the reason
   semantic is off in the `semantic` block (`searchable_reason`).
 * **Health also shows how far a long semantic run has got** (`semantic_progress`, read from the
@@ -147,7 +151,12 @@ from wiki_mirror.reader.auth import (
 )
 from wiki_mirror.reader.pages import build_pages_router
 from wiki_mirror.records import MAX_PAGE_ID
-from wiki_mirror.search import SearchMode, SemanticUnavailableError, reply_as_dict
+from wiki_mirror.search import (
+    SearchBusyError,
+    SearchMode,
+    SemanticUnavailableError,
+    reply_as_dict,
+)
 from wiki_mirror.serving import ServedSnapshot, Serving
 from wiki_mirror.update_record import read_update_record, record_time
 
@@ -1183,6 +1192,21 @@ def create_app(
                 },
             )
             return _error(503, "semantic_unavailable", unavailable.reason)
+        except SearchBusyError as busy:
+            logger.warning(
+                "search refused as busy request=%s client=%s mode=%s",
+                request_id,
+                client,
+                body.mode,
+                extra={
+                    "component": "api",
+                    "event": "search_busy",
+                    "request_id": request_id,
+                    "client": client,
+                    "mode": body.mode,
+                },
+            )
+            return _error(503, "search_busy", busy.reason)
         except (UnexpectedResponse, ResponseHandlingException):
             logger.exception(
                 "the index refused the query request=%s client=%s",
